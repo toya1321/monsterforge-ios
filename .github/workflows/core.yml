@@ -7,6 +7,8 @@ on:
 concurrency:
   group: core-${{ github.ref }}
   cancel-in-progress: true
+permissions:
+  contents: write
 jobs:
   core:
     runs-on: macos-15
@@ -31,3 +33,12 @@ jobs:
             generate.log
             validate.log
           if-no-files-found: ignore
+      - name: Publish sample output to ci-output branch (for review)
+        if: success()
+        run: |
+          mkdir -p /tmp/pub && cp cli_out/*.json generate.log validate.log /tmp/pub/
+          for f in cli_out/*.glb; do case "$f" in *_lod*) ;; *) cp "$f" /tmp/pub/;; esac; done
+          cd /tmp/pub && git init -q && git checkout -q -b ci-output
+          git -c user.name=ci -c user.email=ci@localhost add -A
+          git -c user.name=ci -c user.email=ci@localhost commit -qm "CI output ${GITHUB_SHA}"
+          git push -qf "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git" ci-output

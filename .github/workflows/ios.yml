@@ -1,0 +1,41 @@
+name: Build SideStore IPA
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["App/**", "Sources/MonsterCore/**", "project.yml", "tools/build-ios-unsigned.sh", ".github/workflows/ios.yml"]
+permissions:
+  contents: write
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build unsigned IPA
+        run: |
+          set -o pipefail
+          bash tools/build-ios-unsigned.sh
+      - name: Show compile errors
+        if: failure()
+        run: grep -E "error:" build/xcodebuild.log | head -60 || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: MonsterForge-unsigned
+          path: |
+            build/MonsterForge-unsigned.ipa
+            build/SHA256SUMS.txt
+            build/xcodebuild.log
+          if-no-files-found: ignore
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: >-
+          gh release create "v0.1.${{ github.run_number }}" build/MonsterForge-unsigned.ipa build/SHA256SUMS.txt
+          --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease
+          --title "MonsterForge v0.1.${{ github.run_number }} (unsigned, for SideStore)"
+          --notes "Unsigned arm64 IPA for SideStore re-signing. Generator core validated on macOS in the Core workflow. Installation on iPhone not yet verified."
