@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
     paths: ["Sources/**", "Package.swift", "tests/**", ".github/workflows/core.yml"]
+concurrency:
+  group: core-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   core:
     runs-on: macos-15
@@ -15,7 +18,9 @@ jobs:
       - name: Generate test monsters
         run: .build/release/mfcli cli_out medium 2>&1 | tee generate.log
       - name: Validate GLBs (independent validator)
-        run: python3 tests/verify_glb.py cli_out/*.glb | tee validate.log
+        run: |
+          python3 -m venv .venv && .venv/bin/pip install -q numpy
+          .venv/bin/python tests/verify_glb.py cli_out/*.glb | tee validate.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
