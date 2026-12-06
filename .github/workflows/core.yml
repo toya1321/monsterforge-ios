@@ -1,0 +1,28 @@
+name: Core (macOS CLI) - build, generate, validate
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["Sources/**", "Package.swift", "tests/**", ".github/workflows/core.yml"]
+jobs:
+  core:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build generator
+        run: swift build -c release 2>&1 | tee build.log
+      - name: Generate test monsters
+        run: .build/release/mfcli cli_out medium 2>&1 | tee generate.log
+      - name: Validate GLBs (independent validator)
+        run: python3 tests/verify_glb.py cli_out/*.glb | tee validate.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: core-output
+          path: |
+            cli_out/
+            build.log
+            generate.log
+            validate.log
+          if-no-files-found: ignore

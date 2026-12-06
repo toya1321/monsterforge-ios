@@ -1,0 +1,47 @@
+import Foundation
+
+// macOS command-line harness for CI: generates monsters with the exact same code as the iOS app
+// and writes GLB + JSON so they can be validated independently.
+// usage: mfcli <outdir> [quality]
+let args = CommandLine.arguments
+let out = URL(fileURLWithPath: args.count > 1 ? args[1] : "cli_out")
+let quality = Quality(rawValue: args.count > 2 ? args[2] : "medium") ?? .medium
+try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+
+var specs: [Spec] = BodyType.allCases.map { Spec.make($0, seed: 1, name: "test_\($0.rawValue)") }
+let (fire, understood) = specFromText("赤い炎のドラゴン 長い尻尾 凶暴", seed: 3, name: "fire_dragon")
+print("text ->", understood.joined(separator: " / "))
+specs.append(fire)
+specs.append(evolve(fire, stage: 3))
+specs.append(breed(specs[0], specs[3], seed: 5))
+specs.append(contentsOf: colorVariants(specs[0], n: 2))
+specs.append(randomize(Spec.make(.insect, seed: 9), seed: 9, amount: 0.5))
+specs.append(Spec.make(.insect, seed: 2, name: "spider", overrides: ["leg_pairs": 4, "pattern": 1]))
+specs.append(Spec.make(.quadruped, seed: 4, name: "stripes", overrides: ["pattern": 2]))
+
+var failures = 0
+for spec in specs {
+    let t0 = Date()
+    let m = buildMonster(spec, quality: quality)
+    let rig = Rig(m.bones, kind: spec.bodyType)
+    let baked = bake(rig, fps: quality.fps)
+    do {
+        let info = try writeGLB(out.appendingPathComponent("\(spec.name).glb"), m, baked: baked)
+        for (i, l) in m.lods.enumerated() {
+            try writeGLB(out.appendingPathComponent("\(spec.name)_lod\(i + 1).glb"), m, baked: baked, lod: l)
+        }
+        try JSONEncoder().encode(spec).write(to: out.appendingPathComponent("\(spec.name).json"))
+        // round trip: spec embedded in the GLB must decode back
+        if readSpecFromGLB(out.appendingPathComponent("\(spec.name).glb")) != spec {
+            print("ERROR spec round trip failed for \(spec.name)")
+            failures += 1
+        }
+        print(String(format: "%@ %@: %ld verts %ld tris %ld bones %ld clips %.1fs", spec.name, quality.rawValue,
+                     info["vertices"]!, info["triangles"]!, info["bones"]!, info["animations"]!,
+                     Date().timeIntervalSince(t0)))
+    } catch {
+        print("ERROR \(spec.name): \(error)")
+        failures += 1
+    }
+}
+exit(failures == 0 ? 0 : 1)
