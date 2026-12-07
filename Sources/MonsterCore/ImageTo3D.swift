@@ -1447,13 +1447,14 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         guard pts.count >= 4 else { continue }
         let sd = pts.map { max(sdAt($0), 1.5) }
         let tail = sd[(sd.count / 4)...].sorted()
-        let cap = tail[tail.count / 2] * 1.3   // where strokes cross a clump the distance is too big
+        let cap = tail[tail.count / 2] * 1.6   // where strokes cross a clump the distance is too big
         var r = sd.map { min($0, cap) }
         for i in r.indices.reversed() where i > r.count * 3 / 4 { r[i] = min(r[i], r[r.count * 3 / 4]) }
         strokes.append((k, pts, r, 0, k == "wing"))
     }
     var plateRegions: [Int: [Float]] = [:]   // stroke index -> signed distance map of its wing region
     var islandOwner = [Int](repeating: -1, count: front.mask.w * front.mask.h)  // pixel -> drawn part
+    var bridges: [(si: Int, k: Int, p: SIMD2<Float>, r: Float)] = []   // island -> stroke point
     if !strokes.isEmpty {
         // depth layers: 0, +1, -1, +2, ... chosen so tubes that come close never share one
         let order = strokes.indices.filter { !strokes[$0].plate }.sorted { strokes[$0].pts[0].x < strokes[$1].pts[0].x }
@@ -1480,7 +1481,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                 // a wide band along the limb (no flaps of silhouette left beside the tube), but
                 // tight at the tip so claws/toes beyond it stay attached to the tube's end
                 let tipZone = i > st.pts.count * 3 / 4
-                let rr = st.r[i] * (tipZone ? 1.02 : 1.35) + (tipZone ? 0.5 : 1)
+                let rr = st.r[i] * (tipZone ? 1.02 : 1.5) + (tipZone ? 0.5 : 1)
                 let ya = max(0, Int(p.y - rr)), yb = min(mhh - 1, Int(p.y + rr))
                 let xa = max(0, Int(p.x - rr)), xb = min(mw - 1, Int(p.x + rr))
                 guard ya <= yb, xa <= xb else { continue }  // stroke point outside the picture
@@ -1587,16 +1588,24 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         }
         let mainId = sizes.indices.max { sizes[$0] < sizes[$1] } ?? 0
         var islandOf = [Int: Int]()   // component -> stroke it belongs to
-        for (ci, n) in sizes.enumerated() where ci != mainId {
-            guard n >= 25 else { continue }
-            var anyPx = 0
-            for i in 0..<(mw * mhh) where comp[i] == Int32(ci) { anyPx = i; break }
-            let q0 = SIMD2(Float(anyPx % mw), Float(anyPx / mw))
-            var best = Float.infinity, who = -1
-            for (si, st) in strokes.enumerated() {
-                for p in st.pts { let d = simd_distance(p, q0); if d < best { best = d; who = si } }
+        var compPx = [Int: [Int]]()
+        for i in 0..<(mw * mhh) where comp[i] >= 0 && Int(comp[i]) != mainId { compPx[Int(comp[i]), default: []].append(i) }
+        for (ci, px) in compPx where px.count >= 25 {
+            // nearest pixel/stroke point pair: the island is bridged to its part there
+            var best = Float.infinity, who = -1, bi = 0, bp = 0
+            for i in stride(from: 0, to: px.count, by: 2) {
+                let q0 = SIMD2(Float(px[i] % mw), Float(px[i] / mw))
+                for (si, st) in strokes.enumerated() {
+                    for (k, p) in st.pts.enumerated() where k % 2 == 0 {
+                        let d = simd_distance(p, q0)
+                        if d < best { best = d; who = si; bi = k; bp = px[i] }
+                    }
+                }
             }
-            if who >= 0 { islandOf[ci] = who }
+            if who >= 0 {
+                islandOf[ci] = who
+                bridges.append((who, bi, SIMD2(Float(bp % mw), Float(bp / mw)), max(front.sdist[bp], 1.5)))
+            }
         }
         for i in 0..<(mw * mhh) where m2.m[i] {
             let c = Int(comp[i])
@@ -1686,11 +1695,23 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     let medR = allR.isEmpty ? 1 : allR[allR.count / 2]
     let zStep = medR * 2.2 * s
     func zRowAt(_ py: Float) -> Float { rowZ[min(max(Int(py.rounded()), 0), rowZ.count - 1)] }
-    let tubeIdx = strokes.indices.filter { !strokes[$0].plate }
-    let tubes: [Tube] = tubeIdx.map { strokes[$0] }.map { st in
+    let tubeIdx0 = strokes.indices.filter { !strokes[$0].plate }
+    var tubes: [Tube] = tubeIdx0.map { strokes[$0] }.map { st in
         Tube(pts: st.pts.enumerated().filter { $0.offset % 2 == 0 || $0.offset == st.pts.count - 1 }.map { _, p in
                  V3((p.x - cx) * s, (by1 - p.y) * s, zRowAt(p.y) + Float(st.layer) * zStep) },
              r: st.r.enumerated().filter { $0.offset % 2 == 0 || $0.offset == st.r.count - 1 }.map { $0.element * s })
+    }
+    var tubeIdx = tubeIdx0
+    var bridgeU: [Float] = []
+    // short bridges from each cut-off island (claw, toe) to the part it belongs to
+    for b in bridges where !strokes[b.si].plate {
+        let st = strokes[b.si], a = st.pts[b.k]
+        let za = zRowAt(a.y) + Float(st.layer) * zStep
+        let pa = V3((a.x - cx) * s, (by1 - a.y) * s, za), pb = V3((b.p.x - cx) * s, (by1 - b.p.y) * s, za)
+        let ra = min(st.r[b.k], b.r) * s
+        tubes.append(Tube(pts: [pa, pb], r: [ra, b.r * s]))
+        tubeIdx.append(b.si)
+        bridgeU.append(Float(b.k) / Float(max(st.pts.count - 1, 1)))
     }
     let tubeBlend = medR * 0.8 * s
     // wings: thin plates over their regions, set back behind the body where they attach
@@ -1779,6 +1800,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                     let dd = simd_distance(p, a + ab * t)
                     if dd < bd { bd = dd; u = tubeArc[ti][i] + (tubeArc[ti][i + 1] - tubeArc[ti][i]) * t }
                 }
+                if ti >= tubeIdx0.count { u = bridgeU[ti - tubeIdx0.count] }
             }
         }
         for pl in plates {
