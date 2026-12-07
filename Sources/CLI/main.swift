@@ -28,6 +28,8 @@ specs.append(imageSpec(name: "img_thin", front: "mossbun_front.png", params: ["t
                                                                               "colors": 6]))
 
 specs.append(imageSpec(name: "img_shaded_delit", front: "emberpup_front.png"))
+specs.append(imageSpec(name: "img_mochi", front: "mochibun_front.png"))
+specs.append(imageSpec(name: "img_mochi_noground", front: "mochibun_front.png", params: ["ground": 0]))
 specs.append(imageSpec(name: "img_shaded_raw", front: "emberpup_front.png", params: ["delight": 0]))
 
 var failures = 0

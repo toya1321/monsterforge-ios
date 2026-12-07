@@ -155,6 +155,105 @@ func chamfer(_ inside: [Bool], _ w: Int, _ h: Int) -> [Float] {
     return d
 }
 
+/// Exact Euclidean distance transform (Felzenszwalb & Huttenlocher): distance from each `true`
+/// pixel to the nearest `false` pixel (0 for false pixels).
+func edt(_ inside: [Bool], _ w: Int, _ h: Int) -> [Float] {
+    let INF: Float = 1e12
+    var f = inside.map { $0 ? INF : 0 }
+    func dt1(_ g: [Float]) -> [Float] {
+        let n = g.count
+        var d = [Float](repeating: 0, count: n), v = [Int](repeating: 0, count: n), z = [Float](repeating: 0, count: n + 1)
+        var k = 0
+        z[0] = -INF; z[1] = INF
+        for q in 1..<n {
+            var sq: Float = 0
+            repeat {
+                let p = v[k]
+                sq = ((g[q] + Float(q * q)) - (g[p] + Float(p * p))) / Float(2 * q - 2 * p)
+                if sq <= z[k] { k -= 1 } else { break }
+            } while k >= 0
+            k += 1
+            v[k] = q; z[k] = sq; z[k + 1] = INF
+        }
+        k = 0
+        for q in 0..<n {
+            while z[k + 1] < Float(q) { k += 1 }
+            let p = v[k]
+            d[q] = Float((q - p) * (q - p)) + g[p]
+        }
+        return d
+    }
+    for x in 0..<w {
+        let col = dt1((0..<h).map { f[$0 * w + x] })
+        for y in 0..<h { f[y * w + x] = col[y] }
+    }
+    for y in 0..<h {
+        let row = dt1(Array(f[(y * w)..<(y * w + w)]))
+        for x in 0..<w { f[y * w + x] = row[x] }
+    }
+    return f.map { sqrt($0) }
+}
+
+/// separable box blur (approximates a Gaussian after 2-3 passes)
+func boxBlur(_ a: [Float], _ w: Int, _ h: Int, radius r: Int) -> [Float] {
+    if r <= 0 { return a }
+    var tmp = a, out = a
+    let norm = 1 / Float(2 * r + 1)
+    for y in 0..<h {
+        var acc: Float = 0
+        for x in -r...r { acc += a[y * w + min(max(x, 0), w - 1)] }
+        for x in 0..<w {
+            tmp[y * w + x] = acc * norm
+            acc += a[y * w + min(x + r + 1, w - 1)] - a[y * w + max(x - r, 0)]
+        }
+    }
+    for x in 0..<w {
+        var acc: Float = 0
+        for y in -r...r { acc += tmp[min(max(y, 0), h - 1) * w + x] }
+        for y in 0..<h {
+            out[y * w + x] = acc * norm
+            acc += tmp[min(y + r + 1, h - 1) * w + x] - tmp[max(y - r, 0) * w + x]
+        }
+    }
+    return out
+}
+
+/// Smooth the silhouette (removes pixel stair-steps and pixel-art jaggies).
+func smoothMask(_ m: Mask, radius r: Int) -> Mask {
+    var a = m.m.map { $0 ? Float(1) : 0 }
+    for _ in 0..<2 { a = boxBlur(a, m.w, m.h, radius: r) }
+    return Mask(w: m.w, h: m.h, m: a.map { $0 >= 0.5 })
+}
+
+/// Edge-aware colour smoothing: averages non-dark pixels only, so dithered / textured paint
+/// becomes flat while line art stays crisp.
+func smoothPaint(_ img: RGBAImage, _ mask: Mask, iterations: Int = 2) -> RGBAImage {
+    var out = img
+    let w = img.w, h = img.h
+    for _ in 0..<iterations {
+        let src = out
+        for y in 0..<h {
+            for x in 0..<w where mask.m[y * w + x] {
+                let c = src.rgb(x, y)
+                if 0.3 * c.x + 0.59 * c.y + 0.11 * c.z < 0.3 { continue }
+                var acc = V3(0, 0, 0), n: Float = 0
+                for dy in -1...1 { for dx in -1...1 {
+                    let nx = x + dx, ny = y + dy
+                    if nx < 0 || ny < 0 || nx >= w || ny >= h || !mask.m[ny * w + nx] { continue }
+                    let q = src.rgb(nx, ny)
+                    if 0.3 * q.x + 0.59 * q.y + 0.11 * q.z < 0.3 { continue }
+                    acc += q; n += 1
+                } }
+                let a = acc / max(n, 1)
+                let o = (y * w + x) * 4
+                out.px[o] = UInt8(clamp01(a.x) * 255); out.px[o + 1] = UInt8(clamp01(a.y) * 255)
+                out.px[o + 2] = UInt8(clamp01(a.z) * 255)
+            }
+        }
+    }
+    return out
+}
+
 /// Spread subject colours outward into the background so rim vertices sample real colours.
 func bleedColors(_ img: RGBAImage, _ mask: Mask, iterations: Int = 8) -> RGBAImage {
     var out = img
@@ -545,10 +644,11 @@ func absorbSpecks(_ lab: [Int], _ mask: Mask, minSize: Int) -> [Int] {
 func cleanLabels(_ v: PreparedView, _ pal: [V3], remap: [Int]? = nil, delight: Bool = false) -> [Int] {
     let w = v.mask.w, h = v.mask.h
     let lineW = max(1, Int((v.heightPx / 90).rounded()))
-    var lab = labelMap(v.img, pal)
+    var lab = labelMap(delight ? smoothPaint(v.img, v.mask) : v.img, pal)
     if let r = remap { lab = lab.map { r[$0] } }
     if delight {  // while line art still separates the parts
-        lab = modeFilter(lab, w, h, radius: 1, iterations: 1, k: pal.count)
+        lab = modeFilter(lab, w, h, radius: 1, iterations: 2, k: pal.count)
+        lab = absorbSpecks(lab, v.mask, minSize: max(8, v.mask.count / 1500))
         lab = mergeShading(lab, v.mask, pal, insideDist: v.sdist, band: Float(2 * lineW + 2))
     }
     lab = removeLineArt(lab, w, h, pal, width: lineW, insideDist: v.sdist)
@@ -645,6 +745,7 @@ struct PreparedView {
     let img: RGBAImage      // colour-bled image
     let mask: Mask
     let sdist: [Float]      // signed distance in pixels (+ inside)
+    let groundDist: [Float] // inside distance ignoring the bottom edge (ground contact)
     let x0: Int, x1: Int, y0: Int, y1: Int
     var heightPx: Float { Float(y1 - y0 + 1) }
     var centerX: Float { Float(x0 + x1) / 2 }
@@ -656,15 +757,32 @@ struct PreparedView {
             for y in 0..<im.h { for x in 0..<im.w { for c in 0..<4 { px[(y * im.w + x) * 4 + c] = im.px[(y * im.w + (im.w - 1 - x)) * 4 + c] } } }
             im.px = px
         }
-        let mk = subjectMask(im)
+        let raw = subjectMask(im)
+        guard raw.count > 30 else { return nil }
+        let rb = raw.bbox
+        let mk = smoothMask(raw, radius: max(1, (rb.y1 - rb.y0) / 120))
         guard mk.count > 30 else { return nil }
         let bb = mk.bbox
         mask = mk
         img = bleedColors(im, mk)
-        let din = chamfer(mk.m, mk.w, mk.h)
-        let dout = chamfer(mk.m.map { !$0 }, mk.w, mk.h)
+        let din = edt(mk.m, mk.w, mk.h)
+        let dout = edt(mk.m.map { !$0 }, mk.w, mk.h)
         sdist = (0..<(mk.w * mk.h)).map { mk.m[$0] ? din[$0] - 0.5 : -(dout[$0] - 0.5) }
         x0 = bb.x0; x1 = bb.x1; y0 = bb.y0; y1 = bb.y1
+        // ground contact: extend the silhouette below its lowest rows so the bottom edge is not
+        // treated as an outline (the body keeps its thickness down to the floor)
+        let ext = max(8, (bb.y1 - bb.y0) / 2)
+        let H2 = mk.h + ext
+        var em = [Bool](repeating: false, count: mk.w * H2)
+        for y in 0..<mk.h { for x in 0..<mk.w { em[y * mk.w + x] = mk.m[y * mk.w + x] } }
+        let contactRows = max(1, (bb.y1 - bb.y0) / 40)
+        for x in 0..<mk.w {
+            var touches = false
+            for y in max(0, bb.y1 - contactRows)...bb.y1 where mk.m[y * mk.w + x] { touches = true; break }
+            if touches { for y in (bb.y1 + 1)..<H2 { em[y * mk.w + x] = true } }
+        }
+        let gd = edt(em, mk.w, H2)
+        groundDist = (0..<(mk.w * mk.h)).map { mk.m[$0] ? gd[$0] - 0.5 : 0 }
     }
 
     @inline(__always) func bilinear(_ a: [Float], _ x: Float, _ y: Float, outside: Float) -> Float {
@@ -684,41 +802,40 @@ struct PreparedView {
 
 /// Inflation height map (pixels): circular cross-sections based on the local medial radius,
 /// so thin parts become thin tubes and wide parts become round bodies (not a flat extrusion).
-func inflationMap(_ v: PreparedView, roundness: Float) -> [Float] {
+/// With `ground`, the bottom edge counts as floor contact, giving a flat, full-depth base.
+func inflationMap(_ v: PreparedView, roundness: Float, ground: Bool) -> [Float] {
     let w = v.mask.w, h = v.mask.h
+    let din: [Float] = (0..<(w * h)).map { v.mask.m[$0] ? (ground ? v.groundDist[$0] : v.sdist[$0]) : 0 }
+    // coarse max grid accelerates the local medial-radius search
+    let cs = 4
+    let cw = (w + cs - 1) / cs, ch = (h + cs - 1) / cs
+    var cmax = [Float](repeating: 0, count: cw * ch)
+    for y in 0..<h { for x in 0..<w { let c = (y / cs) * cw + x / cs; cmax[c] = max(cmax[c], din[y * w + x]) } }
     var t = [Float](repeating: 0, count: w * h)
     for y in 0..<h {
         for x in 0..<w {
-            let d = v.sdist[y * w + x]
-            if d <= 0 { t[y * w + x] = d; continue }
-            // local medial radius: largest distance value within reach
-            let r = Int(d.rounded(.up)) + 1
+            let i = y * w + x
+            let d = din[i]
+            if !v.mask.m[i] || d <= 0 { t[i] = v.sdist[i]; continue }
+            let r = d + 1
             var M = d
-            for yy in max(0, y - r)...min(h - 1, y + r) {
-                for xx in max(0, x - r)...min(w - 1, x + r) {
-                    let dd = v.sdist[yy * w + xx]
-                    if dd > M {
-                        let dx = Float(xx - x), dy = Float(yy - y)
-                        if dx * dx + dy * dy <= Float(r * r) { M = dd }
-                    }
+            let cx0 = max(0, Int((Float(x) - r) / Float(cs))), cx1 = min(cw - 1, Int((Float(x) + r) / Float(cs)))
+            let cy0 = max(0, Int((Float(y) - r) / Float(cs))), cy1 = min(ch - 1, Int((Float(y) + r) / Float(cs)))
+            for cy in cy0...cy1 {
+                for cxx in cx0...cx1 {
+                    let m = cmax[cy * cw + cxx]
+                    if m <= M { continue }
+                    let dx = Float(cxx * cs + cs / 2 - x), dy = Float(cy * cs + cs / 2 - y)
+                    if dx * dx + dy * dy <= (r + Float(cs)) * (r + Float(cs)) { M = m }
                 }
             }
             let circ = sqrt(max(0, d * (2 * M - d)))
-            t[y * w + x] = d + (circ - d) * roundness
+            t[i] = d + (circ - d) * roundness
         }
     }
-    // light smoothing of the inside to remove chamfer stair-steps
-    for _ in 0..<2 {
-        var o = t
-        for y in 1..<(h - 1) {
-            for x in 1..<(w - 1) where t[y * w + x] > 0 {
-                var s: Float = 0
-                for dy in -1...1 { for dx in -1...1 { s += max(t[(y + dy) * w + x + dx], 0) } }
-                o[y * w + x] = s / 9
-            }
-        }
-        t = o
-    }
+    // smooth the whole height field (inside and the signed outside) for round, facet-free surfaces
+    let r = max(1, Int(v.heightPx / 100))
+    for _ in 0..<3 { t = boxBlur(t, w, h, radius: r) }
     return t
 }
 
@@ -760,7 +877,8 @@ func meshImplicit(_ f: (V3) -> Float, lo: V3, hi: V3, h: Float, smoothIters: Int
 // MARK: - image -> monster --------------------------------------------------------------------
 enum ImageModelError: Error { case noFrontImage, noSubject }
 
-let IMAGE_PARAM_DEFAULTS: [String: Float] = ["size": 1, "thickness": 1, "roundness": 0.85, "colors": 12, "delight": 1]
+let IMAGE_PARAM_DEFAULTS: [String: Float] = ["size": 1, "thickness": 1, "roundness": 0.9, "colors": 12, "delight": 1,
+                                              "ground": 1]
 
 func imageSpec(name: String, front: String, side: String? = nil, back: String? = nil,
                params: [String: Float] = [:]) -> Spec {
@@ -778,7 +896,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     let P = spec.params
     let size = P["size"] ?? 1, thick = P["thickness"] ?? 1, round = P["roundness"] ?? 0.85
     let ncol = Int((P["colors"] ?? 12).rounded())
-    let load: (String?) -> RGBAImage? = { n in n.flatMap { loadRGBA(MFImageDirectory.appendingPathComponent($0), maxSide: 200) } }
+    let load: (String?) -> RGBAImage? = { n in n.flatMap { loadRGBA(MFImageDirectory.appendingPathComponent($0), maxSide: 300) } }
     guard let fr = load(spec.imageFront), let front = PreparedView(fr) else {
         return fallbackMonster(spec, quality: quality, t0: t0)
     }
@@ -787,7 +905,8 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
 
     let H = size                          // world height
     let s = H / front.heightPx            // world units per front pixel
-    let tMap = inflationMap(front, roundness: round)
+    let ground = (P["ground"] ?? 1) > 0.5
+    let tMap = inflationMap(front, roundness: round, ground: ground)
     let w = front.mask.w
     // per-row depth from the side view (scale + centre), else plain inflation
     var rowK = [Float](repeating: thick, count: front.mask.h)
@@ -828,20 +947,23 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         let t = front.bilinear(tMap, px, py, outside: -1e3)
         let ry = min(max(Int(py.rounded()), 0), front.mask.h - 1)
         let k = t > 0 ? rowK[ry] : 1
-        return (abs(p.z - rowZ[ry]) - t * k * s) / max(k, 1)
+        let f = (abs(p.z - rowZ[ry]) - t * k * s) / max(k, 1)
+        return ground ? smax(f, -p.y, 0.04 * H) : f  // flat base with a rounded edge
     }
     var maxDepth: Float = 0
     for y in 0..<front.mask.h { for x in 0..<w { maxDepth = max(maxDepth, tMap[y * w + x] * rowK[y] * s + abs(rowZ[y])) } }
     let lo = V3((Float(front.x0) - cx - 3) * s, -3 * s, -maxDepth - 4 * s)
     let hi = V3((Float(front.x1) - cx + 3) * s, H + 3 * s, maxDepth + 4 * s)
-    let cell = max(H / Float(quality.res + 16), s * 0.6)
-    let mesh = meshImplicit(field, lo: lo, hi: hi, h: cell)
+    let cell = max(H / Float(quality.res + 24), s * 0.6)
+    let mesh = meshImplicit(field, lo: lo, hi: hi, h: cell, smoothIters: 6)
 
     // colours: flat palette regions. Front view for the front half; the (mirrored) back view
     // for the back half, or — without a back view — a heavily smoothed front map (body colours
     // only, so the face is not copied onto the back).
     var samples: [V3] = []
-    for i in 0..<(front.mask.w * front.mask.h) where front.mask.m[i] { samples.append(front.img.rgb(i % w, i / w)) }
+    let delightOn = (P["delight"] ?? 1) > 0.5
+    let frontPaint = delightOn ? smoothPaint(front.img, front.mask) : front.img
+    for i in 0..<(front.mask.w * front.mask.h) where front.mask.m[i] { samples.append(frontPaint.rgb(i % w, i / w)) }
     if let bv = back { for i in 0..<(bv.mask.w * bv.mask.h) where bv.mask.m[i] { samples.append(bv.img.rgb(i % bv.mask.w, i / bv.mask.w)) } }
     var palette = quantize(samples, k: min(max(ncol, 2), 16))
     // drop tiny clusters (anti-aliasing colours) by merging them into their nearest neighbour
@@ -899,7 +1021,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         return texture.behind(p) ? backLabFront[iy * w + ix] : frontLab[iy * w + ix]
     }
     let slotsFor: ([V3]) -> [Int] = { vs in vs.map { label($0) } }
-    let budget = quality.tris
+    let budget = quality.tris * 3 / 2  // round organic shapes need more triangles than templates
     let (dv, df) = decimate(mesh.verts, mesh.faces, target: budget)  // colours come from the texture
     func normalsOf(_ vs: [V3]) -> [V3] {
         vs.map { v in
