@@ -908,7 +908,7 @@ struct PreparedView {
         guard raw.count > 30 else { return nil }
         let rb = raw.bbox
         // wide enough to melt pixel-art stair steps, narrow enough to keep horns/ears
-        let mk = smoothMask(raw, radius: max(1, Int((Float(rb.y1 - rb.y0) / 60 * smoothing).rounded())))
+        let mk = smoothMask(raw, radius: max(1, Int((Float(rb.y1 - rb.y0) / 45 * smoothing).rounded())))
         guard mk.count > 30 else { return nil }
         let bb = mk.bbox
         mask = mk
