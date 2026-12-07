@@ -663,11 +663,50 @@ func absorbSpecks(_ lab: [Int], _ mask: Mask, minSize: Int) -> [Int] {
 }
 
 /// clean flat-colour label map for one view
+/// Near-black strokes inside the body that do not touch the silhouette outline
+/// (mouths, brows, closed eyes). Filters that clean shading would erase 1-2 px lines,
+/// so they are recorded from the raw image and restored afterwards.
+func interiorStrokes(_ v: PreparedView, _ pal: [V3], remap: [Int]?, lineW: Int) -> [(Int, Int)] {
+    let w = v.mask.w, h = v.mask.h
+    var raw = labelMap(v.img, pal)
+    if let r = remap { raw = raw.map { r[$0] } }
+    let lumP = pal.map { 0.3 * $0.x + 0.59 * $0.y + 0.11 * $0.z }
+    func lumAt(_ p: Int) -> Float {
+        let c = v.img.rgb(p % w, p / w)
+        return 0.3 * c.x + 0.59 * c.y + 0.11 * c.z
+    }
+    let band = Float(2 * lineW + 2)
+    let dark = (0..<(w * h)).map { v.mask.m[$0] && lumAt($0) < 0.25 && lumP[raw[$0]] < 0.3 }
+    var seen = [Bool](repeating: false, count: w * h)
+    var out = [(Int, Int)]()
+    var q = [Int]()
+    for s0 in 0..<(w * h) where dark[s0] && !seen[s0] {
+        q.removeAll(keepingCapacity: true)
+        q.append(s0); seen[s0] = true
+        var touches = false, head = 0
+        while head < q.count {
+            let p = q[head]; head += 1
+            if v.sdist[p] < band { touches = true }
+            let x = p % w, y = p / w
+            for dy in -1...1 { for dx in -1...1 {
+                let nx = x + dx, ny = y + dy
+                if nx < 0 || ny < 0 || nx >= w || ny >= h { continue }
+                let n2 = ny * w + nx
+                if dark[n2] && !seen[n2] { seen[n2] = true; q.append(n2) }
+            } }
+        }
+        guard !touches, q.count >= 3, q.count < v.mask.count / 30 else { continue }
+        for p in q { out.append((p, raw[p])) }
+    }
+    return out
+}
+
 func cleanLabels(_ v: PreparedView, _ pal: [V3], remap: [Int]? = nil, delight: Bool = false) -> [Int] {
     let w = v.mask.w, h = v.mask.h
     let lineW = max(1, Int((v.heightPx / 90).rounded()))
     var lab = labelMap(delight ? smoothPaint(v.img, v.mask) : v.img, pal)
     if let r = remap { lab = lab.map { r[$0] } }
+    let strokes = interiorStrokes(v, pal, remap: remap, lineW: lineW)
     if delight {  // while line art still separates the parts
         lab = modeFilter(lab, w, h, radius: 1, iterations: 2, k: pal.count)
         lab = absorbSpecks(lab, v.mask, minSize: max(8, v.mask.count / 1500))
@@ -677,6 +716,8 @@ func cleanLabels(_ v: PreparedView, _ pal: [V3], remap: [Int]? = nil, delight: B
     lab = modeFilter(lab, w, h, radius: 1, iterations: 2, k: pal.count)
     if delight { lab = removeHighlights(lab, v.mask, pal) }
     lab = absorbSpecks(lab, v.mask, minSize: max(6, 4 * lineW * lineW))
+    // thin face lines (mouth, brows, closed eyes) are drawn features, not shading: put them back
+    for (p, l) in strokes { lab[p] = l }
     // outside the silhouette: nearest inside label (BFS), so rim texels never show background
     // the silhouette rim band still carries anti-aliased outline colours: refill it from inside too
     let band = Float(2 * lineW + 1)
