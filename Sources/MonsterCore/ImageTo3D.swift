@@ -1433,9 +1433,9 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     var strokes: [(kind: String, pts: [SIMD2<Float>], r: [Float], layer: Int)] = []
     var inflV = front
     var groundBody = ground
-    let fw = front.mask.w, fh = front.mask.h
+    let mw = front.mask.w, mhh = front.mask.h
     func sdAt(_ p: SIMD2<Float>) -> Float {
-        front.sdist[min(max(Int(p.y.rounded()), 0), fh - 1) * fw + min(max(Int(p.x.rounded()), 0), fw - 1)]
+        front.sdist[min(max(Int(p.y.rounded()), 0), mhh - 1) * mw + min(max(Int(p.x.rounded()), 0), mw - 1)]
     }
     for (k, raw) in markPx where tubeKinds.contains(k) {
         var pts: [SIMD2<Float>] = [raw[0]]
@@ -1475,10 +1475,10 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         for st in strokes {
             for (i, p) in st.pts.enumerated() {
                 let rr = st.r[i] * 1.35 + 1
-                for y in max(0, Int(p.y - rr))...min(fh - 1, Int(p.y + rr)) {
-                    for x in max(0, Int(p.x - rr))...min(fw - 1, Int(p.x + rr)) {
+                for y in max(0, Int(p.y - rr))...min(mhh - 1, Int(p.y + rr)) {
+                    for x in max(0, Int(p.x - rr))...min(mw - 1, Int(p.x + rr)) {
                         let d = simd_distance(SIMD2(Float(x), Float(y)), p)
-                        if d <= rr && front.sdist[y * fw + x] < 0.6 * core { m2.m[y * fw + x] = false }
+                        if d <= rr && front.sdist[y * mw + x] < 0.6 * core { m2.m[y * mw + x] = false }
                     }
                 }
             }
