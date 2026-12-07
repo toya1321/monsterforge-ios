@@ -12,7 +12,7 @@ enum LimbKind: String { case leg, arm, top, tentacle, wing }
 /// What the user told us in words. Keywords in Japanese or English; anything else is ignored.
 struct RigHints {
     var wings = false, noWings = false
-    var tentacles = false, noLegs = false, noArms = false
+    var tentacles = false, noLegs = false, noArms = false, arms = false
     var quadruped = false, insect = false, biped = false
     var tail = false
     var text: String
@@ -26,6 +26,7 @@ struct RigHints {
         tentacles = has(["触手", "しょくしゅ", "tentacle", "タコ", "イカ", "クラゲ"])
         noLegs = has(["脚なし", "足なし", "脚がな", "足がな", "no leg"])
         noArms = has(["腕なし", "手なし", "腕がな", "手がな", "no arm"])
+        arms = !noArms && has(["腕", "手", "arm", "hand"])
         quadruped = has(["四足", "4本足", "４本足", "四本足", "四つ足", "4足", "quadruped", "獣"])
         insect = has(["六本足", "6本足", "６本足", "多足", "虫", "昆虫", "クモ", "蜘蛛", "insect", "spider"])
         biped = has(["二足", "2本足", "２本足", "二本足", "biped", "人型"])
@@ -187,6 +188,10 @@ func detectLimbs(_ v: PreparedView, hints: RigHints = RigHints("")) -> (limbs: [
         if hints.wings && (limbs[i].kind == .arm || limbs[i].kind == .top) && outward && r.y < C.y + 0.3 * Rb
             && !(limbs[i].kind == .top && abs(dx) < 0.5 * abs(dy)) {
             limbs[i].kind = .wing
+        }
+        // told it has arms (and no wings): side limbs that looked like wings or ears are arms
+        if hints.arms && !hints.wings && outward && (limbs[i].kind == .wing || (limbs[i].kind == .top && lateral || limbs[i].kind == .top && abs(dx) > 0.5 * abs(dy))) {
+            limbs[i].kind = .arm
         }
         if hints.noArms && limbs[i].kind == .arm { limbs[i].kind = r.y > C.y ? .tentacle : .top }
         if hints.tentacles && r.y > C.y - 0.2 * Rb && (limbs[i].kind == .leg || limbs[i].kind == .arm) { limbs[i].kind = .tentacle }
