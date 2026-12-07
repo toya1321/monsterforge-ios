@@ -42,6 +42,7 @@ struct Limb {
     var rootIndex: Int         // index in `path` where the limb leaves the body
     var zOff: Float = 0        // depth offset (marked limbs on separate layers)
     var marked = false         // drawn by the user: never replaced
+    var markIndex = -1
     var length: Float { Float(path.count - rootIndex) }
     var root: SIMD2<Float> { path[rootIndex] }
     var tip: SIMD2<Float> { path[path.count - 1] }
@@ -229,6 +230,9 @@ struct ImageRigResult {
     let prims: [Prim]
     let animKind: BodyType
     let summary: String
+    /// drawn part index -> its bone chain (root to tip), where along the stroke each bone starts,
+    /// and the body bone it hangs from
+    var chains: [Int: (bones: [String], fracs: [Float], parent: String)] = [:]
 }
 
 func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float, hints: RigHints,
@@ -241,7 +245,7 @@ func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float,
         let x = min(max(Int(p.x.rounded()), 0), w - 1), y = min(max(Int(p.y.rounded()), 0), h - 1)
         return v.sdist[y * w + x]
     }
-    for (kindName, raw, radii, zOff) in marks {
+    for (mi, (kindName, raw, radii, zOff)) in marks.enumerated() {
         guard raw.count >= 2, let kind = LimbKind(rawValue: kindName) else { continue }
         // resample the stroke to ~1 px steps
         var pts: [SIMD2<Float>] = [raw[0]]
@@ -263,6 +267,7 @@ func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float,
         var l = Limb(path: pts, radius: radius, kind: kind, rootIndex: 0)
         l.zOff = zOff
         l.marked = true
+        l.markIndex = mi
         limbs.append(l)
     }
     guard !limbs.isEmpty else { return nil }
@@ -280,7 +285,8 @@ func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float,
     // walking style: two legs -> biped; told 4-legged -> quadruped (front pair visible);
     // three or more legs (or told insect) -> insect
     let animKind: BodyType
-    if legs.count >= 3 || (hints.insect && legs.count >= 2) { animKind = .insect }
+    if hints.quadruped && legs.count >= 3 { animKind = .quadruped }
+    else if legs.count >= 3 || (hints.insect && legs.count >= 2) { animKind = .insect }
     else if legs.count == 2 && hints.quadruped { animKind = .quadruped }
     else if legs.count == 2 { animKind = .biped }
     else { animKind = .image }
@@ -312,7 +318,10 @@ func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float,
     _ = rows
     var bodyFor: (Float) -> String
     if legged {
-        let hipY = legs.map { world($0.root).y }.reduce(0, +) / Float(legs.count)
+        // hips at the hind legs (for four legs: the lower pair)
+        let ys = legs.map { world($0.root).y }.sorted()
+        let hind = animKind == .quadruped ? Array(ys.prefix(max(ys.count / 2, 1))) : ys
+        let hipY = hind.reduce(0, +) / Float(hind.count)
         let y1 = hipY + (H - hipY) * 0.15, y2 = hipY + (H - hipY) * 0.45, y3 = hipY + (H - hipY) * 0.72
         bone("hips", V3(0, hipY, 0), V3(0, y1, 0), nil, "root")
         bone("spine", V3(0, y1, 0), V3(0, y2, 0), "hips", "spine")
@@ -328,6 +337,7 @@ func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float,
         bodyFor = { y in y < 0.2 * H ? "root" : y < 0.55 * H ? "body" : "top" }
     }
     var counts: [LimbKind: Int] = [:]
+    var chains: [Int: (bones: [String], fracs: [Float], parent: String)] = [:]
     var sideCounts: [String: Int] = [:]
     let coreX = (C.x - cx) * s
     for l in limbs {
@@ -356,7 +366,9 @@ func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float,
             let toe = ankle.0 + V3(0, -footH * 0.7, max(tip.1 * 1.6, 0.05 * H))
             let tag: String
             switch animKind {
-            case .quadruped: tag = side > 0 ? "FL" : "FR"
+            case .quadruped:
+                let front = legs.count < 3 || world(l.root).y > legs.map { world($0.root).y }.sorted()[legs.count / 2 - 1] + 1e-4
+                tag = (front ? "F" : "B") + (side > 0 ? "L" : "R")
             case .insect: tag = (side > 0 ? "L" : "R") + "\(k)"
             default: tag = side > 0 ? "L" : "R"
             }
@@ -364,6 +376,7 @@ func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float,
             bone("thigh" + nm, start.0, knee.0, par, "leg", side: side, meta: meta, tag: tag)
             bone("shin" + nm, knee.0, ankle.0, "thigh" + nm, "leg", side: side, meta: ["index": 1, "count": 2, "pole_z": 1], tag: tag)
             bone("foot" + nm, ankle.0, toe, "shin" + nm, "foot", side: side)
+            if l.markIndex >= 0 { chains[l.markIndex] = (["thigh" + nm, "shin" + nm, "foot" + nm], [0, 0.5, 0.93, 1], par) }
             cone(start, knee, "thigh" + nm); cone(knee, ankle, "shin" + nm)
             cone(ankle, (toe, tip.1 * 0.8), "foot" + nm)
         case .arm:
@@ -375,6 +388,7 @@ func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float,
             bone("upper_arm" + nm, start.0, el.0, par, "arm", side: side, meta: ["index": 0, "count": 2])
             bone("forearm" + nm, el.0, wr.0, "upper_arm" + nm, "arm", side: side, meta: ["index": 1, "count": 2])
             bone("hand" + nm, wr.0, tip.0, "forearm" + nm, "hand", side: side)
+            if l.markIndex >= 0 { chains[l.markIndex] = (["upper_arm" + nm, "forearm" + nm, "hand" + nm], [0, 0.5, 0.85, 1], par) }
             cone(start, el, "upper_arm" + nm); cone(el, wr, "forearm" + nm); cone(wr, tip, "hand" + nm)
         case .wing:
             let key = "wing" + sf
@@ -385,6 +399,7 @@ func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float,
             let mid = pt(0.45), tip = pt(1)
             bone("wing" + nm, start.0, mid.0, par, "wing", side: side, meta: ["index": 0, "count": 2])
             bone("wingtip" + nm, mid.0, tip.0, "wing" + nm, "wing", side: side, meta: ["index": 1, "count": 2])
+            if l.markIndex >= 0 { chains[l.markIndex] = (["wing" + nm, "wingtip" + nm], [0, 0.45, 1], par) }
             cone(start, mid, "wing" + nm); cone(mid, tip, "wingtip" + nm)
         case .top, .tentacle, .tail:
             let role = l.kind == .top ? "antenna" : l.kind == .tail ? "tail" : "tentacle"
@@ -392,14 +407,17 @@ func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float,
             let segs = min(max(Int((l.length / max(3 * rbar, 1)).rounded()), 2), 5)
             var prev = par
             var a = start
+            var names: [String] = []
             for k in 0..<segs {
                 let b = pt(Float(k + 1) / Float(segs))
                 let name = "\(role)\(n)_\(k)"
                 bone(name, a.0, b.0, prev, role, side: side, meta: ["index": Float(k), "count": Float(segs), "chain": Float(n)])
+                names.append(name)
                 cone(a, b, name)
                 prev = name
                 a = b
             }
+            if l.markIndex >= 0 { chains[l.markIndex] = (names, (0...segs).map { Float($0) / Float(segs) }, par) }
         }
     }
     var summary = [LimbKind.leg, .arm, .wing, .tail, .top, .tentacle].compactMap { k -> String? in
@@ -409,5 +427,5 @@ func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float,
     if animKind == .quadruped { summary += " 四足歩行" } else if animKind == .insect { summary += " 多足歩行" }
     if hints.tail && counts[.tail] == nil { summary += " ※しっぽは画像に印を付けると入ります" }
     if hints.wings && counts[.wing] == nil { summary += " ※翼が見つかりません" }
-    return ImageRigResult(bones: bones, prims: prims, animKind: animKind, summary: summary)
+    return ImageRigResult(bones: bones, prims: prims, animKind: animKind, summary: summary, chains: chains)
 }

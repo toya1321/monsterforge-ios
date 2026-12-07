@@ -45,6 +45,29 @@ specs.append(imageSpec(name: "img_tentacles_insect", front: "tentacle_front.png"
 specs.append(imageSpec(name: "img_limbs_said_tentacles", front: "limby_front.png", hint: "触手"))
 specs.append(imageSpec(name: "img_tight_small", front: "tightcrop_small.png"))
 specs.append(imageSpec(name: "img_jelly_auto", front: "jelly_cross.png"))
+// the user's free-material samples, with the parts marked as they would be in the app
+specs.append(imageSpec(name: "user_gargoyle", front: "user_gargoyle.png", hint: "4本足、翼、尻尾", marks: [
+    ImageMark(kind: "wing", points: [[0.3516, 0.3613], [0.3281, 0.2344], [0.293, 0.1562], [0.2148, 0.2051], [0.1367, 0.332], [0.0879, 0.498]]),
+    ImageMark(kind: "wing", points: [[0.6484, 0.3613], [0.6719, 0.2344], [0.707, 0.1562], [0.7852, 0.2051], [0.8633, 0.332], [0.9121, 0.498]]),
+    ImageMark(kind: "top", points: [[0.4336, 0.3711], [0.4297, 0.3281], [0.4453, 0.2891]]),
+    ImageMark(kind: "top", points: [[0.5664, 0.3711], [0.5703, 0.3281], [0.5547, 0.2891]]),
+    ImageMark(kind: "leg", points: [[0.332, 0.4199], [0.2441, 0.5469], [0.2246, 0.6641], [0.2148, 0.752], [0.2051, 0.8301]]),
+    ImageMark(kind: "leg", points: [[0.668, 0.4199], [0.7559, 0.5469], [0.7754, 0.6641], [0.7852, 0.752], [0.7949, 0.8301]]),
+    ImageMark(kind: "leg", points: [[0.4336, 0.5859], [0.3555, 0.6289], [0.3809, 0.7031], [0.4004, 0.7812]]),
+    ImageMark(kind: "leg", points: [[0.5664, 0.5859], [0.6445, 0.6289], [0.6191, 0.7031], [0.5996, 0.7812]]),
+    ImageMark(kind: "tail", points: [[0.6641, 0.6836], [0.7812, 0.6875], [0.8887, 0.6445], [0.9082, 0.5859], [0.8594, 0.5625]])]))
+specs.append(imageSpec(name: "user_demon", front: "user_demon.png", hint: "二足、翼、尻尾", marks: [
+    ImageMark(kind: "wing", points: [[0.3984, 0.4219], [0.3594, 0.2734], [0.332, 0.1367], [0.2344, 0.2148], [0.1367, 0.332], [0.0859, 0.4297]]),
+    ImageMark(kind: "wing", points: [[0.6016, 0.4219], [0.6406, 0.2734], [0.668, 0.1367], [0.7656, 0.2148], [0.8633, 0.332], [0.9141, 0.4297]]),
+    ImageMark(kind: "top", points: [[0.4375, 0.3125], [0.4297, 0.2734], [0.4297, 0.2422]]),
+    ImageMark(kind: "top", points: [[0.5625, 0.3125], [0.5703, 0.2734], [0.5703, 0.2422]]),
+    ImageMark(kind: "arm", points: [[0.4219, 0.4492], [0.3516, 0.5], [0.2812, 0.5547], [0.2344, 0.5859], [0.2148, 0.625]]),
+    ImageMark(kind: "arm", points: [[0.5781, 0.4492], [0.6562, 0.5], [0.7188, 0.5312], [0.75, 0.5664], [0.7617, 0.6055]]),
+    ImageMark(kind: "leg", points: [[0.4688, 0.6172], [0.4062, 0.6836], [0.3984, 0.7422], [0.3906, 0.8008], [0.3594, 0.8516]]),
+    ImageMark(kind: "leg", points: [[0.5391, 0.6172], [0.5938, 0.6836], [0.6094, 0.75], [0.6328, 0.8203], [0.6719, 0.8672]]),
+    ImageMark(kind: "tail", points: [[0.5703, 0.6562], [0.6445, 0.7227], [0.7422, 0.7539], [0.8281, 0.7266], [0.8516, 0.6562], [0.8359, 0.6172]])]))
+specs.append(imageSpec(name: "user_gargoyle_auto", front: "user_gargoyle.png"))
+specs.append(imageSpec(name: "user_demon_auto", front: "user_demon.png"))
 specs.append(imageSpec(name: "img_jelly_marked", front: "jelly_cross.png", marks: [
     ImageMark(kind: "tentacle", points: [[0.2857, 0.4041], [0.2763, 0.493], [0.2613, 0.5818], [0.2364, 0.6706], [0.1991, 0.7594], [0.1497, 0.8483], [0.0908, 0.9371], [0.027, 1.0259]]),
     ImageMark(kind: "tentacle", points: [[0.4138, 0.4041], [0.4012, 0.5078], [0.3762, 0.6114], [0.3393, 0.715], [0.2936, 0.8187], [0.2441, 0.9223], [0.1964, 1.0259], [0.1558, 1.1295]]),

@@ -1422,22 +1422,23 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     let H = size                          // world height
     let s = H / front.heightPx            // world units per front pixel
     let ground = (P["ground"] ?? 1) > 0.5
-    // Marked limbs (everything but wings) are modelled as round tubes along their strokes, and
-    // their pixels are taken out of the silhouette that gets inflated. Overlapping strokes are put
-    // on different depth layers so crossing tentacles stay separate instead of fusing.
+    // Parts drawn on the picture. Limbs (arm, leg, tail, tentacle, horn/ear) are modelled as round
+    // tubes along their strokes; wings as thin plates over the region of the picture closest to the
+    // wing stroke. Their pixels are taken out of the silhouette that gets inflated as the body.
+    // Overlapping tubes go on different depth layers so crossing limbs stay separate.
     let markPx: [(kind: String, pts: [SIMD2<Float>])] = (spec.imageMarks ?? []).compactMap { mk in
         guard let fm = frontM, mk.points.count >= 2 else { return nil }
         return (mk.kind, mk.points.map { fm.map(SIMD2(min(max($0[0], 0), 1), min(max($0[1], 0), 1))) })
     }
     let tubeKinds: Set<String> = ["tentacle", "tail", "arm", "leg", "top"]
-    var strokes: [(kind: String, pts: [SIMD2<Float>], r: [Float], layer: Int)] = []
+    var strokes: [(kind: String, pts: [SIMD2<Float>], r: [Float], layer: Int, plate: Bool)] = []
     var inflV = front
     var groundBody = ground
     let mw = front.mask.w, mhh = front.mask.h
     func sdAt(_ p: SIMD2<Float>) -> Float {
         front.sdist[min(max(Int(p.y.rounded()), 0), mhh - 1) * mw + min(max(Int(p.x.rounded()), 0), mw - 1)]
     }
-    for (k, raw) in markPx where tubeKinds.contains(k) {
+    for (k, raw) in markPx where tubeKinds.contains(k) || k == "wing" {
         var pts: [SIMD2<Float>] = [raw[0]]
         for p in raw.dropFirst() {
             let a = pts.last!, n = max(Int(simd_distance(a, p) / 1.5), 1)
@@ -1449,11 +1450,12 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         let cap = tail[tail.count / 2] * 1.3   // where strokes cross a clump the distance is too big
         var r = sd.map { min($0, cap) }
         for i in r.indices.reversed() where i > r.count * 3 / 4 { r[i] = min(r[i], r[r.count * 3 / 4]) }
-        strokes.append((k, pts, r, 0))
+        strokes.append((k, pts, r, 0, k == "wing"))
     }
+    var plateRegions: [Int: [Float]] = [:]   // stroke index -> signed distance map of its wing region
     if !strokes.isEmpty {
-        // depth layers: 0, +1, -1, +2, ... chosen so strokes that come close never share one
-        let order = strokes.indices.sorted { strokes[$0].pts[0].x < strokes[$1].pts[0].x }
+        // depth layers: 0, +1, -1, +2, ... chosen so tubes that come close never share one
+        let order = strokes.indices.filter { !strokes[$0].plate }.sorted { strokes[$0].pts[0].x < strokes[$1].pts[0].x }
         func conflict(_ i: Int, _ j: Int) -> Bool {
             let a = strokes[i], b = strokes[j]
             for (pi, p) in a.pts.enumerated() where pi > a.pts.count / 5 {
@@ -1469,10 +1471,10 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             strokes[i].layer = [0, 1, -1, 2, -2, 3, -3, 4, -4].first { !used.contains($0) } ?? 0
             done.append(i)
         }
-        // take the tube pixels out of the body silhouette
         let core = front.sdist.max() ?? 1
         var m2 = front.mask
-        for st in strokes {
+        // tubes: take their pixels out of the body silhouette
+        for st in strokes where !st.plate {
             for (i, p) in st.pts.enumerated() {
                 let rr = st.r[i] * 1.35 + 1
                 let ya = max(0, Int(p.y - rr)), yb = min(mhh - 1, Int(p.y + rr))
@@ -1486,9 +1488,45 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                 }
             }
         }
+        // wings: pixels nearer to a wing stroke than to the body core and to any tube
+        let wingIdx = strokes.indices.filter { strokes[$0].plate }
+        if !wingIdx.isEmpty {
+            let coreM = (0..<(mw * mhh)).map { front.sdist[$0] >= 0.45 * core }
+            let dCore = edt(coreM.map { !$0 }, mw, mhh)   // distance to the body core
+            func dPoly(_ q: SIMD2<Float>, _ pts: [SIMD2<Float>]) -> Float {
+                var best = Float.infinity
+                var i = 0
+                while i < pts.count - 1 {
+                    let a = pts[i], b = pts[min(i + 3, pts.count - 1)], ab = b - a
+                    let t = min(max(simd_dot(q - a, ab) / max(simd_dot(ab, ab), 1e-6), 0), 1)
+                    best = min(best, simd_distance(q, a + ab * t))
+                    i += 3
+                }
+                return best
+            }
+            var owner = [Int](repeating: -1, count: mw * mhh)
+            for y in 0..<mhh {
+                for x in 0..<mw where m2.m[y * mw + x] && !coreM[y * mw + x] {
+                    let q = SIMD2(Float(x), Float(y))
+                    var best = dCore[y * mw + x], who = -1
+                    for (si, st) in strokes.enumerated() {
+                        let d = dPoly(q, st.pts) - (st.plate ? 0 : (st.r.max() ?? 0))
+                        if d < best { best = d; who = si }
+                    }
+                    if who >= 0 && strokes[who].plate { owner[y * mw + x] = who }
+                }
+            }
+            for wi in wingIdx {
+                var reg = Mask(w: mw, h: mhh, m: owner.map { $0 == wi })
+                guard reg.count > 20 else { continue }
+                reg = largestBlob(reg)
+                for i in 0..<(mw * mhh) where reg.m[i] { m2.m[i] = false }
+                let din = edt(reg.m, mw, mhh), dout = edt(reg.m.map { !$0 }, mw, mhh)
+                plateRegions[wi] = (0..<(mw * mhh)).map { reg.m[$0] ? din[$0] - 0.5 : -(dout[$0] - 0.5) }
+            }
+        }
         m2 = largestBlob(m2)
-
-        if m2.count > front.mask.count / 6 {
+        if m2.count > front.mask.count / 8 {
             inflV = PreparedView(img: front.img, mask: m2)
             groundBody = ground && Float(inflV.y1) >= Float(front.y1) - 0.04 * front.heightPx
         }
@@ -1571,13 +1609,35 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     let medR = allR.isEmpty ? 1 : allR[allR.count / 2]
     let zStep = medR * 2.2 * s
     func zRowAt(_ py: Float) -> Float { rowZ[min(max(Int(py.rounded()), 0), rowZ.count - 1)] }
-    let tubes: [Tube] = strokes.map { st in
+    let tubeIdx = strokes.indices.filter { !strokes[$0].plate }
+    let tubes: [Tube] = tubeIdx.map { strokes[$0] }.map { st in
         Tube(pts: st.pts.enumerated().filter { $0.offset % 2 == 0 || $0.offset == st.pts.count - 1 }.map { _, p in
                  V3((p.x - cx) * s, (by1 - p.y) * s, zRowAt(p.y) + Float(st.layer) * zStep) },
              r: st.r.enumerated().filter { $0.offset % 2 == 0 || $0.offset == st.r.count - 1 }.map { $0.element * s })
     }
     let tubeBlend = medR * 0.8 * s
-    func field(_ p: V3) -> Float {
+    // wings: thin plates over their regions, set back behind the body where they attach
+    struct Plate { let si: Int; let sd: [Float]; let z: Float; let th: Float; let lo: SIMD2<Float>; let hi: SIMD2<Float> }
+    let cellEst = max(H / Float(quality.res + 40), s * 0.6)
+    let plates: [Plate] = strokes.indices.compactMap { si in
+        guard let sd = plateRegions[si] else { return nil }
+        let root = strokes[si].pts[0]
+        let rx = min(max(Int(root.x.rounded()), 0), w - 1), ry = min(max(Int(root.y.rounded()), 0), front.mask.h - 1)
+        let bodyHalf = max(tMap[ry * w + rx], 0) * rowK[ry] * s
+        var lo = SIMD2<Float>(.infinity, .infinity), hi = SIMD2<Float>(-.infinity, -.infinity)
+        for i in 0..<sd.count where sd[i] > 0 {
+            let q = SIMD2(Float(i % w), Float(i / w)); lo = simd_min(lo, q); hi = simd_max(hi, q)
+        }
+        return Plate(si: si, sd: sd, z: rowZ[ry] - 0.45 * bodyHalf, th: max(0.016 * H, 1.3 * cellEst), lo: lo, hi: hi)
+    }
+    func plateDist(_ pl: Plate, _ p: V3) -> Float {
+        let (px, py) = toPix(p)
+        let o = simd_max(simd_max(pl.lo - SIMD2(px, py), SIMD2(px, py) - pl.hi), SIMD2(0, 0))
+        if simd_length(o) > 4 { return simd_length(o) * s }
+        let sdv = front.bspline(pl.sd, px, py, outside: -1e3)
+        return smax(abs(p.z - pl.z) - pl.th, -sdv * s, pl.th * 0.8)
+    }
+    func bodyField(_ p: V3) -> Float {
         let dy = p.y - baseH, kk = 0.05 * H  // smooth clamp: no crease where the extrusion meets the body
         let yS = groundBody ? baseH + 0.5 * (dy + (dy * dy + kk * kk).squareRoot()) : p.y
         var (px, py) = toPix(V3(p.x, yS, p.z))
@@ -1595,17 +1655,60 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         let r0 = min(Int(yc), front.mask.h - 1), r1 = min(r0 + 1, front.mask.h - 1), fr = yc - Float(r0)
         let kRow = rowK[r0] * (1 - fr) + rowK[r1] * fr, zRow = rowZ[r0] * (1 - fr) + rowZ[r1] * fr
         let k = t > 0 ? kRow : 1
-        var f = (abs(p.z - zRow) - t * k * s) / max(k, 1)
+        return (abs(p.z - zRow) - t * k * s) / max(k, 1)
+    }
+    func field(_ p: V3) -> Float {
+        var f = bodyField(p)
         if !tubes.isEmpty {
             var d = Float.infinity
             for tb in tubes { d = min(d, tb.dist(p)) }
             f = smin(f, d, tubeBlend)
         }
+        for pl in plates { f = smin(f, plateDist(pl, p), pl.th) }
         return ground ? smax(f, -p.y, 0.05 * H) : f  // flat base with a rounded edge
+    }
+    /// which part a surface point belongs to: -1 body, else stroke index; and where along it (0...1)
+    let tubeArc: [[Float]] = tubes.map { tb in
+        var acc: [Float] = [0]
+        for i in 1..<tb.pts.count { acc.append(acc[i - 1] + simd_distance(tb.pts[i], tb.pts[i - 1])) }
+        return acc.map { $0 / max(acc.last!, 1e-6) }
+    }
+    func partAt(_ p: V3) -> (si: Int, u: Float) {
+        var best = bodyField(p), who = -1, u: Float = 0
+        for (ti, tb) in tubes.enumerated() {
+            let d = tb.dist(p)
+            if d < best - 1e-5 {
+                best = d; who = tubeIdx[ti]
+                var bd = Float.infinity
+                for i in 0..<(tb.pts.count - 1) {
+                    let a = tb.pts[i], b = tb.pts[i + 1], ab = b - a
+                    let t = min(max(simd_dot(p - a, ab) / max(simd_dot(ab, ab), 1e-12), 0), 1)
+                    let dd = simd_distance(p, a + ab * t)
+                    if dd < bd { bd = dd; u = tubeArc[ti][i] + (tubeArc[ti][i + 1] - tubeArc[ti][i]) * t }
+                }
+            }
+        }
+        for pl in plates {
+            let d = plateDist(pl, p)
+            if d < best - 1e-5 {
+                best = d; who = pl.si
+                let (px, py) = toPix(p)
+                let q = SIMD2(px, py), pts = strokes[pl.si].pts
+                var bd = Float.infinity
+                for i in 0..<(pts.count - 1) {
+                    let a = pts[i], b = pts[i + 1], ab = b - a
+                    let t = min(max(simd_dot(q - a, ab) / max(simd_dot(ab, ab), 1e-6), 0), 1)
+                    let dd = simd_distance(q, a + ab * t)
+                    if dd < bd { bd = dd; u = (Float(i) + t) / Float(pts.count - 1) }
+                }
+            }
+        }
+        return (who, u)
     }
     var maxDepth: Float = 0
     for y in 0..<front.mask.h { for x in 0..<w { maxDepth = max(maxDepth, tMap[y * w + x] * rowK[y] * s + abs(rowZ[y])) } }
     for tb in tubes { maxDepth = max(maxDepth, abs(tb.lo.z), abs(tb.hi.z)) }
+    for pl in plates { maxDepth = max(maxDepth, abs(pl.z) + pl.th) }
     let cell = max(H / Float(quality.res + 40), s * 0.6)
     let pad = 4 * cell + 4 * s  // the surface must never touch the grid border (would leave holes)
     let lo = V3((Float(front.x0) - cx) * s - pad, -pad, -maxDepth - pad)
@@ -1776,8 +1879,11 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     // (root / body / top, weights by height)
     let rigged = (P["limbs"] ?? 1) > 0.5
         ? buildImageRig(front, H: H, s: s, cx: cx, by1: by1, hints: RigHints(spec.imageHint ?? ""),
-                        marks: markPx.filter { !tubeKinds.contains($0.kind) }.map { ($0.kind, $0.pts, [Float](), Float(0)) }
-                            + strokes.map { ($0.kind, $0.pts, $0.r, Float($0.layer) * zStep) },
+                        marks: strokes.indices.map { si -> (String, [SIMD2<Float>], [Float], Float) in
+                            let st = strokes[si]
+                            let z = plates.first { $0.si == si }.map { $0.z - zRowAt(st.pts[0].y) } ?? Float(st.layer) * zStep
+                            return (st.kind, st.pts, st.r, z)
+                        },
                         zAt: { py in rowZ[min(max(Int(py.rounded()), 0), rowZ.count - 1)] },
                         depthAt: { py in
                             let y = min(max(Int(py.rounded()), 0), front.mask.h - 1)
@@ -1791,7 +1897,45 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     if let r = rigged {
         bones = r.bones
         let names = r.bones.map(\.name), prims = r.prims
-        weightsFor = { vs, fs in skinWeights(vs, fs, prims, boneNames: names, sigma: 0.025 * H, smooth: 4) }
+        let chains = r.chains
+        weightsFor = { vs, fs in
+            var (jj, ww) = skinWeights(vs, fs, prims, boneNames: names, sigma: 0.025 * H, smooth: 4)
+            guard !chains.isEmpty else { return (jj, ww) }
+            // drawn parts: the vertex belongs to the part whose surface it lies on; weights run
+            // along that part's bone chain, blending into the body at the root
+            let idx = Dictionary(uniqueKeysWithValues: names.enumerated().map { ($1, $0) })
+            for i in vs.indices {
+                let (si, u) = partAt(vs[i])
+                guard si >= 0, let ch = chains[si] else { continue }
+                var wts: [Int: Float] = [:]
+                let n = ch.bones.count
+                var k = 0
+                while k < n - 1 && u > ch.fracs[k + 1] { k += 1 }
+                let lo = ch.fracs[k], hi = ch.fracs[k + 1]
+                let tt = (u - lo) / max(hi - lo, 1e-4)
+                let blend: Float = 0.12
+                if tt < blend && k > 0 {
+                    let a = 0.5 + 0.5 * tt / blend
+                    wts[idx[ch.bones[k]]!, default: 0] += a; wts[idx[ch.bones[k - 1]]!, default: 0] += 1 - a
+                } else if tt > 1 - blend && k < n - 1 {
+                    let a = 0.5 + 0.5 * (1 - tt) / blend
+                    wts[idx[ch.bones[k]]!, default: 0] += a; wts[idx[ch.bones[k + 1]]!, default: 0] += 1 - a
+                } else {
+                    wts[idx[ch.bones[k]]!, default: 0] += 1
+                }
+                if u < 0.12, let pb = idx[ch.parent] {  // root: share with the body bone it grows from
+                    let a = u / 0.12
+                    for key in wts.keys { wts[key]! *= 0.4 + 0.6 * a }
+                    wts[pb, default: 0] += 0.6 * (1 - a)
+                }
+                let top = wts.sorted { $0.value > $1.value }.prefix(4)
+                let sum = top.reduce(0) { $0 + $1.value }
+                var J = SIMD4<UInt16>(0, 0, 0, 0), W = SIMD4<Float>(0, 0, 0, 0)
+                for (q, e) in top.enumerated() { J[q] = UInt16(e.key); W[q] = e.value / sum }
+                jj[i] = J; ww[i] = W
+            }
+            return (jj, ww)
+        }
     } else {
         bones = [Bone("root", V3(0, 0, 0), V3(0, 0.15 * H, 0), nil, "root"),
                  Bone("body", V3(0, 0, 0), V3(0, 0.5 * H, 0), "root", "body"),
