@@ -619,7 +619,7 @@ func removeHighlights(_ lab: [Int], _ mask: Mask, _ pal: [V3]) -> [Int] {
         }
         let pale = hsv[L].v > 0.8 && hsv[L].s < 0.25
         // gloss may touch the outline (rim light / reflections) when it is small
-        let small = q.count < mask.count / 40
+        let small = q.count < mask.count / 12
         guard pale, !touchesOutside || small, q.count < mask.count / 8,
               let dom = nb.max(by: { $0.value < $1.value }) else { continue }
         let total = nb.values.reduce(0, +)
