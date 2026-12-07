@@ -399,7 +399,7 @@ func shadingRemap(_ views: [PreparedView], _ pal: [V3]) -> [Int] {
 ///  - lighter and enclosed (light area / soft highlight).
 /// Darker enclosed blobs are kept as pattern (spots); lighter regions of a different hue
 /// (e.g. a belly patch) are kept as design.
-func mergeShading(_ lab: [Int], _ mask: Mask, _ pal: [V3]) -> [Int] {
+func mergeShading(_ lab: [Int], _ mask: Mask, _ pal: [V3], insideDist: [Float], band: Float) -> [Int] {
     let w = mask.w, h = mask.h
     let hsv = pal.map { hsvOf($0) }
     var out = lab
@@ -414,6 +414,7 @@ func mergeShading(_ lab: [Int], _ mask: Mask, _ pal: [V3]) -> [Int] {
             var touches = false, head = 0
             while head < q.count {
                 let p = q[head]; head += 1
+                if insideDist[p] < band { touches = true }  // reaches the outline (allowing for AA rings)
                 let x = p % w, y = p / w
                 for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                     let nx = x + dx, ny = y + dy
@@ -543,7 +544,7 @@ func cleanLabels(_ v: PreparedView, _ pal: [V3], remap: [Int]? = nil, delight: B
     lab = removeLineArt(lab, w, h, pal, width: lineW, insideDist: v.sdist)
     lab = modeFilter(lab, w, h, radius: 1, iterations: 2, k: pal.count)
     if delight {
-        lab = mergeShading(lab, v.mask, pal)
+        lab = mergeShading(lab, v.mask, pal, insideDist: v.sdist, band: Float(2 * lineW + 2))
         lab = removeHighlights(lab, v.mask, pal)
     }
     lab = absorbSpecks(lab, v.mask, minSize: max(6, 4 * lineW * lineW))
