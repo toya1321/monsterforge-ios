@@ -22,7 +22,7 @@ jobs:
       - name: Generate test monsters
         run: |
           set -o pipefail
-          .build/release/mfcli cli_out medium tests/images 2>&1 | tee generate.log
+          mkdir -p cli_out/dbg && MF_DEBUG_DIR=cli_out/dbg .build/release/mfcli cli_out medium tests/images 2>&1 | tee generate.log
       - name: Validate GLBs (independent validator)
         run: |
           set -o pipefail
@@ -41,7 +41,7 @@ jobs:
       - name: Publish sample output to ci-output branch (for review)
         if: success()
         run: |
-          mkdir -p /tmp/pub && cp cli_out/*.json generate.log validate.log /tmp/pub/
+          mkdir -p /tmp/pub && cp cli_out/*.json generate.log validate.log /tmp/pub/ && cp -r cli_out/dbg /tmp/pub/
           for f in cli_out/*.glb; do case "$f" in *_lod*) ;; *) cp "$f" /tmp/pub/;; esac; done
           cd /tmp/pub && git init -q && git checkout -q -b ci-output
           git -c user.name=ci -c user.email=ci@localhost add -A

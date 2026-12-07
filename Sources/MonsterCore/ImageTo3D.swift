@@ -1156,6 +1156,10 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     let s = H / front.heightPx            // world units per front pixel
     let ground = (P["ground"] ?? 1) > 0.5
     let tMap = inflationMap(front, roundness: round, ground: ground)
+    if let dir = ProcessInfo.processInfo.environment["MF_DEBUG_DIR"] {
+        let d = tMap.withUnsafeBufferPointer { Data(buffer: $0) }
+        try? d.write(to: URL(fileURLWithPath: dir).appendingPathComponent("tmap_\(spec.name)_\(front.mask.w)x\(front.mask.h).f32"))
+    }
     let w = front.mask.w
     // per-row depth from the side view (scale + centre), else plain inflation
     var rowK = [Float](repeating: thick, count: front.mask.h)
