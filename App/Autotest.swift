@@ -34,9 +34,15 @@ struct Autotest {
         return true
     }
 
+    /// Asks CI for a screenshot and waits until CI confirms (Documents/shot_n.done), max 40 s.
     func shot(_ n: Int, _ what: String) async {
+        try? await Task.sleep(nanoseconds: 1_500_000_000)  // let the preview settle
         log("SHOT \(n) \(what)")
-        try? await Task.sleep(nanoseconds: 2_500_000_000)
+        let done = studio.docs.appendingPathComponent("shot_\(n).done")
+        let t0 = Date()
+        while !FileManager.default.fileExists(atPath: done.path) && Date().timeIntervalSince(t0) < 40 {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
     }
 
     func run() async {

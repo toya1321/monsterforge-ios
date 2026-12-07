@@ -100,11 +100,12 @@ struct MonsterPreview: UIViewRepresentable {
             let ambNode = SCNNode()
             ambNode.light = amb
             scene.rootNode.addChildNode(ambNode)
-            let floor = SCNFloor()
-            floor.reflectivity = 0
-            floor.firstMaterial?.diffuse.contents = UIColor(red: 0.78, green: 0.83, blue: 0.8, alpha: 1)
-            floor.firstMaterial?.lightingModel = .lambert
-            scene.rootNode.addChildNode(SCNNode(geometry: floor))
+            let ground = SCNPlane(width: 8, height: 8)
+            ground.firstMaterial?.diffuse.contents = UIColor(red: 0.78, green: 0.83, blue: 0.8, alpha: 1)
+            ground.firstMaterial?.lightingModel = .lambert
+            let groundNode = SCNNode(geometry: ground)
+            groundNode.eulerAngles.x = -.pi / 2
+            scene.rootNode.addChildNode(groundNode)
             scene.rootNode.addChildNode(modelNode)
             scene.rootNode.addChildNode(boneNode)
             snapCamera(0, in: nil)
