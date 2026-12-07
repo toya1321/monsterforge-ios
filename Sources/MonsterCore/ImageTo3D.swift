@@ -618,18 +618,14 @@ func removeHighlights(_ lab: [Int], _ mask: Mask, _ pal: [V3]) -> [Int] {
             }
         }
         let pale = hsv[L].v > 0.8 && hsv[L].s < 0.25
-        if hsv[L].v > 0.75 && q.count > 20 {
-            let tot = nb.values.reduce(0, +), dk = nb.filter { lum[$0.key] < 0.3 }.values.reduce(0, +)
-            let d = nb.max(by: { $0.value < $1.value })
-            print("HL L=\(L) hsv=\(hsv[L]) n=\(q.count)/\(mask.count) out=\(touchesOutside) dark=\(dk)/\(tot) dom=\(d.map { "\($0.key) s=\(hsv[$0.key].s)" } ?? "-")")
-        }
         // gloss may touch the outline (rim light / reflections) when it is small
         let small = q.count < mask.count / 12
         guard pale, !touchesOutside || small, q.count < mask.count / 8,
               let dom = nb.max(by: { $0.value < $1.value }) else { continue }
         let total = nb.values.reduce(0, +)
         let dark = nb.filter { lum[$0.key] < 0.3 }.values.reduce(0, +)
-        if Float(dark) < 0.05 * Float(total) && hsv[dom.key].s >= 0.15 {
+        if Float(dark) < 0.35 * Float(total)  // eyes are mostly ringed by dark outline/pupil; gloss is not
+            && hsv[dom.key].s >= 0.15 {
             for p in q { out[p] = dom.key }
         }
     }
