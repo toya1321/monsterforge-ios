@@ -1648,7 +1648,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             let dk = edt(kept.map { !$0 }, mw, mhh)
             for i in 0..<(mw * mhh) where isMain[i] && dk[i] > 3.5 { m2.m[i] = false }
         }
-        if m2.count > front.mask.count / 8 {
+        if m2.count > front.mask.count / 25 {  // the body can be small next to big wings and limbs
             inflV = PreparedView(img: front.img, mask: m2)
             groundBody = ground && Float(inflV.y1) >= Float(front.y1) - 0.04 * front.heightPx
         }
