@@ -78,7 +78,7 @@ struct ContentView: View {
                 chip(opts.playing ? "停止" : "再生", on: !opts.playing) { opts.playing.toggle() }
                 Spacer()
                 Image(systemName: "sun.max").font(.caption)
-                Slider(value: $opts.lightAngle, in: -180...180).frame(width: 90)
+                Slider(value: $opts.lightAngle, in: -180...180).frame(minWidth: 50, maxWidth: 80)
             }
         }
         .padding(8)
@@ -111,7 +111,7 @@ struct ContentView: View {
 
 func chip(_ label: String, on: Bool, action: @escaping () -> Void) -> some View {
     Button(action: action) {
-        Text(label).font(.caption).padding(.horizontal, 10).padding(.vertical, 5)
+        Text(label).font(.caption).lineLimit(1).fixedSize().padding(.horizontal, 8).padding(.vertical, 5)
             .background(on ? Color.accentColor : Color(.tertiarySystemBackground), in: Capsule())
             .foregroundStyle(on ? Color.white : Color.primary)
     }
