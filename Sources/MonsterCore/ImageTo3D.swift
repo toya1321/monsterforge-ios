@@ -804,42 +804,68 @@ struct PreparedView {
     }
 }
 
-/// Inflation height map (pixels): circular cross-sections based on the local medial radius,
-/// so thin parts become thin tubes and wide parts become round bodies (not a flat extrusion).
-/// With `ground`, the bottom edge counts as floor contact, giving a flat, full-depth base.
-func inflationMap(_ v: PreparedView, roundness: Float, ground: Bool) -> [Float] {
-    let w = v.mask.w, h = v.mask.h
-    let din: [Float] = (0..<(w * h)).map { v.mask.m[$0] ? (ground ? v.groundDist[$0] : v.sdist[$0]) : 0 }
-    // coarse max grid accelerates the local medial-radius search
-    let cs = 4
-    let cw = (w + cs - 1) / cs, ch = (h + cs - 1) / cs
-    var cmax = [Float](repeating: 0, count: cw * ch)
-    for y in 0..<h { for x in 0..<w { let c = (y / cs) * cw + x / cs; cmax[c] = max(cmax[c], din[y * w + x]) } }
-    var t = [Float](repeating: 0, count: w * h)
-    for y in 0..<h {
-        for x in 0..<w {
-            let i = y * w + x
-            let d = din[i]
-            if !v.mask.m[i] || d <= 0 { t[i] = v.sdist[i]; continue }
-            let r = d + 1
-            var M = d
-            let cx0 = max(0, Int((Float(x) - r) / Float(cs))), cx1 = min(cw - 1, Int((Float(x) + r) / Float(cs)))
-            let cy0 = max(0, Int((Float(y) - r) / Float(cs))), cy1 = min(ch - 1, Int((Float(y) + r) / Float(cs)))
-            for cy in cy0...cy1 {
-                for cxx in cx0...cx1 {
-                    let m = cmax[cy * cw + cxx]
-                    if m <= M { continue }
-                    let dx = Float(cxx * cs + cs / 2 - x), dy = Float(cy * cs + cs / 2 - y)
-                    if dx * dx + dy * dy <= (r + Float(cs)) * (r + Float(cs)) { M = m }
-                }
+/// Solves  ∇²u = -1  inside the region, u = 0 outside (coarse-to-fine SOR).
+/// sqrt(4u) of a disc is exactly a hemisphere; thin parts become round tubes; no ridges.
+func poissonInflate(_ inside: [Bool], _ w: Int, _ h: Int) -> [Float] {
+    var u = [Float](repeating: 0, count: w * h)
+    var iters = 40
+    if w * h > 3000 && w > 8 && h > 8 {
+        let cw = (w + 1) / 2, ch = (h + 1) / 2
+        var cin = [Bool](repeating: false, count: cw * ch)
+        for y in 0..<ch {
+            for x in 0..<cw {
+                var c = 0
+                for dy in 0...1 { for dx in 0...1 {
+                    let xx = 2 * x + dx, yy = 2 * y + dy
+                    if xx < w && yy < h && inside[yy * w + xx] { c += 1 }
+                } }
+                cin[y * cw + x] = c >= 2
             }
-            let circ = sqrt(max(0, d * (2 * M - d)))
-            t[i] = d + (circ - d) * roundness
+        }
+        let uc = poissonInflate(cin, cw, ch)
+        for y in 0..<h { for x in 0..<w where inside[y * w + x] { u[y * w + x] = 4 * uc[(y / 2) * cw + x / 2] } }
+    } else {
+        iters = 600
+    }
+    let omega: Float = 1.85
+    for _ in 0..<iters {
+        for y in 0..<h {
+            for x in 0..<w where inside[y * w + x] {
+                let l = x > 0 ? u[y * w + x - 1] : 0, r = x < w - 1 ? u[y * w + x + 1] : 0
+                let t = y > 0 ? u[(y - 1) * w + x] : 0, b = y < h - 1 ? u[(y + 1) * w + x] : 0
+                let i = y * w + x
+                u[i] += omega * ((l + r + t + b + 1) / 4 - u[i])
+            }
         }
     }
-    // smooth the whole height field (inside and the signed outside) for round, facet-free surfaces
-    let r = max(1, Int(v.heightPx / 100))
-    for _ in 0..<3 { t = boxBlur(t, w, h, radius: r) }
+    return u
+}
+
+/// Height map (pixels) of the inflated surface. Inside: sqrt(c·u) with c from `roundness`
+/// (c = 4: spheres for round blobs). Outside: the negative distance, so the field's sign is right.
+/// With `ground`, the region is extended below the bottom edge: the floor contact is not an
+/// outline, so the body keeps its full depth down to a flat base.
+func inflationMap(_ v: PreparedView, roundness: Float, ground: Bool) -> [Float] {
+    let w = v.mask.w, h = v.mask.h
+    var region = v.mask.m
+    var H2 = h
+    if ground {
+        let ext = max(8, Int(v.heightPx / 2))
+        H2 = h + ext
+        region = [Bool](repeating: false, count: w * H2)
+        for i in 0..<(w * h) { region[i] = v.mask.m[i] }
+        let contactRows = max(1, Int(v.heightPx / 40))
+        for x in 0..<w {
+            var touches = false
+            for y in max(0, v.y1 - contactRows)...v.y1 where v.mask.m[y * w + x] { touches = true; break }
+            if touches { for y in (v.y1 + 1)..<H2 { region[y * w + x] = true } }
+        }
+    }
+    let u = poissonInflate(region, w, H2)
+    let c = 2 + 2 * clamp01(roundness)
+    var t = [Float](repeating: 0, count: w * h)
+    for i in 0..<(w * h) { t[i] = v.mask.m[i] ? sqrt(max(0, c * u[i])) : v.sdist[i] }
+    t = boxBlur(t, w, h, radius: 1)
     return t
 }
 
