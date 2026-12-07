@@ -33,6 +33,7 @@ specs.append(imageSpec(name: "img_round_bottom", front: "bobbin_front.png"))
 specs.append(imageSpec(name: "img_pixel_art", front: "bobbin_pixel.png"))
 specs.append(imageSpec(name: "img_rimshine", front: "rimshine_front.png"))
 specs.append(imageSpec(name: "img_underside", front: "pebble_front.png"))
+specs.append(imageSpec(name: "img_ragged", front: "ragged_front.png"))
 specs.append(imageSpec(name: "img_mochi_noground", front: "mochibun_front.png", params: ["ground": 0]))
 specs.append(imageSpec(name: "img_shaded_raw", front: "emberpup_front.png", params: ["delight": 0]))
 

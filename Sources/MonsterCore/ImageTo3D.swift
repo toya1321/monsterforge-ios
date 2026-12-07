@@ -1094,8 +1094,11 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     }
     let cx = front.centerX, by1 = Float(front.y1)
     func toPix(_ p: V3) -> (Float, Float) { (p.x / s + cx, by1 - p.y / s) }
+    // with ground contact everything below baseH is an extrusion of the cross-section at baseH:
+    // the lowest image rows (ragged cut-out edge, contact shadow) never make the base bumpy
+    let baseH = ground ? 0.06 * H : -Float.greatestFiniteMagnitude
     func field(_ p: V3) -> Float {
-        let (px, py) = toPix(p)
+        let (px, py) = toPix(V3(p.x, max(p.y, baseH), p.z))
         let t = front.bilinear(tMap, px, py, outside: -1e3)
         let ry = min(max(Int(py.rounded()), 0), front.mask.h - 1)
         let k = t > 0 ? rowK[ry] : 1
