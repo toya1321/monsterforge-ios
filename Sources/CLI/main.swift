@@ -1,4 +1,5 @@
 import Foundation
+setvbuf(stdout, nil, _IONBF, 0)  // keep the log complete if a build crashes
 
 // macOS command-line harness for CI: generates monsters with the exact same code as the iOS app
 // and writes GLB + JSON so they can be validated independently.
@@ -60,6 +61,7 @@ specs.append(imageSpec(name: "img_shaded_raw", front: "emberpup_front.png", para
 var failures = 0
 for spec in specs {
     let t0 = Date()
+    print("> \(spec.name)")
     let m = buildMonster(spec, quality: quality)
     let rig = Rig(m.bones, kind: m.animKind)
     let baked = bake(rig, fps: quality.fps)
