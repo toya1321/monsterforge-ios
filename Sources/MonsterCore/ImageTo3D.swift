@@ -560,6 +560,17 @@ func mergeShading(_ lab: [Int], _ mask: Mask, _ pal: [V3], insideDist: [Float], 
     for a in 0..<n where !spot[a] && !thin[a] {
         for b in contact[a].keys where !spot[b] && !thin[b] && sameMaterial(a, b) { parent[find(a)] = find(b) }
     }
+    // thin strokes (anti-aliasing, painted shadow lines) of the same hue as a neighbouring region
+    // belong to that material: attach them to the neighbour with the largest contact
+    for a in 0..<n where thin[a] && hsv[labelOf[a]].s >= 0.15 {
+        var best = -1, bestC = 0
+        for (b, c) in contact[a] where !thin[b] && !spot[b] && c > bestC {
+            let A = hsv[labelOf[a]], B = hsv[labelOf[b]]
+            let dh = min(abs(A.h - B.h), 1 - abs(A.h - B.h))
+            if B.s >= 0.15 && dh < 0.05 { best = b; bestC = c }
+        }
+        if best >= 0 { parent[find(a)] = find(best) }
+    }
     var groups = [Int: [Int]]()
     for a in 0..<n { groups[find(a), default: []].append(a) }
     var out = lab
@@ -606,7 +617,10 @@ func removeHighlights(_ lab: [Int], _ mask: Mask, _ pal: [V3]) -> [Int] {
             }
         }
         let pale = hsv[L].v > 0.8 && hsv[L].s < 0.25
-        guard pale, !touchesOutside, q.count < mask.count / 8, let dom = nb.max(by: { $0.value < $1.value }) else { continue }
+        // gloss may touch the outline (rim light / reflections) when it is small
+        let small = q.count < mask.count / 40
+        guard pale, !touchesOutside || small, q.count < mask.count / 8,
+              let dom = nb.max(by: { $0.value < $1.value }) else { continue }
         let total = nb.values.reduce(0, +)
         let dark = nb.filter { lum[$0.key] < 0.3 }.values.reduce(0, +)
         if Float(dark) < 0.05 * Float(total) && hsv[dom.key].s >= 0.15 {
