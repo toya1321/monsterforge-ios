@@ -133,7 +133,9 @@ private func reduce(_ prims: [Prim], _ src: LOD, cell: Float, target: Int, allPr
     let labels = assignSlots(src.verts, allPrims)
     var (v, f) = decimate(src.verts, src.faces, target: target, labels: labels)
     projectToSurface(prims, &v, cell, iters: 2, maxStep: cell * 0.5)
-    return LOD(verts: v, faces: f, normals: surfaceNormals(prims, v, cell))
+    let n = surfaceNormals(prims, v, cell)
+    fixOrientation(v, &f, n)  // final guarantee: no face is wound against the surface normal
+    return LOD(verts: v, faces: f, normals: n)
 }
 
 /// spec -> sculpt -> decimate (+LODs) -> colour slots -> skin weights

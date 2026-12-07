@@ -16,11 +16,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build generator
-        run: swift build -c release 2>&1 | tee build.log
+        run: |
+          set -o pipefail
+          swift build -c release 2>&1 | tee build.log
       - name: Generate test monsters
-        run: .build/release/mfcli cli_out medium tests/images 2>&1 | tee generate.log
+        run: |
+          set -o pipefail
+          .build/release/mfcli cli_out medium tests/images 2>&1 | tee generate.log
       - name: Validate GLBs (independent validator)
         run: |
+          set -o pipefail
           python3 -m venv .venv && .venv/bin/pip install -q numpy
           .venv/bin/python tests/verify_glb.py cli_out/*.glb | tee validate.log
       - uses: actions/upload-artifact@v4

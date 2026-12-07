@@ -1137,14 +1137,18 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                     field(v + V3(0, 0, cell * 0.5)) - field(v - V3(0, 0, cell * 0.5))))
         }
     }
-    let main = LOD(verts: dv, faces: df, normals: normalsOf(dv))
+    let dn = normalsOf(dv)
+    fixOrientation(dv, &df, dn)  // final guarantee: no see-through (back-facing) triangles
+    let main = LOD(verts: dv, faces: df, normals: dn)
     var lodList: [LOD] = []
     if lods {
         var src = main
         for r: Float in [0.45, 0.18] {
             var (lv, lf) = decimate(src.verts, src.faces, target: Int(Float(budget) * r))
             fair(&lv, lf)
-            let l = LOD(verts: lv, faces: lf, normals: normalsOf(lv))
+            let ln = normalsOf(lv)
+            fixOrientation(lv, &lf, ln)
+            let l = LOD(verts: lv, faces: lf, normals: ln)
             lodList.append(l)
             src = l
         }
