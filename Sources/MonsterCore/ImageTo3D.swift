@@ -854,11 +854,13 @@ func inflationMap(_ v: PreparedView, roundness: Float, ground: Bool) -> [Float] 
         H2 = h + ext
         region = [Bool](repeating: false, count: w * H2)
         for i in 0..<(w * h) { region[i] = v.mask.m[i] }
-        let contactRows = max(1, Int(v.heightPx / 40))
+        // contact band: the lowest ~12% of the figure. A rounded bottom only touches the floor at
+        // one point; using a band keeps the whole lower body evenly deep (no bulge under the face).
+        let band = max(2, Int(v.heightPx * 0.12))
         for x in 0..<w {
-            var touches = false
-            for y in max(0, v.y1 - contactRows)...v.y1 where v.mask.m[y * w + x] { touches = true; break }
-            if touches { for y in (v.y1 + 1)..<H2 { region[y * w + x] = true } }
+            var lowest = -1
+            for y in stride(from: v.y1, through: max(0, v.y1 - band), by: -1) where v.mask.m[y * w + x] { lowest = y; break }
+            if lowest >= 0 { for y in (lowest + 1)..<H2 { region[y * w + x] = true } }
         }
     }
     let u = poissonInflate(region, w, H2)
