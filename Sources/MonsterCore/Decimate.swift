@@ -4,7 +4,7 @@ import simd
 /// Quadric edge-collapse decimation (Garland-Heckbert) with link-condition and fold-over checks.
 /// `labels`: per-vertex colour slot; edges between different labels are collapsed last.
 func decimate(_ vIn: [V3], _ fIn: [Tri], target: Int, labels: [Int]? = nil,
-              boundaryPenalty: Double = 50) -> ([V3], [Tri]) {
+              boundaryPenalty: Double = 50, minQuality: Double = 0) -> ([V3], [Tri]) {
     if fIn.count <= target { return (vIn, fIn) }
     var V = vIn.map { SIMD3<Double>(Double($0.x), Double($0.y), Double($0.z)) }
     var F = fIn.map { [Int($0.x), Int($0.y), Int($0.z)] }
@@ -80,6 +80,16 @@ func decimate(_ vIn: [V3], _ fIn: [Tri], target: Int, labels: [Int]? = nil,
                 let n1 = simd_cross(po[1] - po[0], po[2] - po[0])
                 let l1 = simd_length(n1)
                 if l1 < 1e-14 || simd_dot(n0, n1) < 0.3 * simd_length(n0) * l1 { ok = false; break outer }
+                if minQuality > 0 {
+                    // triangle shape (1 = equilateral). Long slivers make interpolated normals
+                    // streaky, which shows as jagged toon-shading bands.
+                    func quality(_ p: [SIMD3<Double>], _ n: SIMD3<Double>) -> Double {
+                        let e = simd_length_squared(p[1] - p[0]) + simd_length_squared(p[2] - p[1]) + simd_length_squared(p[0] - p[2])
+                        return e > 0 ? 2 * 1.7320508 * simd_length(n) / e : 0
+                    }
+                    let q1 = quality(po, n1)
+                    if q1 < minQuality && q1 < quality([V[f[0]], V[f[1]], V[f[2]]], n0) { ok = false; break outer }
+                }
             }
         }
         if !ok { continue }

@@ -1386,7 +1386,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             vs[i] = l > cell ? p0 + d * (cell / l) : p
         }
     }
-    var (dv, df) = decimate(mesh.verts, mesh.faces, target: budget)  // colours come from the texture
+    var (dv, df) = decimate(mesh.verts, mesh.faces, target: budget, minQuality: 0.3)  // colours come from the texture
     lap("decimate")
     fair(&dv, df)
     lap("fair")
@@ -1405,7 +1405,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     if lods {
         var src = main
         for r: Float in [0.45, 0.18] {
-            var (lv, lf) = decimate(src.verts, src.faces, target: Int(Float(budget) * r))
+            var (lv, lf) = decimate(src.verts, src.faces, target: Int(Float(budget) * r), minQuality: 0.25)
             fair(&lv, lf)
             let ln = normalsOf(lv)
             fixOrientation(lv, &lf, ln)
