@@ -334,7 +334,10 @@ func cleanLabels(_ v: PreparedView, _ pal: [V3]) -> [Int] {
     lab = removeLineArt(lab, w, h, pal, width: lineW, insideDist: v.sdist)
     lab = modeFilter(lab, w, h, radius: 1, iterations: 2, k: pal.count)
     // outside the silhouette: nearest inside label (BFS), so rim texels never show background
-    var out = (0..<(w * h)).map { v.mask.m[$0] ? lab[$0] : -1 }
+    // the silhouette rim band still carries anti-aliased outline colours: refill it from inside too
+    let band = Float(lineW + 1)
+    var out = (0..<(w * h)).map { v.mask.m[$0] && v.sdist[$0] >= band ? lab[$0] : -1 }
+    if !out.contains(where: { $0 >= 0 }) { out = (0..<(w * h)).map { v.mask.m[$0] ? lab[$0] : -1 } }
     var q = (0..<(w * h)).filter { out[$0] >= 0 }
     var head = 0
     while head < q.count {
