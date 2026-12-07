@@ -158,28 +158,32 @@ func chamfer(_ inside: [Bool], _ w: Int, _ h: Int) -> [Float] {
 /// Exact Euclidean distance transform (Felzenszwalb & Huttenlocher): distance from each `true`
 /// pixel to the nearest `false` pixel (0 for false pixels).
 func edt(_ inside: [Bool], _ w: Int, _ h: Int) -> [Float] {
-    let INF: Float = 1e12
-    var f = inside.map { $0 ? INF : 0 }
-    func dt1(_ g: [Float]) -> [Float] {
+    let INF = 1e20
+    var f = inside.map { $0 ? INF : 0.0 }
+    func dt1(_ g: [Double]) -> [Double] {
         let n = g.count
-        var d = [Float](repeating: 0, count: n), v = [Int](repeating: 0, count: n), z = [Float](repeating: 0, count: n + 1)
+        var d = [Double](repeating: 0, count: n), v = [Int](repeating: 0, count: n)
+        var z = [Double](repeating: 0, count: n + 1)
         var k = 0
         z[0] = -INF; z[1] = INF
-        for q in 1..<n {
-            var sq: Float = 0
-            repeat {
-                let p = v[k]
-                sq = ((g[q] + Float(q * q)) - (g[p] + Float(p * p))) / Float(2 * q - 2 * p)
-                if sq <= z[k] { k -= 1 } else { break }
-            } while k >= 0
-            k += 1
-            v[k] = q; z[k] = sq; z[k + 1] = INF
+        if n > 1 {
+            for q in 1..<n {
+                var sq = 0.0
+                while true {
+                    let p = v[k]
+                    sq = ((g[q] + Double(q * q)) - (g[p] + Double(p * p))) / Double(2 * q - 2 * p)
+                    if sq <= z[k] && k > 0 { k -= 1 } else { break }
+                }
+                if sq <= z[k] { v[k] = q; z[k] = -INF; z[k + 1] = INF; continue }
+                k += 1
+                v[k] = q; z[k] = sq; z[k + 1] = INF
+            }
         }
         k = 0
         for q in 0..<n {
-            while z[k + 1] < Float(q) { k += 1 }
+            while z[k + 1] < Double(q) { k += 1 }
             let p = v[k]
-            d[q] = Float((q - p) * (q - p)) + g[p]
+            d[q] = Double((q - p) * (q - p)) + g[p]
         }
         return d
     }
@@ -191,7 +195,7 @@ func edt(_ inside: [Bool], _ w: Int, _ h: Int) -> [Float] {
         let row = dt1(Array(f[(y * w)..<(y * w + w)]))
         for x in 0..<w { f[y * w + x] = row[x] }
     }
-    return f.map { sqrt($0) }
+    return f.map { Float(sqrt(min($0, 1e12))) }
 }
 
 /// separable box blur (approximates a Gaussian after 2-3 passes)
