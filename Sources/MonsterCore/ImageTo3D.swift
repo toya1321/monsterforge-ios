@@ -1779,8 +1779,11 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                 if rawColors && half == 0 {
                     let fx = min(max(sx, 0), Float(w - 1)), fy = min(max(sy, 0), Float(fh - 1))
                     let ix = min(Int(fx), w - 2), iy = min(Int(fy), fh - 2), ax = fx - Float(ix), ay = fy - Float(iy)
-                    let c = (front.img.rgb(ix, iy) * (1 - ax) + front.img.rgb(ix + 1, iy) * ax) * (1 - ay)
-                        + (front.img.rgb(ix, iy + 1) * (1 - ax) + front.img.rgb(ix + 1, iy + 1) * ax) * ay
+                    let c00: V3 = front.img.rgb(ix, iy), c10: V3 = front.img.rgb(ix + 1, iy)
+                    let c01: V3 = front.img.rgb(ix, iy + 1), c11: V3 = front.img.rgb(ix + 1, iy + 1)
+                    let top: V3 = c00 * (1 - ax) + c10 * ax
+                    let bot: V3 = c01 * (1 - ax) + c11 * ax
+                    let c: V3 = top * (1 - ay) + bot * ay
                     let o = (Y * AW + X) * 4
                     atlas[o] = UInt8(clamp01(c.x) * 255); atlas[o + 1] = UInt8(clamp01(c.y) * 255)
                     atlas[o + 2] = UInt8(clamp01(c.z) * 255)
