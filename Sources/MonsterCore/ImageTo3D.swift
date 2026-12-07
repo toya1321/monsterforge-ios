@@ -1515,7 +1515,9 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                 for y in ya...yb {
                     for x in xa...xb {
                         let d = simd_distance(SIMD2(Float(x), Float(y)), p)
-                        if d <= rr && front.sdist[y * mw + x] < 0.6 * core { m2.m[y * mw + x] = false }
+                        // only pixels of something about as thick as this limb: the body next to
+                        // the limb's root is thicker and stays
+                        if d <= rr && front.sdist[y * mw + x] <= st.r[i] * 1.25 + 1 { m2.m[y * mw + x] = false }
                     }
                 }
             }
