@@ -1179,7 +1179,12 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     let pad = 4 * cell + 4 * s  // the surface must never touch the grid border (would leave holes)
     let lo = V3((Float(front.x0) - cx) * s - pad, -pad, -maxDepth - pad)
     let hi = V3((Float(front.x1) - cx) * s + pad, H + pad, maxDepth + pad)
+    let dbg = ProcessInfo.processInfo.environment["MF_DEBUG"] != nil
+    var tick = Date()
+    func lap(_ n: String) { if dbg { print("  t \(n): \(String(format: "%.2f", Date().timeIntervalSince(tick)))s"); tick = Date() } }
+    lap("prep")
     let mesh = meshImplicit(field, lo: lo, hi: hi, h: cell, smoothIters: 6)
+    lap("mesh \(mesh.verts.count)v")
 
     // colours: flat palette regions. Front view for the front half; the (mirrored) back view
     // for the back half, or — without a back view — a heavily smoothed front map (body colours
@@ -1255,6 +1260,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             }
         }
     }
+    lap("texture")
     let texture = TextureAtlas(w: AW, h: AH, rgba: atlas, uvOf: { p, back in
         let (px, py) = toPix(p)
         let cxp = min(max(px, 0.5), Float(w) - 0.5), cyp = min(max(py, 0.5), Float(fh) - 0.5)
@@ -1308,7 +1314,9 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         }
     }
     var (dv, df) = decimate(mesh.verts, mesh.faces, target: budget)  // colours come from the texture
+    lap("decimate")
     fair(&dv, df)
+    lap("fair")
     func normalsOf(_ vs: [V3]) -> [V3] {
         vs.map { v in
             unit(V3(field(v + V3(cell * 0.5, 0, 0)) - field(v - V3(cell * 0.5, 0, 0)),
@@ -1319,6 +1327,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     let dn = normalsOf(dv)
     fixOrientation(dv, &df, dn)  // final guarantee: no see-through (back-facing) triangles
     let main = LOD(verts: dv, faces: df, normals: dn)
+    lap("normals")
     var lodList: [LOD] = []
     if lods {
         var src = main
