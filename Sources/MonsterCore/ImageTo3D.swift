@@ -1451,6 +1451,25 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             for i in 1...n { pts.append(a + (p - a) * (Float(i) / Float(n))) }
         }
         guard pts.count >= 4 else { continue }
+        if k != "wing" {
+            // a hand-drawn line is rarely on the middle of the limb: pull each point to the
+            // thickest spot nearby (the limb's centre line), then smooth out the wobble
+            let rs = 6
+            pts = pts.map { p in
+                var best = p, bd = sdAt(p)
+                for dy in -rs...rs { for dx in -rs...rs where dx * dx + dy * dy <= rs * rs {
+                    let q = p + SIMD2(Float(dx), Float(dy))
+                    let d = sdAt(q) - 0.25 * Float(dx * dx + dy * dy).squareRoot()  // prefer staying close
+                    if d > bd { bd = d; best = q }
+                } }
+                return best
+            }
+            for _ in 0..<3 {
+                var sm = pts
+                for i in 1..<(pts.count - 1) { sm[i] = (pts[max(i - 2, 0)] + pts[i - 1] + pts[i] + pts[i + 1] + pts[min(i + 2, pts.count - 1)]) / 5 }
+                pts = sm
+            }
+        }
         let sd = pts.map { max(sdAt($0), 1.5) }
         let tail = sd[(sd.count / 4)...].sorted()
         let cap = tail[tail.count / 2] * 1.6   // where strokes cross a clump the distance is too big
@@ -1724,8 +1743,8 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                 let half = l >= 0 ? max(Float(r - l) / 2, 1) : 1
                 let mid = l >= 0 ? Float(l + r) / 2 : cx
                 let u = min(abs(root.x - mid) / half, 1)
-                var depth: Float = 0
-                for x in 0..<w { depth = max(depth, tMap[ry * w + x] * rowK[ry] * s) }
+                var depth: Float = 0   // the body's greatest depth: tentacles spread around all of it
+                for y in 0..<front.mask.h { for x in 0..<w { depth = max(depth, tMap[y * w + x] * rowK[y] * s) } }
                 ringZ[si] = (n % 2 == 0 ? 1 : -1) * 0.6 * depth * (1 - u * u).squareRoot()
             }
         }
