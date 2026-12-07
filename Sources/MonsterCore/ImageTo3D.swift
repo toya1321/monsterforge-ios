@@ -858,6 +858,58 @@ func unifyMaterials(_ lab: [Int], _ v: PreparedView, _ pal: [V3], band: Float) -
         let pattern = n >= 6 && (inked || (crisp && !hugsOutline))
         if !pattern { for p in q { out[p] = base } }
     }
+    // A pattern whose tone is close to a shadow tone shares its colour cluster, so the test above
+    // sees one big shadow region. Look again with finer clusters: a darker, crisp-edged blob of the
+    // same material that does not hug the outline is a marking and comes back.
+    let paint = smoothPaint(v.img, mask)
+    var samples = [V3]()
+    for i in 0..<(w * h) where mask.m[i] { samples.append(paint.rgb(i % w, i / w)) }
+    let fine = quantize(samples, k: min(pal.count + 8, 24))
+    let flab = labelMap(paint, fine)
+    let fhsv = fine.map(hsvOf)
+    var fseen = [Bool](repeating: false, count: w * h)
+    for s0 in 0..<(w * h) where mask.m[s0] && !fseen[s0] {
+        let F = flab[s0]
+        q.removeAll(keepingCapacity: true); q.append(s0); fseen[s0] = true
+        var head = 0, rim = 0, border = 0, edges = 0
+        var step: Float = 0
+        var coarse = [Int: Int]()
+        while head < q.count {
+            let p = q[head]; head += 1
+            if v.sdist[p] < band { rim += 1 }
+            coarse[out[p], default: 0] += 1
+            let x = p % w, y = p / w
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let nx = x + dx, ny = y + dy
+                if nx < 0 || ny < 0 || nx >= w || ny >= h { continue }
+                let n2 = ny * w + nx
+                if flab[n2] == F { if !fseen[n2] && mask.m[n2] { fseen[n2] = true; q.append(n2) }; continue }
+                border += 1
+                guard mask.m[n2] else { continue }
+                let gap = abs(lum(fine[F]) - lum(fine[flab[n2]]))
+                guard gap > 0.03 else { continue }
+                edges += 1
+                let xa = min(max(x - 2 * dx, 0), w - 1), ya = min(max(y - 2 * dy, 0), h - 1)
+                let xb = min(max(nx + 2 * dx, 0), w - 1), yb = min(max(ny + 2 * dy, 0), h - 1)
+                step += min(abs(lum(blurred(ya * w + xa)) - lum(blurred(yb * w + xb))) / gap, 1.5)
+            }
+        }
+        let n = q.count
+        guard n >= 6, n < mask.count / 10, Float(rim) / Float(n) < 0.15,
+              let cur = coarse.max(by: { $0.value < $1.value })?.key, cur >= 0, cur < pal.count else { continue }
+        // only blobs that were flattened into a body colour, darker than it, same hue
+        let B = hsv[cur], T = fhsv[F]
+        let dh = min(abs(B.h - T.h), 1 - abs(B.h - T.h))
+        guard B.s > 0.25, T.s > 0.25, dh < 0.05, T.v < B.v - 0.06,
+              edges > 0, step / Float(edges) > 0.6, Float(edges) > 0.6 * Float(border) else { continue }
+        // closest existing tone that is not the body colour itself
+        var best = -1, bd = Float.infinity
+        for (i, c) in pal.enumerated() where i != cur {
+            let d = simd_length(c - fine[F])
+            if d < bd { bd = d; best = i }
+        }
+        if best >= 0 && bd < 0.2 { for p in q { out[p] = best } }
+    }
     return out
 }
 
@@ -1362,9 +1414,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     let frontPaint = delightOn ? smoothPaint(front.img, front.mask) : front.img
     for i in 0..<(front.mask.w * front.mask.h) where front.mask.m[i] { samples.append(frontPaint.rgb(i % w, i / w)) }
     if let bv = back { for i in 0..<(bv.mask.w * bv.mask.h) where bv.mask.m[i] { samples.append(bv.img.rgb(i % bv.mask.w, i / bv.mask.w)) } }
-    // with de-lighting, extra clusters keep a pattern tone apart from a nearby shadow tone (shadow
-    // tones are merged again later, patterns are kept)
-    var palette = quantize(samples, k: min(max(ncol, 2) + (delightOn ? 3 : 0), 19))
+    var palette = quantize(samples, k: min(max(ncol, 2), 16))
     // drop tiny clusters (anti-aliasing colours) by merging them into their nearest neighbour
     do {
         var cnt = [Int](repeating: 0, count: palette.count)
