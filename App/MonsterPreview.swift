@@ -140,7 +140,8 @@ struct MonsterPreview: UIViewRepresentable {
         func snapCamera(_ mode: Int, in v: SCNView?) {
             let yaw: Float = [0.6, 0, .pi / 2, .pi][min(max(mode, 0), 3)]
             let d = radius * 3.9
-            let pos = SCNVector3(center.x + d * sin(yaw), center.y + d * 0.35, center.z + d * cos(yaw))
+            let lift: Float = mode == 0 ? 0.35 : 0.06  // front/side/back: nearly level, so the outline matches the drawing
+            let pos = SCNVector3(center.x + d * sin(yaw), center.y + d * lift, center.z + d * cos(yaw))
             cameraNode.position = pos
             cameraNode.look(at: center)
             v?.pointOfView = cameraNode

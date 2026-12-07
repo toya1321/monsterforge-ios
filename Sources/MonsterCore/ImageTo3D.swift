@@ -708,6 +708,44 @@ func interiorStrokes(_ v: PreparedView, _ pal: [V3], remap: [Int]?, lineW: Int) 
     return out
 }
 
+/// Anti-aliasing colours (grey ring inside an eye white, brown/dark-blue fringe around an
+/// outline) sit between two neighbouring colours. Give each such pixel to the nearer of the two.
+func deAlias(_ lab: [Int], _ w: Int, _ h: Int, _ pal: [V3], iterations: Int = 3) -> [Int] {
+    var cur = lab
+    for _ in 0..<iterations {
+        var next = cur
+        var changed = false
+        for y in 0..<h {
+            for x in 0..<w {
+                let L = cur[y * w + x]
+                var nbs = [Int]()
+                for dy in -1...1 { for dx in -1...1 {
+                    let nx = x + dx, ny = y + dy
+                    if nx < 0 || ny < 0 || nx >= w || ny >= h { continue }
+                    let l = cur[ny * w + nx]
+                    if l != L && !nbs.contains(l) { nbs.append(l) }
+                } }
+                guard nbs.count >= 2 else { continue }
+                let c = pal[L]
+                var bestD: Float = 0.15, pick = -1
+                for i in 0..<nbs.count { for j in (i + 1)..<nbs.count {
+                    let a = pal[nbs[i]], b = pal[nbs[j]], ab = b - a
+                    let len2 = simd_dot(ab, ab)
+                    if len2 < 0.04 { continue }
+                    let t = simd_dot(c - a, ab) / len2
+                    if t < 0.08 || t > 0.92 { continue }
+                    let d = simd_length(c - (a + ab * t))
+                    if d < bestD { bestD = d; pick = t < 0.5 ? nbs[i] : nbs[j] }
+                } }
+                if pick >= 0 { next[y * w + x] = pick; changed = true }
+            }
+        }
+        cur = next
+        if !changed { break }
+    }
+    return cur
+}
+
 func cleanLabels(_ v: PreparedView, _ pal: [V3], remap: [Int]? = nil, delight: Bool = false) -> [Int] {
     let w = v.mask.w, h = v.mask.h
     let lineW = max(1, Int((v.heightPx / 90).rounded()))
@@ -725,6 +763,7 @@ func cleanLabels(_ v: PreparedView, _ pal: [V3], remap: [Int]? = nil, delight: B
     lab = absorbSpecks(lab, v.mask, minSize: max(6, 4 * lineW * lineW))
     // thin face lines (mouth, brows, closed eyes) are drawn features, not shading: put them back
     for (p, l) in strokes { lab[p] = l }
+    lab = deAlias(lab, w, h, pal)
     // outside the silhouette: nearest inside label (BFS), so rim texels never show background
     // the silhouette rim band still carries anti-aliased outline colours: refill it from inside too
     let band = Float(2 * lineW + 1)
@@ -869,7 +908,7 @@ struct PreparedView {
         guard raw.count > 30 else { return nil }
         let rb = raw.bbox
         // wide enough to melt pixel-art stair steps, narrow enough to keep horns/ears
-        let mk = smoothMask(raw, radius: max(1, Int((Float(rb.y1 - rb.y0) / 45 * smoothing).rounded())))
+        let mk = smoothMask(raw, radius: max(1, Int((Float(rb.y1 - rb.y0) / 60 * smoothing).rounded())))
         guard mk.count > 30 else { return nil }
         let bb = mk.bbox
         mask = mk
@@ -1047,7 +1086,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     let P = spec.params
     let size = P["size"] ?? 1, thick = P["thickness"] ?? 1, round = P["roundness"] ?? 0.85
     let ncol = Int((P["colors"] ?? 12).rounded())
-    let load: (String?) -> RGBAImage? = { n in n.flatMap { loadRGBA(MFImageDirectory.appendingPathComponent($0), maxSide: 300) } }
+    let load: (String?) -> RGBAImage? = { n in n.flatMap { loadRGBA(MFImageDirectory.appendingPathComponent($0), maxSide: 420) } }
     let smoothing = P["smooth"] ?? 1
     guard let fr = load(spec.imageFront), let front = PreparedView(fr, smoothing: smoothing) else {
         return fallbackMonster(spec, quality: quality, t0: t0)
@@ -1096,15 +1135,43 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     func toPix(_ p: V3) -> (Float, Float) { (p.x / s + cx, by1 - p.y / s) }
     // with ground contact everything below baseH is an extrusion of the cross-section at baseH:
     // the lowest image rows (ragged cut-out edge, contact shadow) never make the base bumpy
-    let baseH = ground ? 0.06 * H : -Float.greatestFiniteMagnitude
+    let baseH = ground ? 0.05 * H : -Float.greatestFiniteMagnitude
+    // per-row silhouette extents (smoothed), used to keep the extruded base inside the real outline
+    let mh = front.mask.h
+    var rowL = [Float](repeating: .nan, count: mh), rowR = [Float](repeating: .nan, count: mh)
+    for y in 0..<mh {
+        var l = -1, r = -1
+        for x in 0..<w where front.mask.m[y * w + x] { if l < 0 { l = x }; r = x }
+        if l >= 0 { rowL[y] = Float(l); rowR[y] = Float(r) }
+    }
+    let rowsWith = (0..<mh).filter { !rowL[$0].isNaN }
+    let firstRow = rowsWith.first ?? 0, lastRow = rowsWith.last ?? (mh - 1)
+    for y in 0..<mh where rowL[y].isNaN {  // gaps (should not happen after hole fill): nearest row
+        let n = y < firstRow ? firstRow : lastRow
+        rowL[y] = rowL[n]; rowR[y] = rowR[n]
+    }
+    func extent(_ py: Float) -> (Float, Float) {
+        let yc = min(max(py, Float(firstRow)), Float(lastRow))
+        let i = min(Int(yc), lastRow), j = min(i + 1, lastRow), f = yc - Float(i)
+        return (rowL[i] * (1 - f) + rowL[j] * f, rowR[i] * (1 - f) + rowR[j] * f)
+    }
     func field(_ p: V3) -> Float {
         let dy = p.y - baseH, kk = 0.05 * H  // smooth clamp: no crease where the extrusion meets the body
-        let (px, py) = toPix(V3(p.x, ground ? baseH + 0.5 * (dy + (dy * dy + kk * kk).squareRoot()) : p.y, p.z))
+        let yS = ground ? baseH + 0.5 * (dy + (dy * dy + kk * kk).squareRoot()) : p.y
+        var (px, py) = toPix(V3(p.x, yS, p.z))
+        if ground && yS != p.y {
+            // below baseH the cross-section shape comes from baseH (flat, clean base) but its width
+            // follows the real outline at this height, so the base never flares out past the drawing
+            let (_, pyReal) = toPix(p)
+            let (l0, r0) = extent(pyReal), (l1, r1) = extent(py)
+            let u = (px - l0) / max(r0 - l0, 1)
+            px = l1 + u * (r1 - l1)
+        }
         let t = front.bilinear(tMap, px, py, outside: -1e3)
         let ry = min(max(Int(py.rounded()), 0), front.mask.h - 1)
         let k = t > 0 ? rowK[ry] : 1
         let f = (abs(p.z - rowZ[ry]) - t * k * s) / max(k, 1)
-        return ground ? smax(f, -p.y, 0.04 * H) : f  // flat base with a rounded edge
+        return ground ? smax(f, -p.y, 0.05 * H) : f  // flat base with a rounded edge
     }
     var maxDepth: Float = 0
     for y in 0..<front.mask.h { for x in 0..<w { maxDepth = max(maxDepth, tMap[y * w + x] * rowK[y] * s + abs(rowZ[y])) } }
@@ -1158,6 +1225,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     var atlas = [UInt8](repeating: 255, count: AW * AH * 4)
     let k = palette.count
     var votes = [Float](repeating: 0, count: k)
+    let inkLabel = palette.map { 0.3 * $0.x + 0.59 * $0.y + 0.11 * $0.z < 0.28 }
     for (half, lab) in [(0, frontLab), (1, backLabFront)] {
         for Y in 0..<AH {
             let sy = (Float(Y) + 0.5) / Float(up) - 0.5
@@ -1166,15 +1234,18 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                 let sx = (Float(X) + 0.5) / Float(up) - 0.5
                 let x0 = Int(floor(sx))
                 for i in 0..<k { votes[i] = 0 }
-                for yy in (y0 - 1)...(y0 + 2) {
+                for yy in (y0 - 2)...(y0 + 3) {
                     let cy = min(max(yy, 0), fh - 1)
                     let dy = Float(yy) - sy
-                    for xx in (x0 - 1)...(x0 + 2) {
+                    for xx in (x0 - 2)...(x0 + 3) {
                         let cxp = min(max(xx, 0), w - 1)
                         let dx = Float(xx) - sx
-                        votes[lab[cy * w + cxp]] += exp(-(dx * dx + dy * dy) / (2 * 0.6 * 0.6))
+                        votes[lab[cy * w + cxp]] += exp(-(dx * dx + dy * dy) / (2 * 0.95 * 0.95))
                     }
                 }
+                // a wider kernel turns pixel staircases into smooth curves; ink gets a bonus so
+                // thin lines are not eaten by the wider vote
+                for i in 0..<k where inkLabel[i] { votes[i] *= 1.35 }
                 var best = 0
                 for i in 1..<k where votes[i] > votes[best] { best = i }
                 let c = palette[best]
