@@ -396,7 +396,7 @@ func shadingRemap(_ views: [PreparedView], _ pal: [V3]) -> [Int] {
 /// Component-level shading merge (de-lighting). A region is treated as painted lighting when it
 /// has the same hue as a neighbouring region it touches directly (no line between) and is
 ///  - darker and reaches the silhouette (form shadow), or
-///  - lighter (light area / soft highlight).
+///  - lighter and enclosed (light area / soft highlight).
 /// Darker enclosed blobs are kept as pattern (spots); lighter regions of a different hue
 /// (e.g. a belly patch) are kept as design.
 func mergeShading(_ lab: [Int], _ mask: Mask, _ pal: [V3]) -> [Int] {
@@ -450,9 +450,9 @@ func mergeShading(_ lab: [Int], _ mask: Mask, _ pal: [V3]) -> [Int] {
                 let dh = min(abs(a.h - b.h), 1 - abs(a.h - b.h))
                 guard dh < 0.035 else { continue }
                 let darker = a.v < b.v - 0.04, lighter = a.v > b.v + 0.04
-                // only merge into a larger region, so the base tone wins
-                guard n.pixels.count > c.pixels.count else { continue }
-                if (darker && c.touches) || lighter {
+                // shadow: darker & reaching the outline -> into the lighter neighbour
+                // light area / highlight: lighter & enclosed -> into the surrounding tone
+                if (darker && c.touches) || (lighter && !c.touches) {
                     if best == nil || cnt > best!.1 { best = (nci, cnt) }
                 }
             }
