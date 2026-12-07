@@ -393,6 +393,80 @@ func shadingRemap(_ views: [PreparedView], _ pal: [V3]) -> [Int] {
     return remap
 }
 
+/// Component-level shading merge (de-lighting). A region is treated as painted lighting when it
+/// has the same hue as a neighbouring region it touches directly (no line between) and is
+///  - darker and reaches the silhouette (form shadow), or
+///  - lighter (light area / soft highlight).
+/// Darker enclosed blobs are kept as pattern (spots); lighter regions of a different hue
+/// (e.g. a belly patch) are kept as design.
+func mergeShading(_ lab: [Int], _ mask: Mask, _ pal: [V3]) -> [Int] {
+    let w = mask.w, h = mask.h
+    let hsv = pal.map { hsvOf($0) }
+    var out = lab
+    for _ in 0..<3 {
+        var comp = [Int32](repeating: -1, count: w * h)
+        var comps: [(label: Int, pixels: [Int], touches: Bool)] = []
+        var q = [Int]()
+        for s0 in 0..<(w * h) where mask.m[s0] && comp[s0] < 0 {
+            let L = out[s0], id = Int32(comps.count)
+            q.removeAll(keepingCapacity: true)
+            q.append(s0); comp[s0] = id
+            var touches = false, head = 0
+            while head < q.count {
+                let p = q[head]; head += 1
+                let x = p % w, y = p / w
+                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let nx = x + dx, ny = y + dy
+                    if nx < 0 || ny < 0 || nx >= w || ny >= h { touches = true; continue }
+                    let n2 = ny * w + nx
+                    if !mask.m[n2] { touches = true; continue }
+                    if out[n2] == L && comp[n2] < 0 { comp[n2] = id; q.append(n2) }
+                }
+            }
+            comps.append((L, q, touches))
+        }
+        var changed = false
+        for (ci, c) in comps.enumerated() {
+            let a = hsv[c.label]
+            guard a.s >= 0.15 else { continue }
+            var contact = [Int: Int]()
+            var border = 0
+            for p in c.pixels {
+                let x = p % w, y = p / w
+                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let nx = x + dx, ny = y + dy
+                    if nx < 0 || ny < 0 || nx >= w || ny >= h { continue }
+                    let n2 = ny * w + nx
+                    guard mask.m[n2], comp[n2] != Int32(ci) else { continue }
+                    border += 1
+                    contact[Int(comp[n2]), default: 0] += 1
+                }
+            }
+            var best: (Int, Int)? = nil
+            for (nci, cnt) in contact {
+                let n = comps[nci]
+                let b = hsv[n.label]
+                guard b.s >= 0.15, cnt >= 6, Float(cnt) >= 0.25 * Float(max(border, 1)) else { continue }
+                let dh = min(abs(a.h - b.h), 1 - abs(a.h - b.h))
+                guard dh < 0.035 else { continue }
+                let darker = a.v < b.v - 0.04, lighter = a.v > b.v + 0.04
+                // only merge into a larger region, so the base tone wins
+                guard n.pixels.count > c.pixels.count else { continue }
+                if (darker && c.touches) || lighter {
+                    if best == nil || cnt > best!.1 { best = (nci, cnt) }
+                }
+            }
+            if let (nci, _) = best {
+                let L = comps[nci].label
+                for p in c.pixels { out[p] = L }
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    return out
+}
+
 /// White/pale spots inside a colour region that touch no dark pixels (pupil, line art)
 /// are painted highlights: replace them with the surrounding colour. Eyes are kept because
 /// they border a pupil or an outline.
@@ -468,7 +542,10 @@ func cleanLabels(_ v: PreparedView, _ pal: [V3], remap: [Int]? = nil, delight: B
     if let r = remap { lab = lab.map { r[$0] } }
     lab = removeLineArt(lab, w, h, pal, width: lineW, insideDist: v.sdist)
     lab = modeFilter(lab, w, h, radius: 1, iterations: 2, k: pal.count)
-    if delight { lab = removeHighlights(lab, v.mask, pal) }
+    if delight {
+        lab = mergeShading(lab, v.mask, pal)
+        lab = removeHighlights(lab, v.mask, pal)
+    }
     lab = absorbSpecks(lab, v.mask, minSize: max(6, 4 * lineW * lineW))
     // outside the silhouette: nearest inside label (BFS), so rim texels never show background
     // the silhouette rim band still carries anti-aliased outline colours: refill it from inside too
@@ -769,13 +846,12 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         if kept.count >= 2 { palette = kept.map { palette[$0] } }
     }
     let delight = (P["delight"] ?? 1) > 0.5
-    let remap = delight ? shadingRemap([front] + (back.map { [$0] } ?? []), palette) : nil
-    let frontLab = cleanLabels(front, palette, remap: remap, delight: delight)
+    let frontLab = cleanLabels(front, palette, delight: delight)
     let fh = front.mask.h
     // back labels expressed in front-view pixel space
     var backLabFront = [Int](repeating: 0, count: w * fh)
     if let bv = back {
-        let bl = cleanLabels(bv, palette, remap: remap, delight: delight)
+        let bl = cleanLabels(bv, palette, delight: delight)
         let bs = H / bv.heightPx
         for y in 0..<fh {
             for x in 0..<w {
