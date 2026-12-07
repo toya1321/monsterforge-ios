@@ -262,6 +262,76 @@ func boxBlur(_ a: [Float], _ w: Int, _ h: Int, radius r: Int) -> [Float] {
 }
 
 /// Smooth the silhouette (removes pixel stair-steps and pixel-art jaggies).
+/// Largest 4-connected blob of a mask, holes filled.
+func largestBlob(_ m: Mask) -> Mask {
+    let w = m.w, h = m.h
+    var lab = [Int32](repeating: -1, count: w * h)
+    var best: Int32 = -1, bestN = 0, cur: Int32 = 0
+    var q = [Int]()
+    for s0 in 0..<(w * h) where m.m[s0] && lab[s0] < 0 {
+        q.removeAll(keepingCapacity: true); q.append(s0); lab[s0] = cur
+        var head = 0
+        while head < q.count {
+            let p = q[head]; head += 1
+            let x = p % w, y = p / w
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let nx = x + dx, ny = y + dy
+                if nx < 0 || ny < 0 || nx >= w || ny >= h { continue }
+                let n = ny * w + nx
+                if m.m[n] && lab[n] < 0 { lab[n] = cur; q.append(n) }
+            }
+        }
+        if q.count > bestN { bestN = q.count; best = cur }
+        cur += 1
+    }
+    var out = Mask(w: w, h: h, m: lab.map { $0 == best })
+    // fill holes: background not reachable from the border
+    var outside = [Bool](repeating: false, count: w * h)
+    q.removeAll()
+    for x in 0..<w { for y in [0, h - 1] where !out.m[y * w + x] { outside[y * w + x] = true; q.append(y * w + x) } }
+    for y in 0..<h { for x in [0, w - 1] where !out.m[y * w + x] && !outside[y * w + x] { outside[y * w + x] = true; q.append(y * w + x) } }
+    var head = 0
+    while head < q.count {
+        let p = q[head]; head += 1
+        let x = p % w, y = p / w
+        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let nx = x + dx, ny = y + dy
+            if nx < 0 || ny < 0 || nx >= w || ny >= h { continue }
+            let n = ny * w + nx
+            if !out.m[n] && !outside[n] { outside[n] = true; q.append(n) }
+        }
+    }
+    for i in 0..<(w * h) where !outside[i] { out.m[i] = true }
+    return out
+}
+
+/// A marked limb modelled as a round tube along the stroke (instead of inflating its silhouette,
+/// which fuses overlapping tentacles into one flat mass).
+struct Tube {
+    var pts: [V3]
+    var r: [Float]
+    var lo: V3, hi: V3
+    init(pts: [V3], r: [Float]) {
+        self.pts = pts; self.r = r
+        let m = r.max() ?? 0
+        lo = pts.reduce(V3(repeating: .infinity)) { simd_min($0, $1) } - V3(repeating: m)
+        hi = pts.reduce(V3(repeating: -.infinity)) { simd_max($0, $1) } + V3(repeating: m)
+    }
+    func dist(_ p: V3) -> Float {
+        let o = simd_max(simd_max(lo - p, p - hi), V3(repeating: 0))
+        let box = simd_length(o)
+        if box > 0 { return box }
+        var best = Float.infinity
+        for i in 0..<(pts.count - 1) {
+            let a = pts[i], b = pts[i + 1], ab = b - a
+            let t = min(max(simd_dot(p - a, ab) / max(simd_dot(ab, ab), 1e-12), 0), 1)
+            let d = simd_length(p - (a + ab * t)) - (r[i] + (r[i + 1] - r[i]) * t)
+            best = min(best, d)
+        }
+        return best
+    }
+}
+
 func smoothMask(_ m: Mask, radius r: Int) -> Mask {
     var a = m.m.map { $0 ? Float(1) : 0 }
     for _ in 0..<2 { a = boxBlur(a, m.w, m.h, radius: r) }
@@ -1119,9 +1189,14 @@ struct PreparedView {
         // wide enough to melt pixel-art stair steps, narrow enough to keep horns/ears
         let mk = smoothMask(raw, radius: max(1, Int((Float(rb.y1 - rb.y0) / 45 * smoothing).rounded())))
         guard mk.count > 30 else { return nil }
+        self.init(img: bleedColors(im, mk), mask: mk)
+    }
+
+    /// A view with a given silhouette (e.g. the body with marked limbs taken out).
+    init(img: RGBAImage, mask mk: Mask) {
         let bb = mk.bbox
         mask = mk
-        img = bleedColors(im, mk)
+        self.img = img
         let din = edt(mk.m, mk.w, mk.h)
         let dout = edt(mk.m.map { !$0 }, mk.w, mk.h)
         sdist = (0..<(mk.w * mk.h)).map { mk.m[$0] ? din[$0] - 0.5 : -(dout[$0] - 0.5) }
@@ -1347,7 +1422,74 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     let H = size                          // world height
     let s = H / front.heightPx            // world units per front pixel
     let ground = (P["ground"] ?? 1) > 0.5
-    let tMap = inflationMap(front, roundness: round, ground: ground)
+    // Marked limbs (everything but wings) are modelled as round tubes along their strokes, and
+    // their pixels are taken out of the silhouette that gets inflated. Overlapping strokes are put
+    // on different depth layers so crossing tentacles stay separate instead of fusing.
+    let markPx: [(kind: String, pts: [SIMD2<Float>])] = (spec.imageMarks ?? []).compactMap { mk in
+        guard let fm = frontM, mk.points.count >= 2 else { return nil }
+        return (mk.kind, mk.points.map { fm.map(SIMD2($0[0], $0[1])) })
+    }
+    let tubeKinds: Set<String> = ["tentacle", "tail", "arm", "leg", "top"]
+    var strokes: [(kind: String, pts: [SIMD2<Float>], r: [Float], layer: Int)] = []
+    var inflV = front
+    var groundBody = ground
+    let fw = front.mask.w, fh = front.mask.h
+    func sdAt(_ p: SIMD2<Float>) -> Float {
+        front.sdist[min(max(Int(p.y.rounded()), 0), fh - 1) * fw + min(max(Int(p.x.rounded()), 0), fw - 1)]
+    }
+    for (k, raw) in markPx where tubeKinds.contains(k) {
+        var pts: [SIMD2<Float>] = [raw[0]]
+        for p in raw.dropFirst() {
+            let a = pts.last!, n = max(Int(simd_distance(a, p) / 1.5), 1)
+            for i in 1...n { pts.append(a + (p - a) * (Float(i) / Float(n))) }
+        }
+        guard pts.count >= 4 else { continue }
+        let sd = pts.map { max(sdAt($0), 1.5) }
+        let tail = sd[(sd.count / 4)...].sorted()
+        let cap = tail[tail.count / 2] * 1.3   // where strokes cross a clump the distance is too big
+        var r = sd.map { min($0, cap) }
+        for i in r.indices.reversed() where i > r.count * 3 / 4 { r[i] = min(r[i], r[r.count * 3 / 4]) }
+        strokes.append((k, pts, r, 0))
+    }
+    if !strokes.isEmpty {
+        // depth layers: 0, +1, -1, +2, ... chosen so strokes that come close never share one
+        let order = strokes.indices.sorted { strokes[$0].pts[0].x < strokes[$1].pts[0].x }
+        func conflict(_ i: Int, _ j: Int) -> Bool {
+            let a = strokes[i], b = strokes[j]
+            for (pi, p) in a.pts.enumerated() where pi > a.pts.count / 5 {
+                for (qi, q) in b.pts.enumerated() where qi > b.pts.count / 5 {
+                    if simd_distance(p, q) < (a.r[pi] + b.r[qi]) * 0.95 { return true }
+                }
+            }
+            return false
+        }
+        var done: [Int] = []
+        for i in order {
+            let used = Set(done.filter { conflict(i, $0) }.map { strokes[$0].layer })
+            strokes[i].layer = [0, 1, -1, 2, -2, 3, -3, 4, -4].first { !used.contains($0) } ?? 0
+            done.append(i)
+        }
+        // take the tube pixels out of the body silhouette
+        let core = front.sdist.max() ?? 1
+        var m2 = front.mask
+        for st in strokes {
+            for (i, p) in st.pts.enumerated() {
+                let rr = st.r[i] * 1.35 + 1
+                for y in max(0, Int(p.y - rr))...min(fh - 1, Int(p.y + rr)) {
+                    for x in max(0, Int(p.x - rr))...min(fw - 1, Int(p.x + rr)) {
+                        let d = simd_distance(SIMD2(Float(x), Float(y)), p)
+                        if d <= rr && front.sdist[y * fw + x] < 0.6 * core { m2.m[y * fw + x] = false }
+                    }
+                }
+            }
+        }
+        m2 = largestBlob(m2)
+        if m2.count > front.mask.count / 6 {
+            inflV = PreparedView(img: front.img, mask: m2)
+            groundBody = ground && Float(inflV.y1) >= Float(front.y1) - 0.04 * front.heightPx
+        }
+    }
+    let tMap = inflationMap(inflV, roundness: round, ground: groundBody)
     if let dir = ProcessInfo.processInfo.environment["MF_DEBUG_DIR"] {
         let d = tMap.withUnsafeBufferPointer { Data(buffer: $0) }
         try? d.write(to: URL(fileURLWithPath: dir).appendingPathComponent("tmap_\(spec.name)_\(front.mask.w)x\(front.mask.h).f32"))
@@ -1389,13 +1531,13 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     func toPix(_ p: V3) -> (Float, Float) { (p.x / s + cx, by1 - p.y / s) }
     // with ground contact everything below baseH is an extrusion of the cross-section at baseH:
     // the lowest image rows (ragged cut-out edge, contact shadow) never make the base bumpy
-    let baseH = ground ? 0.05 * H : -Float.greatestFiniteMagnitude
+    let baseH = groundBody ? 0.05 * H : -Float.greatestFiniteMagnitude
     // per-row silhouette extents (smoothed), used to keep the extruded base inside the real outline
     let mh = front.mask.h
     var rowL = [Float](repeating: .nan, count: mh), rowR = [Float](repeating: .nan, count: mh)
     for y in 0..<mh {
         var l = -1, r = -1
-        for x in 0..<w where front.mask.m[y * w + x] { if l < 0 { l = x }; r = x }
+        for x in 0..<w where inflV.mask.m[y * w + x] { if l < 0 { l = x }; r = x }
         if l >= 0 { rowL[y] = Float(l); rowR[y] = Float(r) }
     }
     let rowsWith = (0..<mh).filter { !rowL[$0].isNaN }
@@ -1417,11 +1559,22 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         let i = min(Int(yc), lastRow), j = min(i + 1, lastRow), f = yc - Float(i)
         return (rowL[i] * (1 - f) + rowL[j] * f, rowR[i] * (1 - f) + rowR[j] * f)
     }
+    // tubes in world space (depth layer -> z offset)
+    let allR = strokes.flatMap { $0.r }.sorted()
+    let medR = allR.isEmpty ? 1 : allR[allR.count / 2]
+    let zStep = medR * 2.2 * s
+    func zRowAt(_ py: Float) -> Float { rowZ[min(max(Int(py.rounded()), 0), rowZ.count - 1)] }
+    let tubes: [Tube] = strokes.map { st in
+        Tube(pts: st.pts.enumerated().filter { $0.offset % 2 == 0 || $0.offset == st.pts.count - 1 }.map { _, p in
+                 V3((p.x - cx) * s, (by1 - p.y) * s, zRowAt(p.y) + Float(st.layer) * zStep) },
+             r: st.r.enumerated().filter { $0.offset % 2 == 0 || $0.offset == st.r.count - 1 }.map { $0.element * s })
+    }
+    let tubeBlend = medR * 0.8 * s
     func field(_ p: V3) -> Float {
         let dy = p.y - baseH, kk = 0.05 * H  // smooth clamp: no crease where the extrusion meets the body
-        let yS = ground ? baseH + 0.5 * (dy + (dy * dy + kk * kk).squareRoot()) : p.y
+        let yS = groundBody ? baseH + 0.5 * (dy + (dy * dy + kk * kk).squareRoot()) : p.y
         var (px, py) = toPix(V3(p.x, yS, p.z))
-        if ground && yS != p.y {
+        if groundBody && yS != p.y {
             // below baseH the cross-section shape comes from baseH (flat, clean base) but its width
             // follows the real outline at this height, so the base never flares out past the drawing
             let (_, pyReal) = toPix(p)
@@ -1435,11 +1588,17 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         let r0 = min(Int(yc), front.mask.h - 1), r1 = min(r0 + 1, front.mask.h - 1), fr = yc - Float(r0)
         let kRow = rowK[r0] * (1 - fr) + rowK[r1] * fr, zRow = rowZ[r0] * (1 - fr) + rowZ[r1] * fr
         let k = t > 0 ? kRow : 1
-        let f = (abs(p.z - zRow) - t * k * s) / max(k, 1)
+        var f = (abs(p.z - zRow) - t * k * s) / max(k, 1)
+        if !tubes.isEmpty {
+            var d = Float.infinity
+            for tb in tubes { d = min(d, tb.dist(p)) }
+            f = smin(f, d, tubeBlend)
+        }
         return ground ? smax(f, -p.y, 0.05 * H) : f  // flat base with a rounded edge
     }
     var maxDepth: Float = 0
     for y in 0..<front.mask.h { for x in 0..<w { maxDepth = max(maxDepth, tMap[y * w + x] * rowK[y] * s + abs(rowZ[y])) } }
+    for tb in tubes { maxDepth = max(maxDepth, abs(tb.lo.z), abs(tb.hi.z)) }
     let cell = max(H / Float(quality.res + 40), s * 0.6)
     let pad = 4 * cell + 4 * s  // the surface must never touch the grid border (would leave holes)
     let lo = V3((Float(front.x0) - cx) * s - pad, -pad, -maxDepth - pad)
@@ -1610,7 +1769,8 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     // (root / body / top, weights by height)
     let rigged = (P["limbs"] ?? 1) > 0.5
         ? buildImageRig(front, H: H, s: s, cx: cx, by1: by1, hints: RigHints(spec.imageHint ?? ""),
-                        marks: (spec.imageMarks ?? []).map { mk in (mk.kind, mk.points.map { frontM!.map(SIMD2($0[0], $0[1])) }) },
+                        marks: markPx.filter { !tubeKinds.contains($0.kind) }.map { ($0.kind, $0.pts, [Float](), Float(0)) }
+                            + strokes.map { ($0.kind, $0.pts, $0.r, Float($0.layer) * zStep) },
                         zAt: { py in rowZ[min(max(Int(py.rounded()), 0), rowZ.count - 1)] },
                         depthAt: { py in
                             let y = min(max(Int(py.rounded()), 0), front.mask.h - 1)

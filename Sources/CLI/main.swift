@@ -43,6 +43,15 @@ specs.append(imageSpec(name: "img_limbs_quad", front: "limby_front.png", hint: "
 specs.append(imageSpec(name: "img_tentacles_insect", front: "tentacle_front.png", hint: "6本足の虫"))
 specs.append(imageSpec(name: "img_limbs_said_tentacles", front: "limby_front.png", hint: "触手"))
 specs.append(imageSpec(name: "img_tight_small", front: "tightcrop_small.png"))
+specs.append(imageSpec(name: "img_jelly_auto", front: "jelly_cross.png"))
+specs.append(imageSpec(name: "img_jelly_marked", front: "jelly_cross.png", marks: [
+    ImageMark(kind: "tentacle", points: [[0.2857, 0.4041], [0.2763, 0.493], [0.2613, 0.5818], [0.2364, 0.6706], [0.1991, 0.7594], [0.1497, 0.8483], [0.0908, 0.9371], [0.027, 1.0259]]),
+    ImageMark(kind: "tentacle", points: [[0.4138, 0.4041], [0.4012, 0.5078], [0.3762, 0.6114], [0.3393, 0.715], [0.2936, 0.8187], [0.2441, 0.9223], [0.1964, 1.0259], [0.1558, 1.1295]]),
+    ImageMark(kind: "tentacle", points: [[0.4944, 0.4041], [0.4957, 0.493], [0.489, 0.5818], [0.4795, 0.6706], [0.4728, 0.7594], [0.4741, 0.8483], [0.4869, 0.9371], [0.5122, 1.0259]]),
+    ImageMark(kind: "tentacle", points: [[0.5239, 0.4041], [0.489, 0.5078], [0.458, 0.6114], [0.4357, 0.715], [0.4253, 0.8187], [0.4274, 0.9223], [0.4401, 1.0259], [0.4592, 1.1295]]),
+    ImageMark(kind: "tentacle", points: [[0.5455, 0.4041], [0.5435, 0.493], [0.5537, 0.5818], [0.5762, 0.6706], [0.6087, 0.7594], [0.6467, 0.8483], [0.6846, 0.9371], [0.717, 1.0259]]),
+    ImageMark(kind: "tentacle", points: [[0.6097, 0.4041], [0.6489, 0.5078], [0.6973, 0.6114], [0.7503, 0.715], [0.8022, 0.8187], [0.8475, 0.9223], [0.8823, 1.0259], [0.9045, 1.1295]]),
+    ImageMark(kind: "tentacle", points: [[0.7278, 0.4041], [0.7956, 0.493], [0.8612, 0.5818], [0.9194, 0.6706], [0.9665, 0.7594], [1.0009, 0.8483], [1.024, 0.9371], [1.0392, 1.0259]])]))
 specs.append(imageSpec(name: "img_tight_marked", front: "tightcrop_small.png",
                        marks: [ImageMark(kind: "tail", points: [[0.62, 0.72], [0.77, 0.70], [0.87, 0.61], [0.93, 0.49], [0.97, 0.40]])]))
 specs.append(imageSpec(name: "img_mochi_noground", front: "mochibun_front.png", params: ["ground": 0]))

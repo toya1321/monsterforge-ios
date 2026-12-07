@@ -40,6 +40,8 @@ struct Limb {
     var radius: [Float]        // half-width in pixels along the path
     var kind: LimbKind
     var rootIndex: Int         // index in `path` where the limb leaves the body
+    var zOff: Float = 0        // depth offset (marked limbs on separate layers)
+    var marked = false         // drawn by the user: never replaced
     var length: Float { Float(path.count - rootIndex) }
     var root: SIMD2<Float> { path[rootIndex] }
     var tip: SIMD2<Float> { path[path.count - 1] }
@@ -230,7 +232,7 @@ struct ImageRigResult {
 }
 
 func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float, hints: RigHints,
-                   marks: [(String, [SIMD2<Float>])] = [],
+                   marks: [(String, [SIMD2<Float>], [Float], Float)] = [],
                    zAt: (Float) -> Float, depthAt: (Float) -> Float) -> ImageRigResult? {
     var (limbs, C, Rb) = detectLimbs(v, hints: hints)
     // strokes the user drew (base -> tip) are parts for certain: they replace the guesses they cover
@@ -239,24 +241,29 @@ func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float,
         let x = min(max(Int(p.x.rounded()), 0), w - 1), y = min(max(Int(p.y.rounded()), 0), h - 1)
         return v.sdist[y * w + x]
     }
-    for (kindName, raw) in marks {
+    for (kindName, raw, radii, zOff) in marks {
         guard raw.count >= 2, let kind = LimbKind(rawValue: kindName) else { continue }
         // resample the stroke to ~1 px steps
         var pts: [SIMD2<Float>] = [raw[0]]
-        for p in raw.dropFirst() {
+        for p in raw.dropFirst() where radii.isEmpty {  // tube strokes come already resampled
             let a = pts.last!, d = simd_distance(a, p)
             let n = max(Int(d), 1)
             for k in 1...n { pts.append(a + (p - a) * (Float(k) / Float(n))) }
         }
+        if !radii.isEmpty { pts = raw }
         guard pts.count >= 4 else { continue }
-        let radius = pts.map { max(sd($0), 1.5) }
-        // drop detected limbs that run along this stroke
+        let radius = radii.count == pts.count ? radii : pts.map { max(sd($0), 1.5) }
+        // drop detected (not drawn) limbs that run along this stroke
         limbs.removeAll { l in
+            if l.marked { return false }
             let own = l.path[l.rootIndex...]
             let near = own.filter { q in pts.contains { simd_distance($0, q) < max(sd(q), 3) * 1.5 } }.count
             return Float(near) > 0.3 * Float(own.count)
         }
-        limbs.append(Limb(path: pts, radius: radius, kind: kind, rootIndex: 0))
+        var l = Limb(path: pts, radius: radius, kind: kind, rootIndex: 0)
+        l.zOff = zOff
+        l.marked = true
+        limbs.append(l)
     }
     guard !limbs.isEmpty else { return nil }
     func world(_ p: SIMD2<Float>) -> V3 { V3((p.x - cx) * s, (by1 - p.y) * s, zAt(p.y)) }
@@ -267,7 +274,7 @@ func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float,
         let i0 = Int(fi), i1 = min(i0 + 1, n), k = fi - Float(i0)
         let p = l.path[i0] * (1 - k) + l.path[i1] * k
         let r = l.radius[i0] * (1 - k) + l.radius[i1] * k
-        return (world(p), r * s)
+        return (world(p) + V3(0, 0, l.zOff), r * s)
     }
     let legs = limbs.filter { $0.kind == .leg }
     // walking style: two legs -> biped; told 4-legged -> quadruped (front pair visible);
