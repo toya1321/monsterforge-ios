@@ -100,7 +100,7 @@ struct MonsterPreview: UIViewRepresentable {
             let ambNode = SCNNode()
             ambNode.light = amb
             scene.rootNode.addChildNode(ambNode)
-            let ground = SCNPlane(width: 8, height: 8)
+            let ground = SCNPlane(width: 60, height: 60)
             ground.firstMaterial?.diffuse.contents = UIColor(red: 0.78, green: 0.83, blue: 0.8, alpha: 1)
             ground.firstMaterial?.lightingModel = .lambert
             let groundNode = SCNNode(geometry: ground)
@@ -136,7 +136,7 @@ struct MonsterPreview: UIViewRepresentable {
 
         func snapCamera(_ mode: Int, in v: SCNView?) {
             let yaw: Float = [0.6, 0, .pi / 2, .pi][min(max(mode, 0), 3)]
-            let d = radius * 3.2
+            let d = radius * 3.9
             let pos = SCNVector3(center.x + d * sin(yaw), center.y + d * 0.35, center.z + d * cos(yaw))
             cameraNode.position = pos
             cameraNode.look(at: center)
