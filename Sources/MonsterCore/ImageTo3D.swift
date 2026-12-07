@@ -1612,6 +1612,15 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             if c != mainId && islandOf[c] == nil { m2.m[i] = false }   // specks
             if c != mainId, let si = islandOf[c] { islandOwner[i] = si }
         }
+        // the body: open it (erode, then grow back) so slivers left beside the cut-out limbs do not
+        // become fins
+        do {
+            let isMain = (0..<(mw * mhh)).map { m2.m[$0] && Int(comp[$0]) == mainId }
+            let din = edt(isMain, mw, mhh)
+            let kept = (0..<(mw * mhh)).map { din[$0] > 3 }
+            let dk = edt(kept.map { !$0 }, mw, mhh)
+            for i in 0..<(mw * mhh) where isMain[i] && dk[i] > 3.5 { m2.m[i] = false }
+        }
         if m2.count > front.mask.count / 8 {
             inflV = PreparedView(img: front.img, mask: m2)
             groundBody = ground && Float(inflV.y1) >= Float(front.y1) - 0.04 * front.heightPx
