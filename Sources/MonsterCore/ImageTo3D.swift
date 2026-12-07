@@ -393,77 +393,81 @@ func shadingRemap(_ views: [PreparedView], _ pal: [V3]) -> [Int] {
     return remap
 }
 
-/// Component-level shading merge (de-lighting). A region is treated as painted lighting when it
-/// has the same hue as a neighbouring region it touches directly (no line between) and is
-///  - darker and reaches the silhouette (form shadow), or
-///  - lighter and enclosed (light area / soft highlight).
-/// Darker enclosed blobs are kept as pattern (spots); lighter regions of a different hue
-/// (e.g. a belly patch) are kept as design.
+/// Region-level de-lighting. Regions of the same hue that touch each other directly (no line
+/// between them) are one material painted with lighting (shadow / base / light). Each such group
+/// is repainted with its middle-brightness tone. Darker blobs enclosed away from the outline are
+/// kept as pattern (spots); regions of a different hue (belly patch etc.) are untouched.
 func mergeShading(_ lab: [Int], _ mask: Mask, _ pal: [V3], insideDist: [Float], band: Float) -> [Int] {
     let w = mask.w, h = mask.h
     let hsv = pal.map { hsvOf($0) }
+    var comp = [Int32](repeating: -1, count: w * h)
+    var labelOf: [Int] = [], pixels: [[Int]] = [], nearEdge: [Bool] = []
+    var q = [Int]()
+    for s0 in 0..<(w * h) where mask.m[s0] && comp[s0] < 0 {
+        let L = lab[s0], id = Int32(labelOf.count)
+        q.removeAll(keepingCapacity: true)
+        q.append(s0); comp[s0] = id
+        var edge = false, head = 0
+        while head < q.count {
+            let p = q[head]; head += 1
+            if insideDist[p] < band { edge = true }
+            let x = p % w, y = p / w
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let nx = x + dx, ny = y + dy
+                if nx < 0 || ny < 0 || nx >= w || ny >= h { edge = true; continue }
+                let n2 = ny * w + nx
+                if !mask.m[n2] { edge = true; continue }
+                if lab[n2] == L && comp[n2] < 0 { comp[n2] = id; q.append(n2) }
+            }
+        }
+        labelOf.append(L); pixels.append(q); nearEdge.append(edge)
+    }
+    let n = labelOf.count
+    var contact = [[Int: Int]](repeating: [:], count: n)
+    var border = [Int](repeating: 0, count: n)
+    for y in 0..<h {
+        for x in 0..<w where mask.m[y * w + x] {
+            let a = Int(comp[y * w + x])
+            for (nx, ny) in [(x + 1, y), (x, y + 1)] where nx < w && ny < h && mask.m[ny * w + nx] {
+                let b = Int(comp[ny * w + nx])
+                if a != b {
+                    contact[a][b, default: 0] += 1; contact[b][a, default: 0] += 1
+                    border[a] += 1; border[b] += 1
+                }
+            }
+        }
+    }
+    func sameMaterial(_ a: Int, _ b: Int) -> Bool {
+        let A = hsv[labelOf[a]], B = hsv[labelOf[b]]
+        guard A.s >= 0.15, B.s >= 0.15 else { return false }
+        let dh = min(abs(A.h - B.h), 1 - abs(A.h - B.h))
+        let c = contact[a][b] ?? 0
+        return dh < 0.035 && c >= 6 && Float(c) >= 0.15 * Float(max(1, min(border[a], border[b])))
+    }
+    // pattern spots: darker than every same-material neighbour and enclosed
+    var spot = [Bool](repeating: false, count: n)
+    for a in 0..<n where !nearEdge[a] {
+        let nbs = contact[a].keys.filter { sameMaterial(a, $0) }
+        if !nbs.isEmpty && nbs.allSatisfy({ hsv[labelOf[a]].v < hsv[labelOf[$0]].v - 0.04 }) { spot[a] = true }
+    }
+    var parent = Array(0..<n)
+    func find(_ x: Int) -> Int { var x = x; while parent[x] != x { parent[x] = parent[parent[x]]; x = parent[x] }; return x }
+    for a in 0..<n where !spot[a] {
+        for b in contact[a].keys where !spot[b] && sameMaterial(a, b) { parent[find(a)] = find(b) }
+    }
+    var groups = [Int: [Int]]()
+    for a in 0..<n { groups[find(a), default: []].append(a) }
     var out = lab
-    for _ in 0..<3 {
-        var comp = [Int32](repeating: -1, count: w * h)
-        var comps: [(label: Int, pixels: [Int], touches: Bool)] = []
-        var q = [Int]()
-        for s0 in 0..<(w * h) where mask.m[s0] && comp[s0] < 0 {
-            let L = out[s0], id = Int32(comps.count)
-            q.removeAll(keepingCapacity: true)
-            q.append(s0); comp[s0] = id
-            var touches = false, head = 0
-            while head < q.count {
-                let p = q[head]; head += 1
-                if insideDist[p] < band { touches = true }  // reaches the outline (allowing for AA rings)
-                let x = p % w, y = p / w
-                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                    let nx = x + dx, ny = y + dy
-                    if nx < 0 || ny < 0 || nx >= w || ny >= h { touches = true; continue }
-                    let n2 = ny * w + nx
-                    if !mask.m[n2] { touches = true; continue }
-                    if out[n2] == L && comp[n2] < 0 { comp[n2] = id; q.append(n2) }
-                }
-            }
-            comps.append((L, q, touches))
-        }
-        var changed = false
-        for (ci, c) in comps.enumerated() {
-            let a = hsv[c.label]
-            guard a.s >= 0.15 else { continue }
-            var contact = [Int: Int]()
-            var border = 0
-            for p in c.pixels {
-                let x = p % w, y = p / w
-                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                    let nx = x + dx, ny = y + dy
-                    if nx < 0 || ny < 0 || nx >= w || ny >= h { continue }
-                    let n2 = ny * w + nx
-                    guard mask.m[n2], comp[n2] != Int32(ci) else { continue }
-                    border += 1
-                    contact[Int(comp[n2]), default: 0] += 1
-                }
-            }
-            var best: (Int, Int)? = nil
-            for (nci, cnt) in contact {
-                let n = comps[nci]
-                let b = hsv[n.label]
-                guard b.s >= 0.15, cnt >= 6, Float(cnt) >= 0.25 * Float(max(border, 1)) else { continue }
-                let dh = min(abs(a.h - b.h), 1 - abs(a.h - b.h))
-                guard dh < 0.035 else { continue }
-                let darker = a.v < b.v - 0.04, lighter = a.v > b.v + 0.04
-                // shadow: darker & reaching the outline -> into the lighter neighbour
-                // light area / highlight: lighter & enclosed -> into the surrounding tone
-                if (darker && c.touches) || (lighter && !c.touches) {
-                    if best == nil || cnt > best!.1 { best = (nci, cnt) }
-                }
-            }
-            if let (nci, _) = best {
-                let L = comps[nci].label
-                for p in c.pixels { out[p] = L }
-                changed = true
-            }
-        }
-        if !changed { break }
+    for (_, members) in groups where members.count > 1 {
+        // area per label inside the group; median brightness among the significant labels
+        var area = [Int: Int]()
+        for m in members { area[labelOf[m], default: 0] += pixels[m].count }
+        let total = area.values.reduce(0, +)
+        var main = area.keys.filter { area[$0]! * 50 >= total }
+        if main.isEmpty { main = Array(area.keys) }
+        let sorted = main.sorted { hsv[$0].v < hsv[$1].v }
+        let rep = sorted[sorted.count / 2]
+        for m in members { for p in pixels[m] { out[p] = rep } }
     }
     return out
 }
