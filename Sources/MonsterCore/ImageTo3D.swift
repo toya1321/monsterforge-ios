@@ -326,13 +326,119 @@ func removeLineArt(_ lab: [Int], _ w: Int, _ h: Int, _ pal: [V3], width r: Int, 
     return out.map { max($0, 0) }
 }
 
+// MARK: - de-lighting: remove painted shading & highlights (lighting is done by the game) ----
+func hsvOf(_ c: V3) -> (h: Float, s: Float, v: Float) {
+    let mx = max(c.x, max(c.y, c.z)), mn = min(c.x, min(c.y, c.z))
+    let d = mx - mn
+    var h: Float = 0
+    if d > 1e-5 {
+        if mx == c.x { h = ((c.y - c.z) / d).truncatingRemainder(dividingBy: 6) }
+        else if mx == c.y { h = (c.z - c.x) / d + 2 }
+        else { h = (c.x - c.y) / d + 4 }
+        h /= 6
+        if h < 0 { h += 1 }
+    }
+    return (h, mx > 0 ? d / mx : 0, mx)
+}
+
+/// Palette remap merging shading variants of one material: same hue, different brightness,
+/// touching each other directly (no line between them). Parts separated by line art stay apart.
+func shadingRemap(_ views: [PreparedView], _ pal: [V3]) -> [Int] {
+    let k = pal.count
+    var adj = [[Int]](repeating: [Int](repeating: 0, count: k), count: k)
+    var border = [Int](repeating: 0, count: k)
+    var count = [Int](repeating: 0, count: k)
+    for v in views {
+        let w = v.mask.w, h = v.mask.h
+        let lab = modeFilter(labelMap(v.img, pal), w, h, radius: 1, iterations: 1, k: k)
+        for y in 0..<h {
+            for x in 0..<w where v.mask.m[y * w + x] {
+                let l = lab[y * w + x]
+                count[l] += 1
+                for (nx, ny) in [(x + 1, y), (x, y + 1)] where nx < w && ny < h && v.mask.m[ny * w + nx] {
+                    let l2 = lab[ny * w + nx]
+                    if l2 != l { adj[l][l2] += 1; adj[l2][l] += 1; border[l] += 1; border[l2] += 1 }
+                }
+            }
+        }
+    }
+    var parent = Array(0..<k)
+    func find(_ x: Int) -> Int { var x = x; while parent[x] != x { parent[x] = parent[parent[x]]; x = parent[x] }; return x }
+    let hsv = pal.map { hsvOf($0) }
+    for i in 0..<k {
+        for j in (i + 1)..<k {
+            let a = hsv[i], b = hsv[j]
+            guard a.s >= 0.15, b.s >= 0.15 else { continue }
+            let dh = min(abs(a.h - b.h), 1 - abs(a.h - b.h))
+            let touch = adj[i][j]
+            if dh < 0.06 && touch >= 8 && Float(touch) >= 0.2 * Float(max(1, min(border[i], border[j]))) {
+                parent[find(i)] = find(j)
+            }
+        }
+    }
+    // representative = brightness-median member (weighted by pixel count): the "lit-neutral" albedo
+    var remap = Array(0..<k)
+    var groups = [Int: [Int]]()
+    for i in 0..<k { groups[find(i), default: []].append(i) }
+    for (_, members) in groups where members.count > 1 {
+        let sorted = members.sorted { hsv[$0].v < hsv[$1].v }
+        let total = sorted.reduce(0) { $0 + count[$1] }
+        var acc = 0
+        var rep = sorted[0]
+        for m in sorted { acc += count[m]; if acc * 2 >= total { rep = m; break } }
+        for m in members { remap[m] = rep }
+    }
+    return remap
+}
+
+/// White/pale spots inside a colour region that touch no dark pixels (pupil, line art)
+/// are painted highlights: replace them with the surrounding colour. Eyes are kept because
+/// they border a pupil or an outline.
+func removeHighlights(_ lab: [Int], _ mask: Mask, _ pal: [V3]) -> [Int] {
+    let w = mask.w, h = mask.h
+    let hsv = pal.map { hsvOf($0) }
+    let lum = pal.map { 0.3 * $0.x + 0.59 * $0.y + 0.11 * $0.z }
+    var out = lab
+    var seen = [Bool](repeating: false, count: w * h)
+    var q = [Int]()
+    for s0 in 0..<(w * h) where mask.m[s0] && !seen[s0] {
+        let L = lab[s0]
+        q.removeAll(keepingCapacity: true)
+        q.append(s0); seen[s0] = true
+        var nb = [Int: Int]()
+        var touchesOutside = false
+        var head = 0
+        while head < q.count {
+            let p = q[head]; head += 1
+            let x = p % w, y = p / w
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let nx = x + dx, ny = y + dy
+                if nx < 0 || ny < 0 || nx >= w || ny >= h { touchesOutside = true; continue }
+                let n2 = ny * w + nx
+                if !mask.m[n2] { touchesOutside = true; continue }
+                if lab[n2] == L { if !seen[n2] { seen[n2] = true; q.append(n2) } } else { nb[lab[n2], default: 0] += 1 }
+            }
+        }
+        let pale = hsv[L].v > 0.8 && hsv[L].s < 0.25
+        guard pale, !touchesOutside, q.count < mask.count / 8, let dom = nb.max(by: { $0.value < $1.value }) else { continue }
+        let total = nb.values.reduce(0, +)
+        let dark = nb.filter { lum[$0.key] < 0.3 }.values.reduce(0, +)
+        if Float(dark) < 0.05 * Float(total) && hsv[dom.key].s >= 0.15 {
+            for p in q { out[p] = dom.key }
+        }
+    }
+    return out
+}
+
 /// clean flat-colour label map for one view
-func cleanLabels(_ v: PreparedView, _ pal: [V3]) -> [Int] {
+func cleanLabels(_ v: PreparedView, _ pal: [V3], remap: [Int]? = nil, delight: Bool = false) -> [Int] {
     let w = v.mask.w, h = v.mask.h
     let lineW = max(1, Int((v.heightPx / 90).rounded()))
     var lab = labelMap(v.img, pal)
+    if let r = remap { lab = lab.map { r[$0] } }
     lab = removeLineArt(lab, w, h, pal, width: lineW, insideDist: v.sdist)
     lab = modeFilter(lab, w, h, radius: 1, iterations: 2, k: pal.count)
+    if delight { lab = removeHighlights(lab, v.mask, pal) }
     // outside the silhouette: nearest inside label (BFS), so rim texels never show background
     // the silhouette rim band still carries anti-aliased outline colours: refill it from inside too
     let band = Float(lineW + 1)
@@ -538,7 +644,7 @@ func meshImplicit(_ f: (V3) -> Float, lo: V3, hi: V3, h: Float, smoothIters: Int
 // MARK: - image -> monster --------------------------------------------------------------------
 enum ImageModelError: Error { case noFrontImage, noSubject }
 
-let IMAGE_PARAM_DEFAULTS: [String: Float] = ["size": 1, "thickness": 1, "roundness": 0.85, "colors": 12]
+let IMAGE_PARAM_DEFAULTS: [String: Float] = ["size": 1, "thickness": 1, "roundness": 0.85, "colors": 12, "delight": 1]
 
 func imageSpec(name: String, front: String, side: String? = nil, back: String? = nil,
                params: [String: Float] = [:]) -> Spec {
@@ -631,12 +737,14 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         let kept = palette.indices.filter { cnt[$0] * 200 >= total }
         if kept.count >= 2 { palette = kept.map { palette[$0] } }
     }
-    let frontLab = cleanLabels(front, palette)
+    let delight = (P["delight"] ?? 1) > 0.5
+    let remap = delight ? shadingRemap([front] + (back.map { [$0] } ?? []), palette) : nil
+    let frontLab = cleanLabels(front, palette, remap: remap, delight: delight)
     let fh = front.mask.h
     // back labels expressed in front-view pixel space
     var backLabFront = [Int](repeating: 0, count: w * fh)
     if let bv = back {
-        let bl = cleanLabels(bv, palette)
+        let bl = cleanLabels(bv, palette, remap: remap, delight: delight)
         let bs = H / bv.heightPx
         for y in 0..<fh {
             for x in 0..<w {

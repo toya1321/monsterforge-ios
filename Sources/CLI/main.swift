@@ -27,6 +27,9 @@ specs.append(imageSpec(name: "img_front_side_back", front: "mossbun_front.png", 
 specs.append(imageSpec(name: "img_thin", front: "mossbun_front.png", params: ["thickness": 0.6, "roundness": 0.5,
                                                                               "colors": 6]))
 
+specs.append(imageSpec(name: "img_shaded_delit", front: "emberpup_front.png"))
+specs.append(imageSpec(name: "img_shaded_raw", front: "emberpup_front.png", params: ["delight": 0]))
+
 var failures = 0
 for spec in specs {
     let t0 = Date()

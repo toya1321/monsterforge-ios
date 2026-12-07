@@ -10,6 +10,7 @@ struct PreviewOptions: Equatable {
     var view = 0  // 0 free, 1 front, 2 side, 3 back
     var viewToken = 0
     var playing = true
+    var unlit = false
 }
 
 /// SceneKit preview with CPU skinning (identical math to the exported GLB).
@@ -47,6 +48,7 @@ struct MonsterPreview: UIViewRepresentable {
         c.showBones = options.bones
         c.cel = options.cel
         c.playing = options.playing
+        c.unlit = options.unlit
         c.lock.unlock()
         v.debugOptions = options.wireframe ? [.renderAsWireframe] : []
         c.keyLight.eulerAngles = SCNVector3(-0.9, options.lightAngle * .pi / 180, 0)
@@ -70,6 +72,7 @@ struct MonsterPreview: UIViewRepresentable {
         var showBones = false
         var cel = true
         var playing = true
+        var unlit = false
         var viewToken = 0
         var mesh: RenderMesh?
         var rig: Rig?
@@ -155,7 +158,7 @@ struct MonsterPreview: UIViewRepresentable {
                 t = min(t, dur)
             }
             let fi = min(Int(t * fps), clip.frames.count - 1)
-            let key = "\(clipName)#\(fi)#\(showBones)#\(cel)"
+            let key = "\(clipName)#\(fi)#\(showBones)#\(cel)#\(unlit)"
             if key == lastFrameKey { return }
             lastFrameKey = key
             let G = clip.frames[fi].G
@@ -196,8 +199,8 @@ struct MonsterPreview: UIViewRepresentable {
             let g = SCNGeometry(sources: sources, elements: [SCNGeometryElement(indices: idx, primitiveType: .triangles)])
             let mat = SCNMaterial()
             mat.diffuse.contents = texImage ?? UIColor.white
-            mat.lightingModel = .lambert
-            if cel {
+            mat.lightingModel = unlit ? .constant : .lambert
+            if cel && !unlit {
                 mat.shaderModifiers = [.lightingModel: """
                 float ndl = max(0.0, dot(_surface.normal, _light.direction));
                 float band = ndl > 0.45 ? 1.0 : (ndl > 0.05 ? 0.72 : 0.5);

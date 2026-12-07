@@ -100,6 +100,8 @@ struct ImagePanel: View {
                 pickerRow("側面(任意・右向き)", item: $side, thumb: studio.thumbSide)
                 pickerRow("背面(任意)", item: $back, thumb: studio.thumbBack)
                 Toggle("背景を自動で切り抜く", isOn: $studio.useVision)
+                Toggle("絵の陰影・ハイライトを除去", isOn: Binding(get: { (studio.imageParams["delight"] ?? 1) > 0.5 },
+                                                     set: { studio.imageParams["delight"] = $0 ? 1 : 0 }))
                 Button("サンプル画像で試す") { studio.loadSamples() }
                 if studio.imageSide != nil || studio.imageBack != nil {
                     Button("側面・背面を外す", role: .destructive) {
@@ -110,7 +112,7 @@ struct ImagePanel: View {
             } header: {
                 Text("B. 参考画像から")
             } footer: {
-                Text("無地の背景だと切り抜きが安定します。側面は顔が右を向いた絵にしてください。")
+                Text("無地の背景だと切り抜きが安定します。側面は顔が右を向いた絵にしてください。陰影除去をオンにすると、絵に描かれた影やツヤを取り除いた「素の色」だけをモデルに入れます(光はゲーム側で付ける前提)。")
             }
             Section("形") {
                 slider("大きさ", "size", 0.5...2)

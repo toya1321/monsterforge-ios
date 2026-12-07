@@ -74,6 +74,7 @@ struct ContentView: View {
                 chip("ワイヤー", on: opts.wireframe) { opts.wireframe.toggle() }
                 chip("ボーン", on: opts.bones) { opts.bones.toggle() }
                 chip("セル", on: opts.cel) { opts.cel.toggle() }
+                chip("素の色", on: opts.unlit) { opts.unlit.toggle() }
                 chip(opts.playing ? "停止" : "再生", on: !opts.playing) { opts.playing.toggle() }
                 Spacer()
                 Image(systemName: "sun.max").font(.caption)
