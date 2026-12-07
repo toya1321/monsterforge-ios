@@ -108,15 +108,24 @@ func detectLimbs(_ v: PreparedView) -> (limbs: [Limb], core: SIMD2<Float>, coreR
         guard limb.length >= max(2.2 * rbar, 0.07 * H, 6) else { continue }
         cands.append(limb)
     }
-    // longest first; drop branches that mostly retrace an accepted limb (fingers, forked tips)
+    // longest first. A branch that shares its first stretch with an accepted limb (two tentacles
+    // forking from one stem) keeps only its own part; tiny forks (fingers, split tips) are dropped.
     cands.sort { $0.length > $1.length }
     var used = Set<Int>()
     var limbs: [Limb] = []
-    for l in cands {
-        let px = l.path[l.rootIndex...].map { Int($0.y) * w + Int($0.x) }
-        let overlap = px.filter { used.contains($0) }.count
-        if Float(overlap) > 0.4 * Float(px.count) { continue }
-        px.forEach { used.insert($0) }
+    for var l in cands {
+        let px = l.path.map { Int($0.y) * w + Int($0.x) }
+        // first pixel after the root that nobody owns yet
+        var k = l.rootIndex
+        while k < px.count && used.contains(px[k]) { k += 1 }
+        let own = px.count - k
+        let rbar = l.radius[l.rootIndex...].reduce(0, +) / Float(l.path.count - l.rootIndex)
+        guard own >= Int(max(2.2 * rbar, 0.07 * H, 6)) else { continue }
+        if k > l.rootIndex {  // starts where it forks off
+            let start = max(0, k - Int(max(rbar, 2)))
+            l = Limb(path: Array(l.path[start...]), radius: Array(l.radius[start...]), kind: l.kind, rootIndex: k - start)
+        }
+        px[k...].forEach { used.insert($0) }
         limbs.append(l)
     }
     // classify
@@ -124,12 +133,15 @@ func detectLimbs(_ v: PreparedView) -> (limbs: [Limb], core: SIMD2<Float>, coreR
     for i in limbs.indices {
         let r = limbs[i].root, t = limbs[i].tip
         let nearGround = t.y >= floorY - 0.08 * H
+        let lateral = abs(r.x - C.x) > 0.5 * Rb && r.y < C.y + 0.5 * Rb
         if nearGround && r.y > C.y && limbs[i].length < 0.65 * H {
             limbs[i].kind = .leg
         } else if r.y < C.y - 0.2 * Rb && t.y < r.y {
-            limbs[i].kind = .top
-        } else if r.y > C.y && t.y > r.y && abs(t.x - r.x) < (t.y - r.y) {
-            limbs[i].kind = .tentacle  // hangs down from the lower body
+            limbs[i].kind = .top        // ears, horns, a pointed tip
+        } else if lateral {
+            limbs[i].kind = .arm
+        } else if r.y > C.y {
+            limbs[i].kind = .tentacle   // hangs from the lower body
         } else {
             limbs[i].kind = .arm
         }
