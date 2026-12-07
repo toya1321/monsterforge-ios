@@ -618,19 +618,16 @@ func removeHighlights(_ lab: [Int], _ mask: Mask, _ pal: [V3]) -> [Int] {
             }
         }
         let pale = hsv[L].v > 0.8 && hsv[L].s < 0.25
-        if ProcessInfo.processInfo.environment["MF_DEBUG"] != nil, hsv[L].v > 0.7, q.count > 15 {
-            let tot = nb.values.reduce(0, +), dk = nb.filter { lum[$0.key] < 0.3 }.values.reduce(0, +)
-            let cx = q.map { $0 % w }.reduce(0, +) / q.count, cy = q.map { $0 / w }.reduce(0, +) / q.count
-            print("HL \(w)x\(h) at=\(cx),\(cy) L=\(L) s=\(hsv[L].s) v=\(hsv[L].v) n=\(q.count) out=\(touchesOutside) dark=\(dk)/\(tot) nb=\(nb)")
-        }
         // gloss may touch the outline (rim light / reflections) when it is small
         let small = q.count < mask.count / 12
-        guard pale, !touchesOutside || small, q.count < mask.count / 8,
-              let dom = nb.max(by: { $0.value < $1.value }) else { continue }
-        let total = nb.values.reduce(0, +)
-        let dark = nb.filter { lum[$0.key] < 0.3 }.values.reduce(0, +)
-        if Float(dark) < 0.35 * Float(total)  // eyes are mostly ringed by dark outline/pupil; gloss is not
-            && hsv[dom.key].s >= 0.15 {
+        guard pale, !touchesOutside || small, q.count < mask.count / 8 else { continue }
+        // anti-aliased pale fringes are not real neighbours: judge by the coloured / dark ones
+        let solid = nb.filter { !(hsv[$0.key].v > 0.7 && hsv[$0.key].s < 0.15) }
+        let total = solid.values.reduce(0, +)
+        let dark = solid.filter { lum[$0.key] < 0.3 }.values.reduce(0, +)
+        guard total > 0, let dom = solid.filter({ hsv[$0.key].s >= 0.15 }).max(by: { $0.value < $1.value }) else { continue }
+        // eyes / teeth are ringed by outline or pupil; gloss sits on the body colour
+        if Float(dark) < 0.2 * Float(total) {
             for p in q { out[p] = dom.key }
         }
     }

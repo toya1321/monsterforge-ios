@@ -22,7 +22,7 @@ jobs:
       - name: Generate test monsters
         run: |
           set -o pipefail
-          MF_DEBUG=1 .build/release/mfcli cli_out medium tests/images 2>&1 | tee generate.log
+          .build/release/mfcli cli_out medium tests/images 2>&1 | tee generate.log
       - name: Validate GLBs (independent validator)
         run: |
           set -o pipefail
