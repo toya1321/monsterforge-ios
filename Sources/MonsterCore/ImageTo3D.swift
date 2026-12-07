@@ -444,6 +444,8 @@ func mergeShading(_ lab: [Int], _ mask: Mask, _ pal: [V3], insideDist: [Float], 
         let c = contact[a][b] ?? 0
         return dh < 0.035 && c >= 6 && Float(c) >= 0.15 * Float(max(1, min(border[a], border[b])))
     }
+    // thin regions are anti-aliasing rings along line art: never use them to connect materials
+    let thin = (0..<n).map { Float(pixels[$0].count) < 1.2 * Float(max(border[$0], 1)) }
     // pattern spots: darker than every same-material neighbour and enclosed
     var spot = [Bool](repeating: false, count: n)
     for a in 0..<n where !nearEdge[a] {
@@ -452,8 +454,8 @@ func mergeShading(_ lab: [Int], _ mask: Mask, _ pal: [V3], insideDist: [Float], 
     }
     var parent = Array(0..<n)
     func find(_ x: Int) -> Int { var x = x; while parent[x] != x { parent[x] = parent[parent[x]]; x = parent[x] }; return x }
-    for a in 0..<n where !spot[a] {
-        for b in contact[a].keys where !spot[b] && sameMaterial(a, b) { parent[find(a)] = find(b) }
+    for a in 0..<n where !spot[a] && !thin[a] {
+        for b in contact[a].keys where !spot[b] && !thin[b] && sameMaterial(a, b) { parent[find(a)] = find(b) }
     }
     var groups = [Int: [Int]]()
     for a in 0..<n { groups[find(a), default: []].append(a) }
@@ -545,12 +547,13 @@ func cleanLabels(_ v: PreparedView, _ pal: [V3], remap: [Int]? = nil, delight: B
     let lineW = max(1, Int((v.heightPx / 90).rounded()))
     var lab = labelMap(v.img, pal)
     if let r = remap { lab = lab.map { r[$0] } }
+    if delight {  // while line art still separates the parts
+        lab = modeFilter(lab, w, h, radius: 1, iterations: 1, k: pal.count)
+        lab = mergeShading(lab, v.mask, pal, insideDist: v.sdist, band: Float(2 * lineW + 2))
+    }
     lab = removeLineArt(lab, w, h, pal, width: lineW, insideDist: v.sdist)
     lab = modeFilter(lab, w, h, radius: 1, iterations: 2, k: pal.count)
-    if delight {
-        lab = mergeShading(lab, v.mask, pal, insideDist: v.sdist, band: Float(2 * lineW + 2))
-        lab = removeHighlights(lab, v.mask, pal)
-    }
+    if delight { lab = removeHighlights(lab, v.mask, pal) }
     lab = absorbSpecks(lab, v.mask, minSize: max(6, 4 * lineW * lineW))
     // outside the silhouette: nearest inside label (BFS), so rim texels never show background
     // the silhouette rim band still carries anti-aliased outline colours: refill it from inside too
