@@ -66,6 +66,15 @@ specs.append(imageSpec(name: "user_demon", front: "user_demon.png", params: ["ra
     ImageMark(kind: "leg", points: [[0.4688, 0.6172], [0.4062, 0.6836], [0.3984, 0.7422], [0.3906, 0.8008], [0.3594, 0.8516]]),
     ImageMark(kind: "leg", points: [[0.5391, 0.6172], [0.5938, 0.6836], [0.6094, 0.75], [0.6328, 0.8203], [0.6719, 0.8672]]),
     ImageMark(kind: "tail", points: [[0.5703, 0.6562], [0.6445, 0.7227], [0.7422, 0.7539], [0.8281, 0.7266], [0.8516, 0.6562], [0.8359, 0.6172]])]))
+specs.append(imageSpec(name: "user_octopus_auto", front: "user_octopus.png", params: ["raw": 1], hint: "触手"))
+specs.append(imageSpec(name: "user_octopus", front: "user_octopus.png", params: ["raw": 1], hint: "触手", marks: [
+    ImageMark(kind: "tentacle", points: [[0.2778, 0.4917], [0.1944, 0.5472], [0.1667, 0.6194], [0.1944, 0.6861], [0.2306, 0.7139]]),
+    ImageMark(kind: "tentacle", points: [[0.3972, 0.4722], [0.35, 0.5639], [0.3139, 0.6389], [0.3333, 0.6944], [0.3611, 0.75], [0.3528, 0.8333]]),
+    ImageMark(kind: "tentacle", points: [[0.4333, 0.5083], [0.3972, 0.6028], [0.4167, 0.6944], [0.4389, 0.7306]]),
+    ImageMark(kind: "tentacle", points: [[0.4806, 0.4722], [0.4917, 0.6028], [0.5194, 0.6944], [0.5, 0.8056], [0.4528, 0.8417], [0.4722, 0.8694]]),
+    ImageMark(kind: "tentacle", points: [[0.575, 0.4722], [0.6111, 0.5833], [0.6472, 0.6472], [0.675, 0.6944], [0.6472, 0.7861]]),
+    ImageMark(kind: "tentacle", points: [[0.6667, 0.4917], [0.7417, 0.5361], [0.7778, 0.6028], [0.7306, 0.6583], [0.7861, 0.7222], [0.8139, 0.7583]]),
+    ImageMark(kind: "tentacle", points: [[0.7583, 0.5], [0.8333, 0.5194], [0.8694, 0.4917], [0.825, 0.4361], [0.8056, 0.425]])]))
 specs.append(imageSpec(name: "user_gargoyle_auto", front: "user_gargoyle.png"))
 specs.append(imageSpec(name: "user_demon_auto", front: "user_demon.png"))
 specs.append(imageSpec(name: "img_jelly_marked", front: "jelly_cross.png", marks: [

@@ -404,7 +404,10 @@ func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float,
         case .top, .tentacle, .tail:
             let role = l.kind == .top ? "antenna" : l.kind == .tail ? "tail" : "tentacle"
             let rbar = l.radius.reduce(0, +) / Float(l.radius.count)
-            let segs = min(max(Int((l.length / max(3 * rbar, 1)).rounded()), 2), 5)
+            // long, thin limbs get more bones so they can curl smoothly
+            let segs = l.kind == .tentacle ? min(max(Int((l.length / max(2.5 * rbar, 1)).rounded()), 3), 8)
+                : l.kind == .tail ? min(max(Int((l.length / max(2.5 * rbar, 1)).rounded()), 3), 6)
+                : min(max(Int((l.length / max(3 * rbar, 1)).rounded()), 2), 4)
             var prev = par
             var a = start
             var names: [String] = []

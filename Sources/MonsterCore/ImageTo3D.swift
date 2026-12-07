@@ -1426,9 +1426,15 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     // tubes along their strokes; wings as thin plates over the region of the picture closest to the
     // wing stroke. Their pixels are taken out of the silhouette that gets inflated as the body.
     // Overlapping tubes go on different depth layers so crossing limbs stay separate.
-    let markPx: [(kind: String, pts: [SIMD2<Float>])] = (spec.imageMarks ?? []).compactMap { mk in
+    var markPx: [(kind: String, pts: [SIMD2<Float>])] = (spec.imageMarks ?? []).compactMap { mk in
         guard let fm = frontM, mk.points.count >= 2 else { return nil }
         return (mk.kind, mk.points.map { fm.map(SIMD2(min(max($0[0], 0), 1), min(max($0[1], 0), 1))) })
+    }
+    // nothing drawn: tentacles found in the silhouette are treated like drawn ones (round,
+    // separate tubes instead of one inflated mass)
+    if markPx.isEmpty && (P["limbs"] ?? 1) > 0.5 {
+        let found = detectLimbs(front, hints: RigHints(spec.imageHint ?? "")).limbs
+        for l in found where l.kind == .tentacle { markPx.append(("tentacle", l.path)) }
     }
     let tubeKinds: Set<String> = ["tentacle", "tail", "arm", "leg", "top"]
     var strokes: [(kind: String, pts: [SIMD2<Float>], r: [Float], layer: Int, plate: Bool)] = []
@@ -1704,10 +1710,31 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     let medR = allR.isEmpty ? 1 : allR[allR.count / 2]
     let zStep = medR * 2.2 * s
     func zRowAt(_ py: Float) -> Float { rowZ[min(max(Int(py.rounded()), 0), rowZ.count - 1)] }
+    // tentacles hang around the body, not in one plane: alternately in front of and behind the
+    // middle, further out the nearer they start to the centre line
+    var ringZ = [Float](repeating: 0, count: strokes.count)
+    do {
+        let tent = strokes.indices.filter { strokes[$0].kind == "tentacle" }.sorted { strokes[$0].pts[0].x < strokes[$1].pts[0].x }
+        if tent.count >= 3 {
+            for (n, si) in tent.enumerated() {
+                let root = strokes[si].pts[0]
+                let ry = min(max(Int(root.y.rounded()), 0), front.mask.h - 1)
+                var l = -1, r = -1
+                for x in 0..<w where inflV.mask.m[ry * w + x] { if l < 0 { l = x }; r = x }
+                let half = l >= 0 ? max(Float(r - l) / 2, 1) : 1
+                let mid = l >= 0 ? Float(l + r) / 2 : cx
+                let u = min(abs(root.x - mid) / half, 1)
+                var depth: Float = 0
+                for x in 0..<w { depth = max(depth, tMap[ry * w + x] * rowK[ry] * s) }
+                ringZ[si] = (n % 2 == 0 ? 1 : -1) * 0.6 * depth * (1 - u * u).squareRoot()
+            }
+        }
+    }
     let tubeIdx0 = strokes.indices.filter { !strokes[$0].plate }
-    var tubes: [Tube] = tubeIdx0.map { strokes[$0] }.map { st in
-        Tube(pts: st.pts.enumerated().filter { $0.offset % 2 == 0 || $0.offset == st.pts.count - 1 }.map { _, p in
-                 V3((p.x - cx) * s, (by1 - p.y) * s, zRowAt(p.y) + Float(st.layer) * zStep) },
+    var tubes: [Tube] = tubeIdx0.map { si in
+        let st = strokes[si], zr = ringZ[si]
+        return Tube(pts: st.pts.enumerated().filter { $0.offset % 2 == 0 || $0.offset == st.pts.count - 1 }.map { _, p in
+                 V3((p.x - cx) * s, (by1 - p.y) * s, zRowAt(p.y) + Float(st.layer) * zStep + zr) },
              r: st.r.enumerated().filter { $0.offset % 2 == 0 || $0.offset == st.r.count - 1 }.map { $0.element * s })
     }
     var tubeIdx = tubeIdx0
@@ -1715,7 +1742,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     // short bridges from each cut-off island (claw, toe) to the part it belongs to
     for b in bridges where !strokes[b.si].plate {
         let st = strokes[b.si], a = st.pts[b.k]
-        let za = zRowAt(a.y) + Float(st.layer) * zStep
+        let za = zRowAt(a.y) + Float(st.layer) * zStep + ringZ[b.si]
         let pa = V3((a.x - cx) * s, (by1 - a.y) * s, za), pb = V3((b.p.x - cx) * s, (by1 - b.p.y) * s, za)
         let ra = min(st.r[b.k], b.r) * s
         tubes.append(Tube(pts: [pa, pb], r: [ra, b.r * s]))
@@ -2020,7 +2047,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         ? buildImageRig(front, H: H, s: s, cx: cx, by1: by1, hints: RigHints(spec.imageHint ?? ""),
                         marks: strokes.indices.map { si -> (String, [SIMD2<Float>], [Float], Float) in
                             let st = strokes[si]
-                            let z = plates.first { $0.si == si }.map { $0.z - zRowAt(st.pts[0].y) } ?? Float(st.layer) * zStep
+                            let z = plates.first { $0.si == si }.map { $0.z - zRowAt(st.pts[0].y) } ?? Float(st.layer) * zStep + ringZ[si]
                             return (st.kind, st.pts, st.r, z)
                         },
                         zAt: { py in rowZ[min(max(Int(py.rounded()), 0), rowZ.count - 1)] },
