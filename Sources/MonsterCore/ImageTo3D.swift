@@ -661,7 +661,7 @@ func cleanLabels(_ v: PreparedView, _ pal: [V3], remap: [Int]? = nil, delight: B
     lab = absorbSpecks(lab, v.mask, minSize: max(6, 4 * lineW * lineW))
     // outside the silhouette: nearest inside label (BFS), so rim texels never show background
     // the silhouette rim band still carries anti-aliased outline colours: refill it from inside too
-    let band = Float(lineW + 1)
+    let band = Float(2 * lineW + 1)
     var out = (0..<(w * h)).map { v.mask.m[$0] && v.sdist[$0] >= band ? lab[$0] : -1 }
     if !out.contains(where: { $0 >= 0 }) { out = (0..<(w * h)).map { v.mask.m[$0] ? lab[$0] : -1 } }
     var q = (0..<(w * h)).filter { out[$0] >= 0 }
@@ -1043,19 +1043,40 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     } else {
         backLabFront = backFallback(frontLab, front.mask)
     }
-    // atlas (2W x H): palette colours of the cleaned label maps
-    var atlas = [UInt8](repeating: 255, count: 2 * w * fh * 4)
-    for y in 0..<fh {
-        for x in 0..<w {
-            for (half, lab) in [(0, frontLab), (1, backLabFront)] {
-                let c = palette[lab[y * w + x]]
-                let o = (y * 2 * w + x + half * w) * 4
+    // atlas (2W x H, upsampled 3x): label boundaries are interpolated with a small Gaussian vote,
+    // so outlines of eyes/mouth become smooth curves instead of enlarged pixels
+    let up = 3
+    let AW = 2 * w * up, AH = fh * up
+    var atlas = [UInt8](repeating: 255, count: AW * AH * 4)
+    let k = palette.count
+    var votes = [Float](repeating: 0, count: k)
+    for (half, lab) in [(0, frontLab), (1, backLabFront)] {
+        for Y in 0..<AH {
+            let sy = (Float(Y) + 0.5) / Float(up) - 0.5
+            let y0 = Int(floor(sy))
+            for X in 0..<(w * up) {
+                let sx = (Float(X) + 0.5) / Float(up) - 0.5
+                let x0 = Int(floor(sx))
+                for i in 0..<k { votes[i] = 0 }
+                for yy in (y0 - 1)...(y0 + 2) {
+                    let cy = min(max(yy, 0), fh - 1)
+                    let dy = Float(yy) - sy
+                    for xx in (x0 - 1)...(x0 + 2) {
+                        let cxp = min(max(xx, 0), w - 1)
+                        let dx = Float(xx) - sx
+                        votes[lab[cy * w + cxp]] += exp(-(dx * dx + dy * dy) / (2 * 0.6 * 0.6))
+                    }
+                }
+                var best = 0
+                for i in 1..<k where votes[i] > votes[best] { best = i }
+                let c = palette[best]
+                let o = (Y * AW + X + half * w * up) * 4
                 atlas[o] = UInt8(clamp01(c.x) * 255); atlas[o + 1] = UInt8(clamp01(c.y) * 255)
                 atlas[o + 2] = UInt8(clamp01(c.z) * 255)
             }
         }
     }
-    let texture = TextureAtlas(w: 2 * w, h: fh, rgba: atlas, uvOf: { p, back in
+    let texture = TextureAtlas(w: AW, h: AH, rgba: atlas, uvOf: { p, back in
         let (px, py) = toPix(p)
         let cxp = min(max(px, 0.5), Float(w) - 0.5), cyp = min(max(py, 0.5), Float(fh) - 0.5)
         return SIMD2((cxp + (back ? Float(w) : 0)) / Float(2 * w), cyp / Float(fh))
@@ -1073,8 +1094,27 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     let budget = quality.tris * 3 / 2  // round organic shapes need more triangles than templates
     /// post-decimation fairing: smooth facets, then snap back onto the exact surface
     func fair(_ vs: inout [V3], _ fs: [Tri]) {
+        let before = vs
         let nb = neighbors(vs.count, fs)
         taubin(&vs, nb, iters: 3)
+        defer {
+            // never fold a triangle: faces whose orientation disagrees with the surface normal after
+            // fairing get their vertices restored (twice, as restoring can expose a neighbour)
+            for _ in 0..<2 {
+                var bad = Set<Int>()
+                for t in fs {
+                    let a = vs[Int(t.x)], b = vs[Int(t.y)], c = vs[Int(t.z)]
+                    let n = simd_cross(b - a, c - a)
+                    let ctr = (a + b + c) / 3, e = cell * 0.5
+                    let g = V3(field(ctr + V3(e, 0, 0)) - field(ctr - V3(e, 0, 0)),
+                               field(ctr + V3(0, e, 0)) - field(ctr - V3(0, e, 0)),
+                               field(ctr + V3(0, 0, e)) - field(ctr - V3(0, 0, e)))
+                    if simd_dot(n, g) <= 0 { bad.insert(Int(t.x)); bad.insert(Int(t.y)); bad.insert(Int(t.z)) }
+                }
+                if bad.isEmpty { break }
+                for i in bad { vs[i] = before[i] }
+            }
+        }
         for i in vs.indices {
             let p0 = vs[i]
             var p = p0

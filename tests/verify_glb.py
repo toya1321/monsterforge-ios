@@ -82,6 +82,15 @@ def verify(path):
     _, cw = np.unique(ew, axis=0, return_counts=True)
     if (cw == 1).sum():
         errs.append(f"mesh has holes ({int((cw == 1).sum())} boundary edges)")
+    # flipped faces: face winding must agree with the stored vertex normals
+    Pf = P.astype(np.float64)
+    Ii = I.reshape(-1, 3)
+    fn = np.cross(Pf[Ii[:, 1]] - Pf[Ii[:, 0]], Pf[Ii[:, 2]] - Pf[Ii[:, 0]])
+    vn = N[Ii].astype(np.float64).sum(1)
+    area = np.linalg.norm(fn, axis=1)
+    flipped = int(((fn * vn).sum(1) < 0)[area > 1e-10].sum())
+    if flipped > 0:
+        errs.append(f"{flipped} flipped faces (render as see-through specks)")
     # images are valid PNGs
     for im in js["images"]:
         v = js["bufferViews"][im["bufferView"]]

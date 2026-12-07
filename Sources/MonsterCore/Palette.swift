@@ -1,3 +1,4 @@
+import Compression
 import Foundation
 import simd
 
@@ -113,7 +114,14 @@ func pngData(rgba: [UInt8], width: Int, height: Int) -> Data {
         raw.append(contentsOf: rgba[(y * width * 4)..<((y + 1) * width * 4)])
     }
     var z: [UInt8] = [0x78, 0x01]
-    var pos = 0
+    var cap = raw.count + raw.count / 10 + 1024
+    var dst = [UInt8](repeating: 0, count: cap)
+    let n = compression_encode_buffer(&dst, cap, raw, raw.count, nil, COMPRESSION_ZLIB)  // raw DEFLATE
+    if n > 0 {
+        z = [0x78, 0x9C] + dst[0..<n]
+    }
+    cap = 0
+    var pos = n > 0 ? raw.count : 0
     while pos < raw.count || raw.isEmpty {
         let n = min(65535, raw.count - pos)
         let final: UInt8 = pos + n >= raw.count ? 1 : 0
