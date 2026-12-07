@@ -224,6 +224,13 @@ struct DerivePanel: View {
 struct LibraryPanel: View {
     @EnvironmentObject var studio: Studio
 
+    private func detail(_ s: Spec) -> String {
+        var parts: [String] = [s.bodyType.label, s.material, "seed \(s.seed)"]
+        if let p = s.parents { parts.append("親: " + p.joined(separator: "×")) }
+        if let e = s.evolvedFrom { parts.append("進化元: " + e) }
+        return parts.joined(separator: " / ")
+    }
+
     var body: some View {
         List {
             Section("\(studio.library.count) 体") {
@@ -233,10 +240,7 @@ struct LibraryPanel: View {
                     } label: {
                         VStack(alignment: .leading) {
                             Text(s.name)
-                            Text("\(s.bodyType.label) / \(s.material) / seed \(s.seed)" +
-                                 (s.parents.map { " / 親: " + $0.joined(separator: "×") } ?? "") +
-                                 (s.evolvedFrom.map { " / 進化元: " + $0 } ?? ""))
-                                .font(.caption).foregroundStyle(.secondary)
+                            Text(detail(s)).font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }
