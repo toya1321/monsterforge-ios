@@ -1454,8 +1454,10 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         if k != "wing" {
             // a hand-drawn line is rarely on the middle of the limb: pull each point to the
             // thickest spot nearby (the limb's centre line), then smooth out the wobble
-            let rs = 6
-            pts = pts.map { p in
+            let rs = 5
+            let keep = pts.count / 4   // the root part stays where it was drawn (inside the body)
+            pts = pts.enumerated().map { i, p in
+                if i < keep { return p }
                 var best = p, bd = sdAt(p)
                 for dy in -rs...rs { for dx in -rs...rs where dx * dx + dy * dy <= rs * rs {
                     let q = p + SIMD2(Float(dx), Float(dy))
@@ -1466,7 +1468,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             }
             for _ in 0..<3 {
                 var sm = pts
-                for i in 1..<(pts.count - 1) { sm[i] = (pts[max(i - 2, 0)] + pts[i - 1] + pts[i] + pts[i + 1] + pts[min(i + 2, pts.count - 1)]) / 5 }
+                for i in max(1, keep)..<max(pts.count - 1, max(1, keep)) { sm[i] = (pts[max(i - 2, 0)] + pts[i - 1] + pts[i] + pts[i + 1] + pts[min(i + 2, pts.count - 1)]) / 5 }
                 pts = sm
             }
         }
