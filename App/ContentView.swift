@@ -240,6 +240,8 @@ struct LibraryPanel: View {
     @State private var folderToDelete: String?
     @State private var folderToRename: String?
     @State private var renameText = ""
+    @State private var modelToRename: String?
+    @State private var modelNameText = ""
 
     private func detail(_ it: LibraryItem) -> String {
         let s = it.spec
@@ -257,7 +259,7 @@ struct LibraryPanel: View {
                 section(folder: "")
                 ForEach(studio.folders, id: \.self) { f in section(folder: f) }
                 Section {
-                    Text("モデルごとのフォルダは「ファイル」App > このiPhone内 > MonsterForge > models にあります(GLB・LODもその中)。")
+                    Text("「ファイル」App > このiPhone内 > MonsterForge には、GLB書き出しをしたモデルだけが「フォルダ名(または未分類) > モデル名」で入ります。中身はGLB・LOD・プレビュー画像です。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -277,6 +279,11 @@ struct LibraryPanel: View {
             Button("変更") { if let f = folderToRename { studio.renameFolder(f, to: renameText) }; folderToRename = nil }
             Button("キャンセル", role: .cancel) { folderToRename = nil }
         }
+        .alert("モデル名を変更", isPresented: Binding(get: { modelToRename != nil }, set: { if !$0 { modelToRename = nil } })) {
+            TextField("モデル名", text: $modelNameText)
+            Button("変更") { if let m = modelToRename { studio.renameModel(m, to: modelNameText) }; modelToRename = nil }
+            Button("キャンセル", role: .cancel) { modelToRename = nil }
+        }
         .confirmationDialog("\(confirmDelete.count)体を削除しますか?", isPresented: Binding(get: { !confirmDelete.isEmpty }, set: { if !$0 { confirmDelete = [] } }),
                             titleVisibility: .visible) {
             Button("削除(GLBも消えます)", role: .destructive) { studio.deleteModels(confirmDelete); confirmDelete = []; endSelection() }
@@ -284,7 +291,7 @@ struct LibraryPanel: View {
         }
         .confirmationDialog("フォルダ「\(folderToDelete ?? "")」を削除", isPresented: Binding(get: { folderToDelete != nil }, set: { if !$0 { folderToDelete = nil } }),
                             titleVisibility: .visible) {
-            Button("フォルダだけ削除(モデルは残す)") { if let f = folderToDelete { studio.deleteFolder(f, keepModels: true) }; folderToDelete = nil }
+            Button("フォルダだけ削除(モデルは未分類へ)") { if let f = folderToDelete { studio.deleteFolder(f, keepModels: true) }; folderToDelete = nil }
             Button("中のモデルごと削除", role: .destructive) { if let f = folderToDelete { studio.deleteFolder(f, keepModels: false) }; folderToDelete = nil }
             Button("キャンセル", role: .cancel) { folderToDelete = nil }
         }
@@ -319,7 +326,7 @@ struct LibraryPanel: View {
 
     private func moveMenu<L: View>(for names: [String], @ViewBuilder label: () -> L) -> some View {
         Menu {
-            Button("フォルダなし") { studio.move(names, to: ""); endSelection() }
+            Button(Studio.unfiled) { studio.move(names, to: ""); endSelection() }
             ForEach(studio.folders, id: \.self) { f in
                 Button(f) { studio.move(names, to: f); endSelection() }
             }
@@ -338,7 +345,7 @@ struct LibraryPanel: View {
                 ForEach(list) { it in row(it) }
             } header: {
                 HStack {
-                    Label(folder.isEmpty ? "フォルダなし" : folder, systemImage: folder.isEmpty ? "tray" : "folder")
+                    Label(folder.isEmpty ? Studio.unfiled : folder, systemImage: folder.isEmpty ? "tray" : "folder")
                     Text("\(list.count)")
                     Spacer()
                     if !folder.isEmpty {
@@ -352,13 +359,27 @@ struct LibraryPanel: View {
         }
     }
 
+    @ViewBuilder
+    private func thumb(_ it: LibraryItem) -> some View {
+        if let u = it.thumb, let img = UIImage(contentsOfFile: u.path) {
+            Image(uiImage: img).resizable().scaledToFill().frame(width: 52, height: 52)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+        } else {
+            RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.15)).frame(width: 52, height: 52)
+                .overlay(Image(systemName: "cube").foregroundStyle(.secondary))
+        }
+    }
+
     private func row(_ it: LibraryItem) -> some View {
         Button {
             if !selecting { studio.generate(it.spec) }
         } label: {
-            VStack(alignment: .leading) {
-                Text(it.name)
-                Text(detail(it)).font(.caption).foregroundStyle(.secondary)
+            HStack(spacing: 12) {
+                thumb(it)
+                VStack(alignment: .leading) {
+                    Text(it.name).foregroundStyle(.primary)
+                    Text(detail(it)).font(.caption).foregroundStyle(.secondary)
+                }
             }
         }
         .tag(it.name)
@@ -367,6 +388,7 @@ struct LibraryPanel: View {
         }
         .contextMenu {
             Button { studio.generate(it.spec) } label: { Label("開く", systemImage: "cube") }
+            Button { modelNameText = it.name; modelToRename = it.name } label: { Label("名前を変更", systemImage: "pencil") }
             moveMenu(for: [it.name]) { Label("フォルダへ移動", systemImage: "folder") }
             Button(role: .destructive) { confirmDelete = [it.name] } label: { Label("削除", systemImage: "trash") }
         }

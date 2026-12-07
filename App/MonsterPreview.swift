@@ -1,3 +1,4 @@
+import Metal
 import SceneKit
 import SwiftUI
 import simd
@@ -31,6 +32,8 @@ struct MonsterPreview: UIViewRepresentable {
         v.rendersContinuously = true
         v.pointOfView = context.coordinator.cameraNode
         context.coordinator.view = v
+        let c = context.coordinator
+        studio.thumbnailer = { [weak c] in c?.thumbnail() }
         return v
     }
 
@@ -135,6 +138,25 @@ struct MonsterPreview: UIViewRepresentable {
             clipStart = CACurrentMediaTime()
             lastFrameKey = ""
             DispatchQueue.main.async { self.snapCamera(0, in: self.view) }
+        }
+
+        /// Fixed 3/4 view picture for the library and the export folder, independent of the user's camera.
+        func thumbnail(size: CGFloat = 256) -> UIImage? {
+            guard mesh != nil, let dev = MTLCreateSystemDefaultDevice() else { return nil }
+            let r = SCNRenderer(device: dev, options: nil)
+            r.scene = scene
+            let cam = SCNNode()
+            cam.camera = cameraNode.camera?.copy() as? SCNCamera
+            let yaw: Float = 0.5, d = radius * 3.4
+            cam.position = SCNVector3(center.x + d * sin(yaw), center.y + d * 0.25, center.z + d * cos(yaw))
+            cam.look(at: center)
+            scene.rootNode.addChildNode(cam)
+            defer { cam.removeFromParentNode() }
+            r.pointOfView = cam
+            let showBones = boneNode.isHidden
+            boneNode.isHidden = true
+            defer { boneNode.isHidden = showBones }
+            return r.snapshot(atTime: CACurrentMediaTime(), with: CGSize(width: size, height: size), antialiasingMode: .multisampling4X)
         }
 
         func snapCamera(_ mode: Int, in v: SCNView?) {

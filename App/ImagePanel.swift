@@ -82,7 +82,8 @@ extension Studio {
             message = "正面画像を選んでください"
             return
         }
-        let name = "img_\(Int(Date().timeIntervalSince1970) % 1_000_000)"
+        // re-generating from the same picture updates that model instead of adding a new one
+        let name = (spec.bodyType == .image && spec.imageFront == f) ? spec.name : newImageModelName()
         generate(imageSpec(name: name, front: f, side: imageSide, back: imageBack, params: imageParams))
     }
 }
