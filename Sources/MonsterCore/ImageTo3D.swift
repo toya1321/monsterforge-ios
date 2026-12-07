@@ -1150,6 +1150,14 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         let n = y < firstRow ? firstRow : lastRow
         rowL[y] = rowL[n]; rowR[y] = rowR[n]
     }
+    for _ in 0..<3 {  // smooth the per-row extents: pixel steps would make ridges on the base
+        var l2 = rowL, r2 = rowR
+        for y in (firstRow + 1)..<max(firstRow + 1, lastRow) {
+            l2[y] = (rowL[y - 1] + 2 * rowL[y] + rowL[y + 1]) / 4
+            r2[y] = (rowR[y - 1] + 2 * rowR[y] + rowR[y + 1]) / 4
+        }
+        rowL = l2; rowR = r2
+    }
     func extent(_ py: Float) -> (Float, Float) {
         let yc = min(max(py, Float(firstRow)), Float(lastRow))
         let i = min(Int(yc), lastRow), j = min(i + 1, lastRow), f = yc - Float(i)
