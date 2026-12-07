@@ -754,7 +754,7 @@ struct PreparedView {
     var heightPx: Float { Float(y1 - y0 + 1) }
     var centerX: Float { Float(x0 + x1) / 2 }
 
-    init?(_ raw: RGBAImage, mirror: Bool = false) {
+    init?(_ raw: RGBAImage, mirror: Bool = false, smoothing: Float = 1) {
         var im = raw
         if mirror {
             var px = im.px
@@ -765,7 +765,7 @@ struct PreparedView {
         guard raw.count > 30 else { return nil }
         let rb = raw.bbox
         // wide enough to melt pixel-art stair steps, narrow enough to keep horns/ears
-        let mk = smoothMask(raw, radius: max(2, (rb.y1 - rb.y0) / 45))
+        let mk = smoothMask(raw, radius: max(1, Int((Float(rb.y1 - rb.y0) / 45 * smoothing).rounded())))
         guard mk.count > 30 else { return nil }
         let bb = mk.bbox
         mask = mk
@@ -925,7 +925,7 @@ func meshImplicit(_ f: (V3) -> Float, lo: V3, hi: V3, h: Float, smoothIters: Int
 enum ImageModelError: Error { case noFrontImage, noSubject }
 
 let IMAGE_PARAM_DEFAULTS: [String: Float] = ["size": 1, "thickness": 1, "roundness": 0.9, "colors": 12, "delight": 1,
-                                              "ground": 1]
+                                              "ground": 1, "smooth": 1]
 
 func imageSpec(name: String, front: String, side: String? = nil, back: String? = nil,
                params: [String: Float] = [:]) -> Spec {
@@ -944,11 +944,12 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     let size = P["size"] ?? 1, thick = P["thickness"] ?? 1, round = P["roundness"] ?? 0.85
     let ncol = Int((P["colors"] ?? 12).rounded())
     let load: (String?) -> RGBAImage? = { n in n.flatMap { loadRGBA(MFImageDirectory.appendingPathComponent($0), maxSide: 300) } }
-    guard let fr = load(spec.imageFront), let front = PreparedView(fr) else {
+    let smoothing = P["smooth"] ?? 1
+    guard let fr = load(spec.imageFront), let front = PreparedView(fr, smoothing: smoothing) else {
         return fallbackMonster(spec, quality: quality, t0: t0)
     }
-    let side = load(spec.imageSide).flatMap { PreparedView($0) }
-    let back = load(spec.imageBack).flatMap { PreparedView($0, mirror: true) }
+    let side = load(spec.imageSide).flatMap { PreparedView($0, smoothing: smoothing) }
+    let back = load(spec.imageBack).flatMap { PreparedView($0, mirror: true, smoothing: smoothing) }
 
     let H = size                          // world height
     let s = H / front.heightPx            // world units per front pixel

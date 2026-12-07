@@ -118,6 +118,7 @@ struct ImagePanel: View {
                 slider("大きさ", "size", 0.5...2)
                 slider("厚み", "thickness", 0.3...2)
                 slider("丸み", "roundness", 0...1)
+                slider("輪郭のなめらかさ", "smooth", 0.3...2)
                 Toggle("底を地面に接地(平らな底)", isOn: Binding(get: { (studio.imageParams["ground"] ?? 1) > 0.5 },
                                                     set: { studio.imageParams["ground"] = $0 ? 1 : 0 }))
                 slider("色数", "colors", 4...16, step: 1)
