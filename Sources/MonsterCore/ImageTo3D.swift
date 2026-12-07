@@ -850,7 +850,9 @@ func inflationMap(_ v: PreparedView, roundness: Float, ground: Bool) -> [Float] 
     var region = v.mask.m
     var H2 = h
     if ground {
-        let ext = max(8, Int(v.heightPx / 2))
+        // short virtual continuation below the floor: enough for a flat, stable base, short enough
+        // that a round body still narrows towards the floor (no barrel-shaped lower half)
+        let ext = max(6, Int(v.heightPx * 0.2))
         H2 = h + ext
         region = [Bool](repeating: false, count: w * H2)
         for i in 0..<(w * h) { region[i] = v.mask.m[i] }
