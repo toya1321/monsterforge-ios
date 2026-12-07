@@ -100,6 +100,22 @@ struct Autotest {
         setTab(2)
         await shot(6, "library")
         log("library count=\(studio.library.count)")
+        // 6. folders: create, move, delete a model, delete the folder (models kept)
+        let names = studio.items.prefix(2).map(\.name)
+        let f = studio.createFolder("テスト/フォルダ") ?? "?"
+        studio.move(names, to: f)
+        log("folder \(f): \(studio.items.filter { $0.folder == f }.count) models, folders=\(studio.folders)")
+        let glbDir = studio.modelDir(studio.spec.name)
+        let glbFiles = (try? FileManager.default.contentsOfDirectory(atPath: glbDir.path)) ?? []
+        log("model dir \(glbDir.lastPathComponent): \(glbFiles.sorted())")
+        await shot(7, "library folders")
+        if let victim = names.last {
+            let before = studio.items.count
+            studio.deleteModels([victim])
+            log("delete \(victim): \(before) -> \(studio.items.count)")
+        }
+        studio.deleteFolder(f, keepModels: true)
+        log("after folder delete: folders=\(studio.folders) count=\(studio.items.count)")
         log("END autotest")
     }
 }

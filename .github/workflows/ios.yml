@@ -77,7 +77,7 @@ jobs:
           done
           cp "$LOG" shots/autotest.log || echo "no log" > shots/autotest.log
           xcrun simctl spawn "$UDID" log show --last 5m --predicate 'process == "MonsterForge"' --style compact 2>/dev/null | grep -iE "error|fault|crash" | tail -50 > shots/syslog.txt || true
-          ls "$DATA/Documents/export" > shots/export_files.txt 2>/dev/null || true
+          (cd "$DATA/Documents" && find models -maxdepth 3 | sort) > shots/export_files.txt 2>/dev/null || true
           cat shots/autotest.log
       - name: Publish screenshots to ci-sim branch
         if: always()

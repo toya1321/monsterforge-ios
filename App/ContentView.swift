@@ -231,33 +231,144 @@ struct DerivePanel: View {
 
 struct LibraryPanel: View {
     @EnvironmentObject var studio: Studio
+    @State private var selecting = false
+    @State private var selection = Set<String>()
+    @State private var askNewFolder = false
+    @State private var newFolderName = ""
+    @State private var pendingMove: [String] = []      // models to move into the folder being created
+    @State private var confirmDelete: [String] = []
+    @State private var folderToDelete: String?
+    @State private var folderToRename: String?
+    @State private var renameText = ""
 
-    private func detail(_ s: Spec) -> String {
+    private func detail(_ it: LibraryItem) -> String {
+        let s = it.spec
         var parts: [String] = [s.bodyType.label, s.material, "seed \(s.seed)"]
         if let p = s.parents { parts.append("親: " + p.joined(separator: "×")) }
         if let e = s.evolvedFrom { parts.append("進化元: " + e) }
+        if it.hasGLB { parts.append("GLBあり") }
         return parts.joined(separator: " / ")
     }
 
     var body: some View {
-        List {
-            Section("\(studio.library.count) 体") {
-                ForEach(studio.library, id: \.name) { s in
-                    Button {
-                        studio.generate(s)
-                    } label: {
-                        VStack(alignment: .leading) {
-                            Text(s.name)
-                            Text(detail(s)).font(.caption).foregroundStyle(.secondary)
-                        }
+        VStack(spacing: 0) {
+            header
+            List(selection: selecting ? $selection : .constant(Set<String>())) {
+                section(folder: "")
+                ForEach(studio.folders, id: \.self) { f in section(folder: f) }
+                Section {
+                    Text("モデルごとのフォルダは「ファイル」App > このiPhone内 > MonsterForge > models にあります(GLB・LODもその中)。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .environment(\.editMode, .constant(selecting ? .active : .inactive))
+            if selecting { selectionBar }
+        }
+        .alert("新しいフォルダ", isPresented: $askNewFolder) {
+            TextField("フォルダ名", text: $newFolderName)
+            Button("作成") {
+                if let f = studio.createFolder(newFolderName), !pendingMove.isEmpty { studio.move(pendingMove, to: f) }
+                pendingMove = []; newFolderName = ""; endSelection()
+            }
+            Button("キャンセル", role: .cancel) { pendingMove = []; newFolderName = "" }
+        }
+        .alert("フォルダ名を変更", isPresented: Binding(get: { folderToRename != nil }, set: { if !$0 { folderToRename = nil } })) {
+            TextField("フォルダ名", text: $renameText)
+            Button("変更") { if let f = folderToRename { studio.renameFolder(f, to: renameText) }; folderToRename = nil }
+            Button("キャンセル", role: .cancel) { folderToRename = nil }
+        }
+        .confirmationDialog("\(confirmDelete.count)体を削除しますか?", isPresented: Binding(get: { !confirmDelete.isEmpty }, set: { if !$0 { confirmDelete = [] } }),
+                            titleVisibility: .visible) {
+            Button("削除(GLBも消えます)", role: .destructive) { studio.deleteModels(confirmDelete); confirmDelete = []; endSelection() }
+            Button("キャンセル", role: .cancel) { confirmDelete = [] }
+        }
+        .confirmationDialog("フォルダ「\(folderToDelete ?? "")」を削除", isPresented: Binding(get: { folderToDelete != nil }, set: { if !$0 { folderToDelete = nil } }),
+                            titleVisibility: .visible) {
+            Button("フォルダだけ削除(モデルは残す)") { if let f = folderToDelete { studio.deleteFolder(f, keepModels: true) }; folderToDelete = nil }
+            Button("中のモデルごと削除", role: .destructive) { if let f = folderToDelete { studio.deleteFolder(f, keepModels: false) }; folderToDelete = nil }
+            Button("キャンセル", role: .cancel) { folderToDelete = nil }
+        }
+    }
+
+    private var header: some View {
+        HStack {
+            Text("\(studio.items.count) 体").font(.subheadline).foregroundStyle(.secondary)
+            Spacer()
+            Button { pendingMove = []; askNewFolder = true } label: { Label("フォルダ", systemImage: "folder.badge.plus") }
+            Button(selecting ? "完了" : "選択") { selecting ? endSelection() : (selecting = true) }
+                .padding(.leading, 12)
+        }
+        .padding(.horizontal).padding(.vertical, 4)
+    }
+
+    private func endSelection() { selecting = false; selection = [] }
+
+    private var selectionBar: some View {
+        HStack {
+            moveMenu(for: Array(selection)) { Label("移動", systemImage: "folder") }
+                .disabled(selection.isEmpty)
+            Spacer()
+            Text("\(selection.count)体選択").font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            Button(role: .destructive) { confirmDelete = Array(selection) } label: { Label("削除", systemImage: "trash") }
+                .disabled(selection.isEmpty)
+        }
+        .padding(.horizontal).padding(.vertical, 8)
+        .background(.bar)
+    }
+
+    private func moveMenu<L: View>(for names: [String], @ViewBuilder label: () -> L) -> some View {
+        Menu {
+            Button("フォルダなし") { studio.move(names, to: ""); endSelection() }
+            ForEach(studio.folders, id: \.self) { f in
+                Button(f) { studio.move(names, to: f); endSelection() }
+            }
+            Button("新しいフォルダ…") { pendingMove = names; askNewFolder = true }
+        } label: { label() }
+    }
+
+    @ViewBuilder
+    private func section(folder: String) -> some View {
+        let list = studio.items.filter { $0.folder == folder }
+        if !folder.isEmpty || !list.isEmpty {
+            Section {
+                if list.isEmpty {
+                    Text("空のフォルダ").font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(list) { it in row(it) }
+            } header: {
+                HStack {
+                    Label(folder.isEmpty ? "フォルダなし" : folder, systemImage: folder.isEmpty ? "tray" : "folder")
+                    Text("\(list.count)")
+                    Spacer()
+                    if !folder.isEmpty {
+                        Menu {
+                            Button("名前を変更") { renameText = folder; folderToRename = folder }
+                            Button("フォルダを削除", role: .destructive) { folderToDelete = folder }
+                        } label: { Image(systemName: "ellipsis.circle") }
                     }
                 }
-                .onDelete { idx in idx.map { studio.library[$0] }.forEach(studio.delete) }
             }
-            Section {
-                Text("書き出したGLBは「ファイル」App > このiPhone内 > MonsterForge > export にあります。")
-                    .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func row(_ it: LibraryItem) -> some View {
+        Button {
+            if !selecting { studio.generate(it.spec) }
+        } label: {
+            VStack(alignment: .leading) {
+                Text(it.name)
+                Text(detail(it)).font(.caption).foregroundStyle(.secondary)
             }
+        }
+        .tag(it.name)
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) { confirmDelete = [it.name] } label: { Label("削除", systemImage: "trash") }
+        }
+        .contextMenu {
+            Button { studio.generate(it.spec) } label: { Label("開く", systemImage: "cube") }
+            moveMenu(for: [it.name]) { Label("フォルダへ移動", systemImage: "folder") }
+            Button(role: .destructive) { confirmDelete = [it.name] } label: { Label("削除", systemImage: "trash") }
         }
     }
 }
