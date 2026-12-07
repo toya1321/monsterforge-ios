@@ -121,7 +121,7 @@ struct CreatePanel: View {
             }
             Section("C. パラメータ") {
                 Picker("体型", selection: Binding(get: { studio.spec.bodyType }, set: { studio.setBodyType($0) })) {
-                    ForEach(BodyType.allCases, id: \.self) { Text($0.label).tag($0) }
+                    ForEach(BodyType.templates, id: \.self) { Text($0.label).tag($0) }
                 }
                 Picker("質感", selection: $studio.spec.material) {
                     ForEach(MATERIALS, id: \.self) { Text($0).tag($0) }

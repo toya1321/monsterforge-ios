@@ -12,7 +12,8 @@ struct ParamDef {
 }
 
 enum BodyType: String, CaseIterable, Codable {
-    case slime, biped, quadruped, dragon, insect
+    case slime, biped, quadruped, dragon, insect, image
+    static var templates: [BodyType] { allCases.filter { $0 != .image } }
     var label: String {
         switch self {
         case .slime: return "軟体"
@@ -20,6 +21,7 @@ enum BodyType: String, CaseIterable, Codable {
         case .quadruped: return "四足"
         case .dragon: return "ドラゴン"
         case .insect: return "昆虫"
+        case .image: return "画像"
         }
     }
 }
@@ -66,6 +68,7 @@ let TYPE_DEFAULTS: [BodyType: ([String: Float], String)] = [
     .dragon: (["snout_len": 0.8, "head_size": 1.35, "eye_size": 1.15, "horn_count": 2, "horn_len": 1.2,
                "neck_len": 1.3, "tail_len": 1.5, "tail_segs": 6, "wing_span": 1.3, "spikes": 5, "hue": 0,
                "fangs": 1, "tail_tip": 1, "accent_hue": 0.12, "tail_thick": 1.2], "scale"),
+    .image: ([:], "skin"),
     .insect: (["hue": 0.75, "claws": 0, "tail_len": 0, "leg_pairs": 3, "accent_hue": 0.95], "chitin"),
 ]
 
@@ -324,6 +327,7 @@ func buildBody(_ type: BodyType, _ params: [String: Float], seed: Int) -> Builde
     case .quadruped: buildQuadruped(b)
     case .dragon: buildQuadruped(b, dragon: true)
     case .insect: buildInsect(b)
+    case .image: break  // see ImageTo3D.swift
     }
     let s = params["size"] ?? 1
     if abs(s - 1) > 1e-6 {

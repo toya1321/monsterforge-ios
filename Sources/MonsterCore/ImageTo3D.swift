@@ -1,0 +1,487 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import simd
+
+/// Folder where the images referenced by Spec.imageFront/Side/Back are stored.
+var MFImageDirectory = URL(fileURLWithPath: NSTemporaryDirectory())
+
+// MARK: - image utilities -----------------------------------------------------------------
+struct RGBAImage {
+    let w: Int
+    let h: Int
+    var px: [UInt8]
+
+    @inline(__always) func rgb(_ x: Int, _ y: Int) -> V3 {
+        let o = (y * w + x) * 4
+        return V3(Float(px[o]), Float(px[o + 1]), Float(px[o + 2])) / 255
+    }
+
+    @inline(__always) func alpha(_ x: Int, _ y: Int) -> UInt8 { px[(y * w + x) * 4 + 3] }
+}
+
+func rgbaImage(from cg: CGImage, maxSide: Int) -> RGBAImage {
+    let sc = min(1.0, Double(maxSide) / Double(max(cg.width, cg.height)))
+    let w = max(1, Int(Double(cg.width) * sc)), h = max(1, Int(Double(cg.height) * sc))
+    var px = [UInt8](repeating: 0, count: w * h * 4)
+    px.withUnsafeMutableBytes { buf in
+        if let ctx = CGContext(data: buf.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                               space: CGColorSpaceCreateDeviceRGB(),
+                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+            ctx.interpolationQuality = .high
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        }
+    }
+    // un-premultiply so semi-transparent edge colours are not darkened
+    for i in 0..<(w * h) {
+        let a = Int(px[i * 4 + 3])
+        if a > 0 && a < 255 {
+            for c in 0..<3 { px[i * 4 + c] = UInt8(min(255, Int(px[i * 4 + c]) * 255 / a)) }
+        }
+    }
+    return RGBAImage(w: w, h: h, px: px)
+}
+
+func loadRGBA(_ url: URL, maxSide: Int = 256) -> RGBAImage? {
+    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+    return rgbaImage(from: cg, maxSide: maxSide)
+}
+
+struct Mask {
+    let w: Int
+    let h: Int
+    var m: [Bool]
+    var bbox: (x0: Int, y0: Int, x1: Int, y1: Int) {
+        var x0 = w, y0 = h, x1 = -1, y1 = -1
+        for y in 0..<h { for x in 0..<w where m[y * w + x] {
+            x0 = min(x0, x); x1 = max(x1, x); y0 = min(y0, y); y1 = max(y1, y)
+        } }
+        return (x0, y0, x1, y1)
+    }
+    var count: Int { m.reduce(0) { $0 + ($1 ? 1 : 0) } }
+}
+
+/// Subject mask: alpha if the image has transparency, otherwise a background colour key
+/// estimated from the border. Keeps the largest blob and fills holes.
+func subjectMask(_ img: RGBAImage) -> Mask {
+    let w = img.w, h = img.h, n = w * h
+    var m = [Bool](repeating: false, count: n)
+    var hasAlpha = false
+    for i in 0..<n where img.px[i * 4 + 3] < 245 { hasAlpha = true; break }
+    if hasAlpha {
+        for i in 0..<n { m[i] = img.px[i * 4 + 3] >= 128 }
+    } else {
+        var border: [V3] = []
+        for x in 0..<w { border.append(img.rgb(x, 0)); border.append(img.rgb(x, h - 1)) }
+        for y in 0..<h { border.append(img.rgb(0, y)); border.append(img.rgb(w - 1, y)) }
+        func median(_ a: [Float]) -> Float { a.sorted()[a.count / 2] }
+        let bg = V3(median(border.map { $0.x }), median(border.map { $0.y }), median(border.map { $0.z }))
+        let dev = border.map { simd_distance($0, bg) }.sorted()[border.count * 3 / 4]
+        let thr = max(0.12, dev * 3)
+        for y in 0..<h { for x in 0..<w { m[y * w + x] = simd_distance(img.rgb(x, y), bg) > thr } }
+    }
+    // largest 4-connected component
+    var label = [Int32](repeating: -1, count: n)
+    var best = -1, bestSize = 0, cur: Int32 = 0
+    var queue = [Int]()
+    for s in 0..<n where m[s] && label[s] < 0 {
+        queue.removeAll(keepingCapacity: true)
+        queue.append(s)
+        label[s] = cur
+        var head = 0
+        while head < queue.count {
+            let p = queue[head]; head += 1
+            let x = p % w, y = p / w
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let nx = x + dx, ny = y + dy
+                if nx < 0 || ny < 0 || nx >= w || ny >= h { continue }
+                let q = ny * w + nx
+                if m[q] && label[q] < 0 { label[q] = cur; queue.append(q) }
+            }
+        }
+        if queue.count > bestSize { bestSize = queue.count; best = Int(cur) }
+        cur += 1
+    }
+    for i in 0..<n { m[i] = best >= 0 && label[i] == Int32(best) }
+    // fill holes: background not reachable from the border becomes foreground
+    var reach = [Bool](repeating: false, count: n)
+    queue.removeAll()
+    for x in 0..<w { for y in [0, h - 1] where !m[y * w + x] { reach[y * w + x] = true; queue.append(y * w + x) } }
+    for y in 0..<h { for x in [0, w - 1] where !m[y * w + x] && !reach[y * w + x] { reach[y * w + x] = true; queue.append(y * w + x) } }
+    var head = 0
+    while head < queue.count {
+        let p = queue[head]; head += 1
+        let x = p % w, y = p / w
+        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let nx = x + dx, ny = y + dy
+            if nx < 0 || ny < 0 || nx >= w || ny >= h { continue }
+            let q = ny * w + nx
+            if !m[q] && !reach[q] { reach[q] = true; queue.append(q) }
+        }
+    }
+    for i in 0..<n where !reach[i] { m[i] = true }
+    return Mask(w: w, h: h, m: m)
+}
+
+/// Chamfer (1, √2) distance from each `true` pixel to the nearest `false` pixel.
+func chamfer(_ inside: [Bool], _ w: Int, _ h: Int) -> [Float] {
+    var d = inside.map { $0 ? Float(1e9) : 0 }
+    let r2: Float = 1.41421
+    for y in 0..<h {
+        for x in 0..<w where d[y * w + x] > 0 {
+            var v = d[y * w + x]
+            if x > 0 { v = min(v, d[y * w + x - 1] + 1) } else { v = min(v, 1) }
+            if y > 0 {
+                v = min(v, d[(y - 1) * w + x] + 1)
+                if x > 0 { v = min(v, d[(y - 1) * w + x - 1] + r2) }
+                if x < w - 1 { v = min(v, d[(y - 1) * w + x + 1] + r2) }
+            } else { v = min(v, 1) }
+            d[y * w + x] = v
+        }
+    }
+    for y in stride(from: h - 1, through: 0, by: -1) {
+        for x in stride(from: w - 1, through: 0, by: -1) where d[y * w + x] > 0 {
+            var v = d[y * w + x]
+            if x < w - 1 { v = min(v, d[y * w + x + 1] + 1) } else { v = min(v, 1) }
+            if y < h - 1 {
+                v = min(v, d[(y + 1) * w + x] + 1)
+                if x < w - 1 { v = min(v, d[(y + 1) * w + x + 1] + r2) }
+                if x > 0 { v = min(v, d[(y + 1) * w + x - 1] + r2) }
+            } else { v = min(v, 1) }
+            d[y * w + x] = v
+        }
+    }
+    return d
+}
+
+/// Spread subject colours outward into the background so rim vertices sample real colours.
+func bleedColors(_ img: RGBAImage, _ mask: Mask, iterations: Int = 8) -> RGBAImage {
+    var out = img
+    var known = mask.m
+    let w = img.w, h = img.h
+    for _ in 0..<iterations {
+        var next = known
+        for y in 0..<h {
+            for x in 0..<w where !known[y * w + x] {
+                var acc = SIMD3<Int>(0, 0, 0), c = 0
+                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let nx = x + dx, ny = y + dy
+                    if nx < 0 || ny < 0 || nx >= w || ny >= h || !known[ny * w + nx] { continue }
+                    let o = (ny * w + nx) * 4
+                    acc &+= SIMD3(Int(out.px[o]), Int(out.px[o + 1]), Int(out.px[o + 2]))
+                    c += 1
+                }
+                if c > 0 {
+                    let o = (y * w + x) * 4
+                    out.px[o] = UInt8(acc.x / c); out.px[o + 1] = UInt8(acc.y / c); out.px[o + 2] = UInt8(acc.z / c)
+                    next[y * w + x] = true
+                }
+            }
+        }
+        known = next
+    }
+    return out
+}
+
+/// k-means colour quantisation (deterministic farthest-point initialisation).
+func quantize(_ samples: [V3], k: Int, iterations: Int = 10) -> [V3] {
+    guard !samples.isEmpty else { return [V3(0.8, 0.8, 0.8)] }
+    let step = max(1, samples.count / 6000)
+    let pts = stride(from: 0, to: samples.count, by: step).map { samples[$0] }
+    var centers = [pts[pts.count / 2]]
+    var dmin = pts.map { simd_distance_squared($0, centers[0]) }
+    while centers.count < k {
+        guard let i = dmin.indices.max(by: { dmin[$0] < dmin[$1] }), dmin[i] > 1e-4 else { break }
+        centers.append(pts[i])
+        for j in pts.indices { dmin[j] = min(dmin[j], simd_distance_squared(pts[j], pts[i])) }
+    }
+    for _ in 0..<iterations {
+        var sum = [V3](repeating: .zero, count: centers.count)
+        var cnt = [Float](repeating: 0, count: centers.count)
+        for p in pts {
+            let c = nearestIndex(p, centers)
+            sum[c] += p
+            cnt[c] += 1
+        }
+        for c in centers.indices where cnt[c] > 0 { centers[c] = sum[c] / cnt[c] }
+    }
+    return centers
+}
+
+@inline(__always) func nearestIndex(_ p: V3, _ cs: [V3]) -> Int {
+    var best = 0
+    var bd = Float.infinity
+    for (i, c) in cs.enumerated() {
+        let d = simd_distance_squared(p, c)
+        if d < bd { bd = d; best = i }
+    }
+    return best
+}
+
+// MARK: - one view (front / side / back) prepared for modelling ------------------------------
+struct PreparedView {
+    let img: RGBAImage      // colour-bled image
+    let mask: Mask
+    let sdist: [Float]      // signed distance in pixels (+ inside)
+    let x0: Int, x1: Int, y0: Int, y1: Int
+    var heightPx: Float { Float(y1 - y0 + 1) }
+    var centerX: Float { Float(x0 + x1) / 2 }
+
+    init?(_ raw: RGBAImage, mirror: Bool = false) {
+        var im = raw
+        if mirror {
+            var px = im.px
+            for y in 0..<im.h { for x in 0..<im.w { for c in 0..<4 { px[(y * im.w + x) * 4 + c] = im.px[(y * im.w + (im.w - 1 - x)) * 4 + c] } } }
+            im.px = px
+        }
+        let mk = subjectMask(im)
+        guard mk.count > 30 else { return nil }
+        let bb = mk.bbox
+        mask = mk
+        img = bleedColors(im, mk)
+        let din = chamfer(mk.m, mk.w, mk.h)
+        let dout = chamfer(mk.m.map { !$0 }, mk.w, mk.h)
+        sdist = (0..<(mk.w * mk.h)).map { mk.m[$0] ? din[$0] - 0.5 : -(dout[$0] - 0.5) }
+        x0 = bb.x0; x1 = bb.x1; y0 = bb.y0; y1 = bb.y1
+    }
+
+    @inline(__always) func bilinear(_ a: [Float], _ x: Float, _ y: Float, outside: Float) -> Float {
+        if x < 0 || y < 0 || x > Float(mask.w - 1) || y > Float(mask.h - 1) { return outside }
+        let ix = min(Int(x), mask.w - 2), iy = min(Int(y), mask.h - 2)
+        let fx = x - Float(ix), fy = y - Float(iy)
+        let a00 = a[iy * mask.w + ix], a10 = a[iy * mask.w + ix + 1]
+        let a01 = a[(iy + 1) * mask.w + ix], a11 = a[(iy + 1) * mask.w + ix + 1]
+        return (a00 * (1 - fx) + a10 * fx) * (1 - fy) + (a01 * (1 - fx) + a11 * fx) * fy
+    }
+
+    func color(_ x: Float, _ y: Float) -> V3 {
+        let ix = min(max(Int(x.rounded()), 0), img.w - 1), iy = min(max(Int(y.rounded()), 0), img.h - 1)
+        return img.rgb(ix, iy)
+    }
+}
+
+/// Inflation height map (pixels): circular cross-sections based on the local medial radius,
+/// so thin parts become thin tubes and wide parts become round bodies (not a flat extrusion).
+func inflationMap(_ v: PreparedView, roundness: Float) -> [Float] {
+    let w = v.mask.w, h = v.mask.h
+    var t = [Float](repeating: 0, count: w * h)
+    for y in 0..<h {
+        for x in 0..<w {
+            let d = v.sdist[y * w + x]
+            if d <= 0 { t[y * w + x] = d; continue }
+            // local medial radius: largest distance value within reach
+            let r = Int(d.rounded(.up)) + 1
+            var M = d
+            for yy in max(0, y - r)...min(h - 1, y + r) {
+                for xx in max(0, x - r)...min(w - 1, x + r) {
+                    let dd = v.sdist[yy * w + xx]
+                    if dd > M {
+                        let dx = Float(xx - x), dy = Float(yy - y)
+                        if dx * dx + dy * dy <= Float(r * r) { M = dd }
+                    }
+                }
+            }
+            let circ = sqrt(max(0, d * (2 * M - d)))
+            t[y * w + x] = d + (circ - d) * roundness
+        }
+    }
+    // light smoothing of the inside to remove chamfer stair-steps
+    for _ in 0..<2 {
+        var o = t
+        for y in 1..<(h - 1) {
+            for x in 1..<(w - 1) where t[y * w + x] > 0 {
+                var s: Float = 0
+                for dy in -1...1 { for dx in -1...1 { s += max(t[(y + dy) * w + x + dx], 0) } }
+                o[y * w + x] = s / 9
+            }
+        }
+        t = o
+    }
+    return t
+}
+
+// MARK: - generic implicit-surface mesher ----------------------------------------------------
+func meshImplicit(_ f: (V3) -> Float, lo: V3, hi: V3, h: Float, smoothIters: Int = 4) -> Mesh {
+    let n = (Int(ceil((hi.x - lo.x) / h)) + 1, Int(ceil((hi.y - lo.y) / h)) + 1, Int(ceil((hi.z - lo.z) / h)) + 1)
+    var F = [Float](repeating: 1, count: n.0 * n.1 * n.2)
+    for i in 0..<n.0 { for j in 0..<n.1 { for k in 0..<n.2 {
+        F[(i * n.1 + j) * n.2 + k] = f(lo + V3(Float(i), Float(j), Float(k)) * h)
+    } } }
+    var (v, faces) = surfaceNets(F, n: n, lo: lo, h: h)
+    (v, faces) = compact(v, faces)
+    let nb = neighbors(v.count, faces)
+    func grad(_ p: V3) -> V3 {
+        let e = h * 0.5
+        return V3(f(p + V3(e, 0, 0)) - f(p - V3(e, 0, 0)), f(p + V3(0, e, 0)) - f(p - V3(0, e, 0)),
+                  f(p + V3(0, 0, e)) - f(p - V3(0, 0, e))) / (2 * e)
+    }
+    func project(_ v: inout [V3]) {
+        for i in v.indices {
+            let s = v[i]
+            var p = s
+            for _ in 0..<2 {
+                let g = grad(p)
+                p -= (f(p) / max(simd_dot(g, g), 1e-6)) * g
+            }
+            let d = p - s, l = simd_length(d)
+            v[i] = l > h * 0.7 ? s + d * (h * 0.7 / l) : p
+        }
+    }
+    project(&v)
+    taubin(&v, nb, iters: smoothIters)
+    project(&v)
+    let nrm = v.map { unit(grad($0)) }
+    fixOrientation(v, &faces, nrm)
+    return Mesh(verts: v, faces: faces, normals: nrm, cell: h)
+}
+
+// MARK: - image -> monster --------------------------------------------------------------------
+enum ImageModelError: Error { case noFrontImage, noSubject }
+
+let IMAGE_PARAM_DEFAULTS: [String: Float] = ["size": 1, "thickness": 1, "roundness": 0.85, "colors": 12]
+
+func imageSpec(name: String, front: String, side: String? = nil, back: String? = nil,
+               params: [String: Float] = [:]) -> Spec {
+    var p = IMAGE_PARAM_DEFAULTS
+    for (k, v) in params { p[k] = v }
+    var s = Spec(name: name, bodyType: .image, seed: 0, params: p, material: "skin")
+    s.imageFront = front
+    s.imageSide = side
+    s.imageBack = back
+    return s
+}
+
+func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
+    let t0 = Date()
+    let P = spec.params
+    let size = P["size"] ?? 1, thick = P["thickness"] ?? 1, round = P["roundness"] ?? 0.85
+    let ncol = Int((P["colors"] ?? 12).rounded())
+    let load: (String?) -> RGBAImage? = { n in n.flatMap { loadRGBA(MFImageDirectory.appendingPathComponent($0), maxSide: 200) } }
+    guard let fr = load(spec.imageFront), let front = PreparedView(fr) else {
+        return fallbackMonster(spec, quality: quality, t0: t0)
+    }
+    let side = load(spec.imageSide).flatMap { PreparedView($0) }
+    let back = load(spec.imageBack).flatMap { PreparedView($0, mirror: true) }
+
+    let H = size                          // world height
+    let s = H / front.heightPx            // world units per front pixel
+    let tMap = inflationMap(front, roundness: round)
+    let w = front.mask.w
+    // per-row depth from the side view (scale + centre), else plain inflation
+    var rowK = [Float](repeating: thick, count: front.mask.h)
+    var rowZ = [Float](repeating: 0, count: front.mask.h)
+    if let sv = side {
+        let ss = H / sv.heightPx
+        let scx = sv.centerX
+        for y in 0..<front.mask.h {
+            var tmax: Float = 0
+            for x in 0..<w { tmax = max(tmax, tMap[y * w + x]) }
+            let wy = Float(front.y1 - y) * s                    // world height of this row
+            let sy = Int((Float(sv.y1) - wy / ss).rounded())    // row in the side image
+            guard tmax > 0, sy >= 0, sy < sv.mask.h else { continue }
+            var zmin = Float.infinity, zmax = -Float.infinity
+            for x in 0..<sv.mask.w where sv.mask.m[sy * sv.mask.w + x] {
+                let z = (Float(x) - scx) * ss
+                zmin = min(zmin, z); zmax = max(zmax, z)
+            }
+            if zmax > zmin {
+                rowK[y] = min(max((zmax - zmin) / 2 / (tmax * s), 0.15), 6) * thick
+                rowZ[y] = (zmax + zmin) / 2
+            }
+        }
+        // smooth along height
+        for _ in 0..<3 {
+            var k2 = rowK, z2 = rowZ
+            for y in 1..<(rowK.count - 1) {
+                k2[y] = (rowK[y - 1] + 2 * rowK[y] + rowK[y + 1]) / 4
+                z2[y] = (rowZ[y - 1] + 2 * rowZ[y] + rowZ[y + 1]) / 4
+            }
+            rowK = k2; rowZ = z2
+        }
+    }
+    let cx = front.centerX, by1 = Float(front.y1)
+    func toPix(_ p: V3) -> (Float, Float) { (p.x / s + cx, by1 - p.y / s) }
+    func field(_ p: V3) -> Float {
+        let (px, py) = toPix(p)
+        let t = front.bilinear(tMap, px, py, outside: -1e3)
+        let ry = min(max(Int(py.rounded()), 0), front.mask.h - 1)
+        let k = t > 0 ? rowK[ry] : 1
+        return (abs(p.z - rowZ[ry]) - t * k * s) / max(k, 1)
+    }
+    var maxDepth: Float = 0
+    for y in 0..<front.mask.h { for x in 0..<w { maxDepth = max(maxDepth, tMap[y * w + x] * rowK[y] * s + abs(rowZ[y])) } }
+    let lo = V3((Float(front.x0) - cx - 3) * s, -3 * s, -maxDepth - 4 * s)
+    let hi = V3((Float(front.x1) - cx + 3) * s, H + 3 * s, maxDepth + 4 * s)
+    let cell = max(H / Float(quality.res + 16), s * 0.6)
+    let mesh = meshImplicit(field, lo: lo, hi: hi, h: cell)
+
+    // colours: front for the front half, (mirrored) back view for the back half
+    let bs = back.map { H / $0.heightPx } ?? 1
+    func sample(_ p: V3, _ n: V3) -> V3 {
+        let (px, py) = toPix(p)
+        let ry = min(max(Int(py.rounded()), 0), front.mask.h - 1)
+        if let bv = back, p.z < rowZ[ry] {
+            return bv.color(p.x / bs + bv.centerX, Float(bv.y1) - p.y / bs)
+        }
+        return front.color(px, py)
+    }
+    var samples: [V3] = []
+    for i in 0..<(front.mask.w * front.mask.h) where front.mask.m[i] { samples.append(front.img.rgb(i % w, i / w)) }
+    if let bv = back { for i in 0..<(bv.mask.w * bv.mask.h) where bv.mask.m[i] { samples.append(bv.img.rgb(i % bv.mask.w, i / bv.mask.w)) } }
+    let palette = quantize(samples, k: min(max(ncol, 2), 16))
+    let slotsFor: ([V3]) -> [Int] = { vs in vs.map { nearestIndex(sample($0, .zero), palette) } }
+    let budget = quality.tris
+    let labels = slotsFor(mesh.verts)
+    let (dv, df) = decimate(mesh.verts, mesh.faces, target: budget, labels: labels)
+    func normalsOf(_ vs: [V3]) -> [V3] {
+        vs.map { v in
+            unit(V3(field(v + V3(cell * 0.5, 0, 0)) - field(v - V3(cell * 0.5, 0, 0)),
+                    field(v + V3(0, cell * 0.5, 0)) - field(v - V3(0, cell * 0.5, 0)),
+                    field(v + V3(0, 0, cell * 0.5)) - field(v - V3(0, 0, cell * 0.5))))
+        }
+    }
+    let main = LOD(verts: dv, faces: df, normals: normalsOf(dv))
+    var lodList: [LOD] = []
+    if lods {
+        var src = main
+        for r: Float in [0.45, 0.18] {
+            let (lv, lf) = decimate(src.verts, src.faces, target: Int(Float(budget) * r), labels: slotsFor(src.verts))
+            let l = LOD(verts: lv, faces: lf, normals: normalsOf(lv))
+            lodList.append(l)
+            src = l
+        }
+    }
+    // blob skeleton: root (floor) / body / top, weights by height
+    let bones = [Bone("root", V3(0, 0, 0), V3(0, 0.15 * H, 0), nil, "root"),
+                 Bone("body", V3(0, 0, 0), V3(0, 0.5 * H, 0), "root", "body"),
+                 Bone("top", V3(0, 0.5 * H, 0), V3(0, H, 0), "body", "top")]
+    let weightsFor: ([V3], [Tri]) -> ([SIMD4<UInt16>], [SIMD4<Float>]) = { vs, _ in
+        var j = [SIMD4<UInt16>](), wts = [SIMD4<Float>]()
+        for v in vs {
+            let u = v.y / H
+            let wr = 1 - smooth01(u / 0.25)
+            let wt = smooth01((u - 0.45) / 0.35)
+            let wb = max(0, 1 - wr - wt)
+            let s = wr + wt + wb
+            j.append(SIMD4(0, 1, 2, 0))
+            wts.append(SIMD4(wr / s, wb / s, wt / s, 0))
+        }
+        return (j, wts)
+    }
+    let (jj, ww) = weightsFor(main.verts, main.faces)
+    var colors = palette
+    while colors.count < Slot.allCases.count { colors.append(V3(0.5, 0.5, 0.5)) }
+    return Monster(spec: spec, quality: quality, bones: bones, prims: [], main: main, slot: slotsFor(main.verts),
+                   joints: jj, weights: ww, colors: colors, emissive: [V3](repeating: .zero, count: colors.count),
+                   material: MATERIAL_PRESETS[spec.material] ?? MATERIAL_PRESETS["skin"]!, lods: lodList, sigma: 0,
+                   seconds: Date().timeIntervalSince(t0), slotsFor: slotsFor, weightsFor: weightsFor)
+}
+
+/// When the image is missing/unusable: a plain slime so the app never crashes.
+private func fallbackMonster(_ spec: Spec, quality: Quality, t0: Date) -> Monster {
+    var s = Spec.make(.slime, seed: 0, name: spec.name)
+    s.params["hue"] = 0
+    s.params["sat"] = 0
+    return buildMonster(s, quality: quality, lods: false)
+}

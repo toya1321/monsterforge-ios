@@ -107,6 +107,8 @@ final class Rig {
     }
 
     var winged: Bool { !wingL.isEmpty || !wingR.isEmpty }
+    /// slime-like rig (root/body/top): squash & stretch animation set
+    var blob: Bool { kind == .slime || kind == .image }
 }
 
 final class Pose {
@@ -289,7 +291,7 @@ private func slimeHop(_ p: Pose, _ u: Float, _ height: Float, _ amt: Float, _ fr
 // MARK: - clips --------------------------------------------------------------------------
 private func cIdle(_ p: Pose, _ u: Float) {
     let rig = p.rig, b = sin(TAU * u)
-    if rig.kind == .slime {
+    if rig.blob {
         squash(p, 0.05 * b)
         p.r("top", 0.04 * sin(TAU * u - 0.6), 0, 0.03 * cos(TAU * u))
         return
@@ -306,7 +308,7 @@ private func cIdle(_ p: Pose, _ u: Float) {
 
 private func cWalk(_ p: Pose, _ u: Float) {
     let rig = p.rig
-    if rig.kind == .slime { slimeHop(p, u, 0.08, 0.2); return }
+    if rig.blob { slimeHop(p, u, 0.08, 0.2); return }
     let L = rig.legLen
     let stride: Float = (rig.kind == .biped ? 0.45 : rig.kind == .insect ? 0.35 : 0.5) * L
     gait(p, u, run: false, stride: stride, lift: 0.18 * L, duty: rig.kind == .insect ? 0.5 : 0.6)
@@ -324,7 +326,7 @@ private func cWalk(_ p: Pose, _ u: Float) {
 
 private func cRun(_ p: Pose, _ u: Float) {
     let rig = p.rig
-    if rig.kind == .slime { slimeHop(p, u, 0.16, 0.35, 2); return }
+    if rig.blob { slimeHop(p, u, 0.16, 0.35, 2); return }
     let L = rig.legLen
     gait(p, u, run: true, stride: 0.8 * L, lift: 0.32 * L, duty: 0.4)
     p.rootT.y = 0.05 * L * abs(sin(TAU * u)) - 0.06 * L
@@ -343,7 +345,7 @@ private func cJump(_ p: Pose, _ u: Float) {
     let rig = p.rig
     let crouch = env(u, 0, 0.18, 0.22, 0.3) + env(u, 0.78, 0.84, 0.9, 1) * 0.8
     let air = sin(.pi * clamp01((u - 0.28) / 0.5))
-    if rig.kind == .slime {
+    if rig.blob {
         p.rootT.y = 0.45 * air
         squash(p, 0.35 * air * (1 - air) * 2 + 0.2 * air - 0.3 * crouch)
         p.r("top", -0.3 * air + 0.3 * crouch)
@@ -362,7 +364,7 @@ private func cJump(_ p: Pose, _ u: Float) {
 
 private func cFly(_ p: Pose, _ u: Float) {
     let rig = p.rig, b = sin(TAU * u)
-    if rig.kind == .slime {
+    if rig.blob {
         p.rootT.y = 0.25 + 0.05 * b
         squash(p, 0.06 * b)
         p.r("top", 0.15 * sin(TAU * u - 1), 0, 0.1 * cos(TAU * u))
@@ -391,7 +393,7 @@ private func cFly(_ p: Pose, _ u: Float) {
 private func cAttack(_ p: Pose, _ u: Float) {
     let rig = p.rig
     let wind = env(u, 0, 0.3, 0.35, 0.45), hit = env(u, 0.35, 0.45, 0.6, 0.9)
-    if rig.kind == .slime {
+    if rig.blob {
         p.rootT.z = -0.05 * wind + 0.22 * hit
         squash(p, 0.2 * wind - 0.2 * hit)
         p.r("top", -0.4 * wind + 0.6 * hit)
@@ -411,7 +413,7 @@ private func cBite(_ p: Pose, _ u: Float) {
     let rig = p.rig
     let wind = env(u, 0, 0.3, 0.35, 0.42), snap = env(u, 0.35, 0.42, 0.55, 0.9)
     let jaw = 0.7 * env(u, 0.05, 0.32, 0.38, 0.45)
-    if rig.kind == .slime {
+    if rig.blob {
         p.rootT.z = 0.2 * snap
         squash(p, 0.25 * wind - 0.15 * snap)
         p.r("top", 0.4 * snap)
@@ -428,7 +430,7 @@ private func cBite(_ p: Pose, _ u: Float) {
 private func cClaw(_ p: Pose, _ u: Float) {
     let rig = p.rig
     let wind = env(u, 0, 0.3, 0.33, 0.4), swipe = env(u, 0.33, 0.43, 0.55, 0.9)
-    if rig.kind == .slime {
+    if rig.blob {
         p.r("top", 0, 0, 0.6 * wind - 0.9 * swipe)
         squash(p, 0.1 * wind)
         p.rootT.z = 0.1 * swipe
@@ -455,7 +457,7 @@ private func cClaw(_ p: Pose, _ u: Float) {
 private func cTackle(_ p: Pose, _ u: Float) {
     let rig = p.rig
     let back = env(u, 0, 0.25, 0.3, 0.38), dash = env(u, 0.3, 0.42, 0.55, 0.95)
-    if rig.kind == .slime {
+    if rig.blob {
         p.rootT.z = -0.06 * back + 0.35 * dash
         p.rootT.y = 0.08 * dash
         let s = 1 + 0.3 * dash - 0.15 * back
@@ -477,7 +479,7 @@ private func cCast(_ p: Pose, _ u: Float) {
     let rig = p.rig
     let raise = env(u, 0, 0.3, 0.75, 0.95)
     let pulse = sin(TAU * u * 3) * raise
-    if rig.kind == .slime {
+    if rig.blob {
         squash(p, 0.25 * raise + 0.05 * pulse)
         p.rootT.y = 0.1 * raise
         p.r("top", 0.15 * pulse, 0, 0.25 * sin(TAU * u * 2) * raise)
@@ -496,7 +498,7 @@ private func cCast(_ p: Pose, _ u: Float) {
 private func cBreath(_ p: Pose, _ u: Float) {
     let rig = p.rig
     let inhale = env(u, 0, 0.3, 0.32, 0.4), blow = env(u, 0.32, 0.4, 0.8, 0.95)
-    if rig.kind == .slime {
+    if rig.blob {
         let s = 1 + 0.25 * inhale
         p.sc(rig.root, V3(s, s, s))
         p.r("top", -0.3 * inhale + 0.3 * blow)
@@ -516,7 +518,7 @@ private func cHit(_ p: Pose, _ u: Float) {
     let rig = p.rig
     let k = env(u, 0, 0.08, 0.15, 0.8)
     let shake = sin(TAU * u * 6) * env(u, 0.05, 0.1, 0.3, 0.5)
-    if rig.kind == .slime {
+    if rig.blob {
         p.rootT.z = -0.12 * k
         p.sc(rig.root, V3(1 + 0.2 * k, 1 - 0.25 * k, 1 - 0.1 * k))
         p.r("top", 0.4 * k, 0, 0.1 * shake)
@@ -535,7 +537,7 @@ private func cHit(_ p: Pose, _ u: Float) {
 private func cDodge(_ p: Pose, _ u: Float) {
     let rig = p.rig
     let k = env(u, 0, 0.25, 0.55, 0.95)
-    if rig.kind == .slime {
+    if rig.blob {
         p.rootT.x = 0.35 * k
         p.rootT.y = 0.12 * sin(.pi * clamp01(u / 0.4))
         p.sc(rig.root, V3(1 + 0.15 * k, 1 - 0.1 * k, 1))
@@ -556,7 +558,7 @@ private func cGuard(_ p: Pose, _ u: Float) {
     let rig = p.rig
     let k = smooth01(min(u / 0.2, 1))
     let b = sin(TAU * u * 2) * 0.02
-    if rig.kind == .slime {
+    if rig.blob {
         p.sc(rig.root, V3(1 + 0.15 * k, 1 - 0.3 * k + b, 1 + 0.15 * k))
         p.r("top", 0.3 * k)
         return
@@ -575,7 +577,7 @@ private func cDeath(_ p: Pose, _ u: Float) {
     let rig = p.rig
     let stag = env(u, 0, 0.15, 0.25, 0.35)
     let fall = smooth01((u - 0.25) / 0.45)
-    if rig.kind == .slime {
+    if rig.blob {
         p.sc(rig.root, V3(1 + 0.4 * fall, 1 - 0.6 * fall + 0.2 * stag, 1 + 0.4 * fall))
         p.r("top", 0.8 * fall)
         return
@@ -601,7 +603,7 @@ private func cVictory(_ p: Pose, _ u: Float) {
     let rig = p.rig
     let hop = sin(.pi * clamp01((u - 0.1) / 0.35))
     let po = smooth01((u - 0.4) / 0.2)
-    if rig.kind == .slime {
+    if rig.blob {
         p.rootT.y = 0.3 * hop
         squash(p, 0.25 * hop - 0.15 * env(u, 0.42, 0.5, 0.55, 0.65))
         p.r(rig.root, 0, TAU * smooth01(u / 0.5), 0)
@@ -621,7 +623,7 @@ private func cVictory(_ p: Pose, _ u: Float) {
 private func cJoy(_ p: Pose, _ u: Float) {
     let rig = p.rig
     let hop = abs(sin(TAU * u))
-    if rig.kind == .slime {
+    if rig.blob {
         p.rootT.y = 0.12 * hop
         squash(p, 0.2 * hop - 0.1)
         p.r("top", 0, 0, 0.3 * sin(TAU * u))
@@ -641,7 +643,7 @@ private func cJoy(_ p: Pose, _ u: Float) {
 private func cAnger(_ p: Pose, _ u: Float) {
     let rig = p.rig
     let shake = sin(TAU * u * 4)
-    if rig.kind == .slime {
+    if rig.blob {
         p.rootT.x = 0.02 * shake
         p.sc(rig.root, V3(1.05 + 0.03 * shake, 0.95, 1.05))
         p.r("top", 0.2, 0, 0.15 * shake)
@@ -661,7 +663,7 @@ private func cAnger(_ p: Pose, _ u: Float) {
 
 private func cSleep(_ p: Pose, _ u: Float) {
     let rig = p.rig, b = sin(TAU * u)
-    if rig.kind == .slime {
+    if rig.blob {
         p.sc(rig.root, V3(1.15 + 0.03 * b, 0.7 + 0.05 * b, 1.15 + 0.03 * b))
         p.r("top", 0.4)
         return

@@ -12,6 +12,9 @@ struct Spec: Codable, Equatable {
     var evolvedFrom: String? = nil
     var variantOf: String? = nil
     var sourceText: String? = nil
+    var imageFront: String? = nil
+    var imageSide: String? = nil
+    var imageBack: String? = nil
 
     static func make(_ t: BodyType, seed: Int, name: String? = nil, overrides: [String: Float] = [:],
                      material: String? = nil) -> Spec {
@@ -63,10 +66,14 @@ final class Monster {
     let lods: [LOD]
     let sigma: Float
     let buildSeconds: Double
+    /// colour slot / skin weights for any vertex set (used for LODs and export)
+    let slotsFor: ([V3]) -> [Int]
+    let weightsFor: ([V3], [Tri]) -> ([SIMD4<UInt16>], [SIMD4<Float>])
 
     init(spec: Spec, quality: Quality, bones: [Bone], prims: [Prim], main: LOD, slot: [Int],
          joints: [SIMD4<UInt16>], weights: [SIMD4<Float>], colors: [V3], emissive: [V3], material: MaterialPreset,
-         lods: [LOD], sigma: Float, seconds: Double) {
+         lods: [LOD], sigma: Float, seconds: Double, slotsFor: @escaping ([V3]) -> [Int],
+         weightsFor: @escaping ([V3], [Tri]) -> ([SIMD4<UInt16>], [SIMD4<Float>])) {
         self.spec = spec
         self.quality = quality
         self.bones = bones
@@ -84,6 +91,8 @@ final class Monster {
         self.lods = lods
         self.sigma = sigma
         buildSeconds = seconds
+        self.slotsFor = slotsFor
+        self.weightsFor = weightsFor
     }
 }
 
@@ -127,6 +136,7 @@ private func reduce(_ prims: [Prim], _ src: LOD, cell: Float, target: Int, allPr
 
 /// spec -> sculpt -> decimate (+LODs) -> colour slots -> skin weights
 func buildMonster(_ spec: Spec, quality: Quality, lods: Bool = true) -> Monster {
+    if spec.bodyType == .image { return buildImageMonster(spec, quality: quality, lods: lods) }
     let t0 = Date()
     let b = buildBody(spec.bodyType, spec.params, seed: spec.seed)
     let size = spec.params["size"] ?? 1
@@ -152,7 +162,9 @@ func buildMonster(_ spec: Spec, quality: Quality, lods: Bool = true) -> Monster 
     return Monster(spec: spec, quality: quality, bones: b.bones, prims: b.prims, main: main, slot: slot, joints: j,
                    weights: w, colors: cols, emissive: emis,
                    material: MATERIAL_PRESETS[spec.material] ?? MATERIAL_PRESETS["skin"]!, lods: lodList,
-                   sigma: sigma, seconds: Date().timeIntervalSince(t0))
+                   sigma: sigma, seconds: Date().timeIntervalSince(t0),
+                   slotsFor: { assignSlots($0, b.prims) },
+                   weightsFor: { v, f in skinWeights(v, f, b.prims, boneNames: b.bones.map { $0.name }, sigma: sigma) })
 }
 
 /// Mesh ready for rendering/export: one colour slot per face, vertices split at slot borders.
@@ -174,14 +186,14 @@ func splitByFaceSlot(_ m: Monster, lod: LOD? = nil) -> RenderMesh {
     let joints: [SIMD4<UInt16>]
     let weights: [SIMD4<Float>]
     if let l = lod {
-        slot = assignSlots(l.verts, m.prims)
-        (joints, weights) = skinWeights(l.verts, l.faces, m.prims, boneNames: m.boneNames, sigma: m.sigma)
+        slot = m.slotsFor(l.verts)
+        (joints, weights) = m.weightsFor(l.verts, l.faces)
     } else {
         slot = m.slot
         joints = m.joints
         weights = m.weights
     }
-    let ns = Slot.allCases.count
+    let ns = max(m.colors.count, Slot.allCases.count)
     var map: [Int: Int32] = [:]
     var out = RenderMesh(verts: [], normals: [], uv: [], color: [], joints: [], weights: [], faces: [])
     for t in faces {

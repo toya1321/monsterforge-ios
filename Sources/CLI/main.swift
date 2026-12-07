@@ -8,7 +8,7 @@ let out = URL(fileURLWithPath: args.count > 1 ? args[1] : "cli_out")
 let quality = Quality(rawValue: args.count > 2 ? args[2] : "medium") ?? .medium
 try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
 
-var specs: [Spec] = BodyType.allCases.map { Spec.make($0, seed: 1, name: "test_\($0.rawValue)") }
+var specs: [Spec] = BodyType.templates.map { Spec.make($0, seed: 1, name: "test_\($0.rawValue)") }
 let (fire, understood) = specFromText("赤い炎のドラゴン 長い尻尾 凶暴", seed: 3, name: "fire_dragon")
 print("text ->", understood.joined(separator: " / "))
 specs.append(fire)
@@ -18,6 +18,14 @@ specs.append(contentsOf: colorVariants(specs[0], n: 2))
 specs.append(randomize(Spec.make(.insect, seed: 9), seed: 9, amount: 0.5))
 specs.append(Spec.make(.insect, seed: 2, name: "spider", overrides: ["leg_pairs": 4, "pattern": 1]))
 specs.append(Spec.make(.quadruped, seed: 4, name: "stripes", overrides: ["pattern": 2]))
+
+// image -> 3D tests (original test drawings in tests/images)
+MFImageDirectory = URL(fileURLWithPath: args.count > 3 ? args[3] : "tests/images")
+specs.append(imageSpec(name: "img_front_only", front: "mossbun_front.png"))
+specs.append(imageSpec(name: "img_front_side_back", front: "mossbun_front.png", side: "mossbun_side.png",
+                       back: "mossbun_back.png"))
+specs.append(imageSpec(name: "img_thin", front: "mossbun_front.png", params: ["thickness": 0.6, "roundness": 0.5,
+                                                                              "colors": 6]))
 
 var failures = 0
 for spec in specs {
