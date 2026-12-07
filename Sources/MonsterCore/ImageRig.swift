@@ -62,6 +62,11 @@ func thinMask(_ m: [Bool], _ w: Int, _ h: Int) -> [Bool] {
 func detectLimbs(_ v: PreparedView) -> (limbs: [Limb], core: SIMD2<Float>, coreR: Float) {
     let w = v.mask.w, h = v.mask.h
     let sk = thinMask(v.mask.m, w, h)
+    if let dir = ProcessInfo.processInfo.environment["MF_DEBUG_DIR"] {
+        var bytes = [UInt8](repeating: 0, count: w * h)
+        for i in 0..<(w * h) { bytes[i] = sk[i] ? 255 : (v.mask.m[i] ? 100 : 0) }
+        try? Data(bytes).write(to: URL(fileURLWithPath: dir).appendingPathComponent("skel_\(w)x\(h)_\(Int(v.heightPx)).u8"))
+    }
     var best = -1
     var bestD: Float = -1
     for i in 0..<(w * h) where sk[i] && v.sdist[i] > bestD { bestD = v.sdist[i]; best = i }
