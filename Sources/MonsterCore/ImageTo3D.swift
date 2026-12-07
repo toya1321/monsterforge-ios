@@ -432,6 +432,34 @@ func removeHighlights(_ lab: [Int], _ mask: Mask, _ pal: [V3]) -> [Int] {
     return out
 }
 
+/// Merge tiny colour islands (anti-aliasing leftovers) into their dominant neighbour.
+func absorbSpecks(_ lab: [Int], _ mask: Mask, minSize: Int) -> [Int] {
+    let w = mask.w, h = mask.h
+    var out = lab
+    var seen = [Bool](repeating: false, count: w * h)
+    var q = [Int]()
+    for s0 in 0..<(w * h) where mask.m[s0] && !seen[s0] {
+        let L = lab[s0]
+        q.removeAll(keepingCapacity: true)
+        q.append(s0); seen[s0] = true
+        var nb = [Int: Int]()
+        var head = 0
+        while head < q.count {
+            let p = q[head]; head += 1
+            let x = p % w, y = p / w
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let nx = x + dx, ny = y + dy
+                if nx < 0 || ny < 0 || nx >= w || ny >= h { continue }
+                let n2 = ny * w + nx
+                if !mask.m[n2] { continue }
+                if lab[n2] == L { if !seen[n2] { seen[n2] = true; q.append(n2) } } else { nb[lab[n2], default: 0] += 1 }
+            }
+        }
+        if q.count < minSize, let dom = nb.max(by: { $0.value < $1.value }) { for p in q { out[p] = dom.key } }
+    }
+    return out
+}
+
 /// clean flat-colour label map for one view
 func cleanLabels(_ v: PreparedView, _ pal: [V3], remap: [Int]? = nil, delight: Bool = false) -> [Int] {
     let w = v.mask.w, h = v.mask.h
@@ -441,6 +469,7 @@ func cleanLabels(_ v: PreparedView, _ pal: [V3], remap: [Int]? = nil, delight: B
     lab = removeLineArt(lab, w, h, pal, width: lineW, insideDist: v.sdist)
     lab = modeFilter(lab, w, h, radius: 1, iterations: 2, k: pal.count)
     if delight { lab = removeHighlights(lab, v.mask, pal) }
+    lab = absorbSpecks(lab, v.mask, minSize: max(6, 4 * lineW * lineW))
     // outside the silhouette: nearest inside label (BFS), so rim texels never show background
     // the silhouette rim band still carries anti-aliased outline colours: refill it from inside too
     let band = Float(lineW + 1)
