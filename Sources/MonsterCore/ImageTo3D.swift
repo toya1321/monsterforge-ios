@@ -1489,7 +1489,10 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             groundBody = ground && Float(inflV.y1) >= Float(front.y1) - 0.04 * front.heightPx
         }
     }
+    let dbgOn = ProcessInfo.processInfo.environment["MF_DEBUG"] != nil
+    if dbgOn { print("  strokes \(strokes.count) layers \(strokes.map(\.layer)) body \(inflV.mask.count)/\(front.mask.count) groundBody \(groundBody)") }
     let tMap = inflationMap(inflV, roundness: round, ground: groundBody)
+    if dbgOn { print("  tmap ok") }
     if let dir = ProcessInfo.processInfo.environment["MF_DEBUG_DIR"] {
         let d = tMap.withUnsafeBufferPointer { Data(buffer: $0) }
         try? d.write(to: URL(fileURLWithPath: dir).appendingPathComponent("tmap_\(spec.name)_\(front.mask.w)x\(front.mask.h).f32"))
