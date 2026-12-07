@@ -551,7 +551,7 @@ func mergeShading(_ lab: [Int], _ mask: Mask, _ pal: [V3], insideDist: [Float], 
     let thin = (0..<n).map { Float(pixels[$0].count) < 1.2 * Float(max(border[$0], 1)) }
     // pattern spots: darker than every same-material neighbour and enclosed
     var spot = [Bool](repeating: false, count: n)
-    for a in 0..<n where !nearEdge[a] {
+    for a in 0..<n where !nearEdge[a] && Float(pixels[a].count) >= 2 * Float(max(border[a], 1)) {  // blob-like only
         let nbs = contact[a].keys.filter { sameMaterial(a, $0) }
         if !nbs.isEmpty && nbs.allSatisfy({ hsv[labelOf[a]].v < hsv[labelOf[$0]].v - 0.04 }) { spot[a] = true }
     }
@@ -577,7 +577,8 @@ func mergeShading(_ lab: [Int], _ mask: Mask, _ pal: [V3], insideDist: [Float], 
     for (_, members) in groups where members.count > 1 {
         // area per label inside the group; median brightness among the significant labels
         var area = [Int: Int]()
-        for m in members { area[labelOf[m], default: 0] += pixels[m].count }
+        for m in members where !thin[m] { area[labelOf[m], default: 0] += pixels[m].count }  // strokes don't vote
+        if area.isEmpty { for m in members { area[labelOf[m], default: 0] += pixels[m].count } }
         let total = area.values.reduce(0, +)
         var main = area.keys.filter { area[$0]! * 50 >= total }
         if main.isEmpty { main = Array(area.keys) }
