@@ -74,6 +74,14 @@ def verify(path):
     worst = max(np.abs(glob(j) @ IBM[k] - np.eye(4)).max() for k, j in enumerate(js["skins"][0]["joints"]))
     if worst > 1e-4:
         errs.append(f"inverse bind matrices inconsistent ({worst:.2e})")
+    # watertight: after welding split (texture-seam) vertices, no boundary edges may remain
+    key = np.round(P.astype(np.float64), 6)
+    _, inv = np.unique(key, axis=0, return_inverse=True)
+    Fw = inv.ravel()[I.reshape(-1, 3)]
+    ew = np.sort(np.concatenate([Fw[:, [0, 1]], Fw[:, [1, 2]], Fw[:, [2, 0]]]), 1)
+    _, cw = np.unique(ew, axis=0, return_counts=True)
+    if (cw == 1).sum():
+        errs.append(f"mesh has holes ({int((cw == 1).sum())} boundary edges)")
     # images are valid PNGs
     for im in js["images"]:
         v = js["bufferViews"][im["bufferView"]]
