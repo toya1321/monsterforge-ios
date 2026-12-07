@@ -792,13 +792,10 @@ func unifyMaterials(_ lab: [Int], _ v: PreparedView, _ pal: [V3], band: Float) -
     let hsv = pal.map(hsvOf)
     func same(_ a: Int, _ b: Int) -> Bool {
         let A = hsv[a], B = hsv[b]
-        guard A.s > 0.25, A.v > 0.2, B.v > 0.2 else { return false }
+        guard A.s > 0.25, B.s > 0.25, A.v > 0.2, B.v > 0.2 else { return false }
         let dh = min(abs(A.h - B.h), 1 - abs(A.h - B.h))
-        // painted light: lighter and paler than the body (but still tinted, so white markings stay)
-        if lighter(b, than: a) { return B.s > 0.12 && dh < 0.06 && A.s - B.s < 0.45 }
-        return B.s > 0.25 && dh < 0.04 && abs(A.s - B.s) < 0.2
+        return dh < 0.04 && abs(A.s - B.s) < 0.2
     }
-    func lighter(_ b: Int, than a: Int) -> Bool { hsv[b].v > hsv[a].v + 0.04 && hsv[b].s < hsv[a].s - 0.05 }
     var map = Array(0..<pal.count)
     let order = (0..<pal.count).sorted { area[$0] > area[$1] }
     var done = [Bool](repeating: false, count: pal.count)
@@ -858,8 +855,7 @@ func unifyMaterials(_ lab: [Int], _ v: PreparedView, _ pal: [V3], band: Float) -
         let inked = border > 0 && Float(ink) / Float(border) > 0.4
         let crisp = toBase > 0 && step / Float(toBase) > 0.6
         let hugsOutline = Float(rim) / Float(max(n, 1)) > 0.25 && n > mask.count / 60
-        // lighter, paler tones of the body are highlights however crisp; only ink makes them markings
-        let pattern = n >= 6 && (inked || (crisp && !hugsOutline && !lighter(L, than: base)))
+        let pattern = n >= 6 && (inked || (crisp && !hugsOutline))
         if !pattern { for p in q { out[p] = base } }
     }
     return out
