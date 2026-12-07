@@ -774,6 +774,7 @@ func appendages(_ p: Pose, _ u: Float, _ clip: String) {
         if clip == "death" || clip == "sleep" || clip == "guard" { wings(p, -0.35, 0.4) }  // folded
     }
     antenna(p, u, 0.18 * energy, clip == "run" ? 2 : 1)
+    tailWave(p, u, 0.3 * energy, clip == "run" ? 2 : 1)
     for a in rig.arms {
         let opp: Float = a.side > 0 ? 0 : .pi
         switch clip {

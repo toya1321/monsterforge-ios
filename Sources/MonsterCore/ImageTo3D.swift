@@ -22,7 +22,10 @@ struct RGBAImage {
 
 func rgbaImage(from cg: CGImage, maxSide: Int) -> RGBAImage {
     let sc = min(1.0, Double(maxSide) / Double(max(cg.width, cg.height)))
-    let w = max(1, Int(Double(cg.width) * sc)), h = max(1, Int(Double(cg.height) * sc))
+    return rgbaImage(from: cg, width: max(1, Int(Double(cg.width) * sc)), height: max(1, Int(Double(cg.height) * sc)))
+}
+
+func rgbaImage(from cg: CGImage, width w: Int, height h: Int) -> RGBAImage {
     var px = [UInt8](repeating: 0, count: w * h * 4)
     px.withUnsafeMutableBytes { buf in
         if let ctx = CGContext(data: buf.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
@@ -40,6 +43,42 @@ func rgbaImage(from cg: CGImage, maxSide: Int) -> RGBAImage {
         }
     }
     return RGBAImage(w: w, h: h, px: px)
+}
+
+/// Image prepared for modelling: scaled so its longer side is `side` (small pictures are scaled
+/// up, so line widths and clean-up filters behave the same for a 120 px sticker and a 1000 px
+/// drawing), with a margin all round. A cut-out touching its own frame would otherwise lose its
+/// outline/rim handling at that edge. `map` takes normalised coordinates of the original file
+/// (0...1) to pixels of the prepared image (used for marks drawn on the picture).
+struct ModelImage {
+    let img: RGBAImage
+    let map: (SIMD2<Float>) -> SIMD2<Float>
+}
+
+func loadModelImage(_ url: URL, side: Int = 300) -> ModelImage? {
+    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+    let pad = side / 14
+    let inner = side - 2 * pad
+    let sc = Double(inner) / Double(max(cg.width, cg.height))
+    let w = max(1, Int(Double(cg.width) * sc)), h = max(1, Int(Double(cg.height) * sc))
+    let base = rgbaImage(from: cg, width: w, height: h)
+    var transparent = false
+    for i in 0..<(w * h) where base.px[i * 4 + 3] < 245 { transparent = true; break }
+    let W = w + 2 * pad, H = h + 2 * pad
+    var px = [UInt8](repeating: 0, count: W * H * 4)
+    for y in 0..<H {
+        for x in 0..<W {
+            let sx = min(max(x - pad, 0), w - 1), sy = min(max(y - pad, 0), h - 1)
+            let inside = x >= pad && x < pad + w && y >= pad && y < pad + h
+            let o = (y * W + x) * 4, so = (sy * w + sx) * 4
+            if inside || !transparent {  // opaque pictures: repeat the border (keeps the background key)
+                for c in 0..<4 { px[o + c] = base.px[so + c] }
+            }
+        }
+    }
+    let fw = Float(w), fh = Float(h), fp = Float(pad)
+    return ModelImage(img: RGBAImage(w: W, h: H, px: px), map: { p in SIMD2(fp + p.x * fw, fp + p.y * fh) })
 }
 
 func loadRGBA(_ url: URL, maxSide: Int = 256) -> RGBAImage? {
@@ -1278,7 +1317,7 @@ let IMAGE_PARAM_DEFAULTS: [String: Float] = ["size": 1, "thickness": 1, "roundne
                                               "ground": 1, "smooth": 1, "limbs": 1]
 
 func imageSpec(name: String, front: String, side: String? = nil, back: String? = nil,
-               params: [String: Float] = [:], hint: String? = nil) -> Spec {
+               params: [String: Float] = [:], hint: String? = nil, marks: [ImageMark] = []) -> Spec {
     var p = IMAGE_PARAM_DEFAULTS
     for (k, v) in params { p[k] = v }
     var s = Spec(name: name, bodyType: .image, seed: 0, params: p, material: "skin")
@@ -1286,6 +1325,7 @@ func imageSpec(name: String, front: String, side: String? = nil, back: String? =
     s.imageSide = side
     s.imageBack = back
     s.imageHint = (hint?.isEmpty ?? true) ? nil : hint
+    s.imageMarks = marks.isEmpty ? nil : marks
     return s
 }
 
@@ -1294,9 +1334,11 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     let P = spec.params
     let size = P["size"] ?? 1, thick = P["thickness"] ?? 1, round = P["roundness"] ?? 0.85
     let ncol = Int((P["colors"] ?? 12).rounded())
-    let load: (String?) -> RGBAImage? = { n in n.flatMap { loadRGBA(MFImageDirectory.appendingPathComponent($0), maxSide: 300) } }
+    let loadM: (String?) -> ModelImage? = { n in n.flatMap { loadModelImage(MFImageDirectory.appendingPathComponent($0)) } }
+    let load: (String?) -> RGBAImage? = { loadM($0)?.img }
     let smoothing = P["smooth"] ?? 1
-    guard let fr = load(spec.imageFront), let front = PreparedView(fr, smoothing: smoothing) else {
+    let frontM = loadM(spec.imageFront)
+    guard let fr = frontM?.img, let front = PreparedView(fr, smoothing: smoothing) else {
         return fallbackMonster(spec, quality: quality, t0: t0)
     }
     let side = load(spec.imageSide).flatMap { PreparedView($0, smoothing: smoothing) }
@@ -1568,6 +1610,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     // (root / body / top, weights by height)
     let rigged = (P["limbs"] ?? 1) > 0.5
         ? buildImageRig(front, H: H, s: s, cx: cx, by1: by1, hints: RigHints(spec.imageHint ?? ""),
+                        marks: (spec.imageMarks ?? []).map { mk in (mk.kind, mk.points.map { frontM!.map(SIMD2($0[0], $0[1])) }) },
                         zAt: { py in rowZ[min(max(Int(py.rounded()), 0), rowZ.count - 1)] },
                         depthAt: { py in
                             let y = min(max(Int(py.rounded()), 0), front.mask.h - 1)

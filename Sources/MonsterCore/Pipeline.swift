@@ -1,6 +1,13 @@
 import Foundation
 import simd
 
+/// A stroke on the front picture from the base of a part to its tip. Points are normalised
+/// (0...1) to the stored picture. kind: wing, tail, arm, leg, tentacle, top (ear/horn).
+struct ImageMark: Codable, Equatable {
+    var kind: String
+    var points: [[Float]]
+}
+
 struct Spec: Codable, Equatable {
     var version: String = "0.1.0"
     var name: String
@@ -17,6 +24,8 @@ struct Spec: Codable, Equatable {
     var imageBack: String? = nil
     /// free-text notes for image monsters ("翼がある", "4本足", "触手" …)
     var imageHint: String? = nil
+    /// strokes drawn on the front picture: which part is a wing / tail / arm …
+    var imageMarks: [ImageMark]? = nil
 
     static func make(_ t: BodyType, seed: Int, name: String? = nil, overrides: [String: Float] = [:],
                      material: String? = nil) -> Spec {

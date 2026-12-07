@@ -42,6 +42,9 @@ specs.append(imageSpec(name: "img_wings_said_none", front: "winged_front.png", h
 specs.append(imageSpec(name: "img_limbs_quad", front: "limby_front.png", hint: "4本足の獣"))
 specs.append(imageSpec(name: "img_tentacles_insect", front: "tentacle_front.png", hint: "6本足の虫"))
 specs.append(imageSpec(name: "img_limbs_said_tentacles", front: "limby_front.png", hint: "触手"))
+specs.append(imageSpec(name: "img_tight_small", front: "tightcrop_small.png"))
+specs.append(imageSpec(name: "img_tight_marked", front: "tightcrop_small.png",
+                       marks: [ImageMark(kind: "tail", points: [[0.62, 0.72], [0.77, 0.70], [0.87, 0.61], [0.93, 0.49], [0.97, 0.40]])]))
 specs.append(imageSpec(name: "img_mochi_noground", front: "mochibun_front.png", params: ["ground": 0]))
 specs.append(imageSpec(name: "img_shaded_raw", front: "emberpup_front.png", params: ["delight": 0]))
 

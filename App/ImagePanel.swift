@@ -60,7 +60,7 @@ extension Studio {
         guard let name = storeImage(ui, slot: slot) else { return }
         let thumb = UIImage(contentsOfFile: MFImageDirectory.appendingPathComponent(name).path)
         switch slot {
-        case .front: imageFront = name; thumbFront = thumb
+        case .front: imageFront = name; thumbFront = thumb; imageMarks = []  // marks belong to the old picture
         case .side: imageSide = name; thumbSide = thumb
         case .back: imageBack = name; thumbBack = thumb
         }
@@ -84,7 +84,8 @@ extension Studio {
         }
         // re-generating from the same picture updates that model instead of adding a new one
         let name = (spec.bodyType == .image && spec.imageFront == f) ? spec.name : newImageModelName()
-        generate(imageSpec(name: name, front: f, side: imageSide, back: imageBack, params: imageParams, hint: imageHint))
+        generate(imageSpec(name: name, front: f, side: imageSide, back: imageBack, params: imageParams, hint: imageHint,
+                           marks: imageMarks))
     }
 }
 
@@ -93,6 +94,7 @@ struct ImagePanel: View {
     @State private var front: PhotosPickerItem?
     @State private var side: PhotosPickerItem?
     @State private var back: PhotosPickerItem?
+    @State private var showMarks = false
 
     var body: some View {
         Form {
@@ -124,6 +126,16 @@ struct ImagePanel: View {
                                                     set: { studio.imageParams["ground"] = $0 ? 1 : 0 }))
                 Toggle("手足・触手にボーンを入れる", isOn: Binding(get: { (studio.imageParams["limbs"] ?? 1) > 0.5 },
                                                     set: { studio.imageParams["limbs"] = $0 ? 1 : 0 }))
+                Button {
+                    showMarks = true
+                } label: {
+                    HStack {
+                        Label("画像に印を付けて説明(翼・尻尾など)", systemImage: "scribble.variable")
+                        Spacer()
+                        if !studio.imageMarks.isEmpty { Text("\(studio.imageMarks.count)本").foregroundStyle(.secondary) }
+                    }
+                }
+                .disabled(studio.imageFront == nil)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("補足(文章で伝える)").font(.subheadline)
                     TextField("例: 翼がある / 4本足 / 触手 / 腕なし / 虫", text: $studio.imageHint, axis: .vertical)
@@ -144,7 +156,12 @@ struct ImagePanel: View {
                 .disabled(studio.busy || studio.imageFront == nil)
                 ExportButtons()
             } footer: {
-                Text("現在の版では手足は独立して動かず、体全体の伸縮・傾き・跳ねでモーションします。")
+                Text("手足・翼・触手は絵の形から自動で見つけてボーンを入れます。違うときは補足の文章か、画像に印を付けて教えてください。")
+            }
+        }
+        .sheet(isPresented: $showMarks) {
+            if let f = studio.imageFront, let ui = UIImage(contentsOfFile: MFImageDirectory.appendingPathComponent(f).path) {
+                MarkEditor(image: ui, marks: $studio.imageMarks)
             }
         }
         .onChange(of: front) { _, it in load(it, .front) }

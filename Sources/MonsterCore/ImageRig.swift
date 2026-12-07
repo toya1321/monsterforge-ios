@@ -7,7 +7,7 @@ import simd
 // Each limb gets a bone chain; skin weights come from proxy shapes (body slices + limb cones)
 // through the same SDF-ownership skinning the procedural monsters use.
 
-enum LimbKind: String { case leg, arm, top, tentacle, wing }
+enum LimbKind: String { case leg, arm, top, tentacle, wing, tail }
 
 /// What the user told us in words. Keywords in Japanese or English; anything else is ignored.
 struct RigHints {
@@ -230,8 +230,34 @@ struct ImageRigResult {
 }
 
 func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float, hints: RigHints,
+                   marks: [(String, [SIMD2<Float>])] = [],
                    zAt: (Float) -> Float, depthAt: (Float) -> Float) -> ImageRigResult? {
-    let (limbs, C, Rb) = detectLimbs(v, hints: hints)
+    var (limbs, C, Rb) = detectLimbs(v, hints: hints)
+    // strokes the user drew (base -> tip) are parts for certain: they replace the guesses they cover
+    let w = v.mask.w, h = v.mask.h
+    func sd(_ p: SIMD2<Float>) -> Float {
+        let x = min(max(Int(p.x.rounded()), 0), w - 1), y = min(max(Int(p.y.rounded()), 0), h - 1)
+        return v.sdist[y * w + x]
+    }
+    for (kindName, raw) in marks {
+        guard raw.count >= 2, let kind = LimbKind(rawValue: kindName) else { continue }
+        // resample the stroke to ~1 px steps
+        var pts: [SIMD2<Float>] = [raw[0]]
+        for p in raw.dropFirst() {
+            let a = pts.last!, d = simd_distance(a, p)
+            let n = max(Int(d), 1)
+            for k in 1...n { pts.append(a + (p - a) * (Float(k) / Float(n))) }
+        }
+        guard pts.count >= 4 else { continue }
+        let radius = pts.map { max(sd($0), 1.5) }
+        // drop detected limbs that run along this stroke
+        limbs.removeAll { l in
+            let own = l.path[l.rootIndex...]
+            let near = own.filter { q in pts.contains { simd_distance($0, q) < max(sd(q), 3) * 1.5 } }.count
+            return Float(near) > 0.3 * Float(own.count)
+        }
+        limbs.append(Limb(path: pts, radius: radius, kind: kind, rootIndex: 0))
+    }
     guard !limbs.isEmpty else { return nil }
     func world(_ p: SIMD2<Float>) -> V3 { V3((p.x - cx) * s, (by1 - p.y) * s, zAt(p.y)) }
     func at(_ l: Limb, _ f: Float) -> (V3, Float) {
@@ -353,8 +379,8 @@ func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float,
             bone("wing" + nm, start.0, mid.0, par, "wing", side: side, meta: ["index": 0, "count": 2])
             bone("wingtip" + nm, mid.0, tip.0, "wing" + nm, "wing", side: side, meta: ["index": 1, "count": 2])
             cone(start, mid, "wing" + nm); cone(mid, tip, "wingtip" + nm)
-        case .top, .tentacle:
-            let role = l.kind == .top ? "antenna" : "tentacle"
+        case .top, .tentacle, .tail:
+            let role = l.kind == .top ? "antenna" : l.kind == .tail ? "tail" : "tentacle"
             let rbar = l.radius.reduce(0, +) / Float(l.radius.count)
             let segs = min(max(Int((l.length / max(3 * rbar, 1)).rounded()), 2), 5)
             var prev = par
@@ -369,12 +395,12 @@ func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float,
             }
         }
     }
-    var summary = [LimbKind.leg, .arm, .wing, .top, .tentacle].compactMap { k -> String? in
+    var summary = [LimbKind.leg, .arm, .wing, .tail, .top, .tentacle].compactMap { k -> String? in
         guard let c = counts[k], c > 0 else { return nil }
-        return "\(["leg": "脚", "arm": "腕", "wing": "翼", "top": "頭の突起", "tentacle": "触手"][k.rawValue]!)\(c)"
+        return "\(["leg": "脚", "arm": "腕", "wing": "翼", "top": "頭の突起", "tentacle": "触手", "tail": "尻尾"][k.rawValue]!)\(c)"
     }.joined(separator: " ")
     if animKind == .quadruped { summary += " 四足歩行" } else if animKind == .insect { summary += " 多足歩行" }
-    if hints.tail { summary += " ※しっぽは正面の絵から見えないため未対応(側面画像は形のみ)" }
+    if hints.tail && counts[.tail] == nil { summary += " ※しっぽは画像に印を付けると入ります" }
     if hints.wings && counts[.wing] == nil { summary += " ※翼が見つかりません" }
     return ImageRigResult(bones: bones, prims: prims, animKind: animKind, summary: summary)
 }
