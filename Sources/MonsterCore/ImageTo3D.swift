@@ -1430,6 +1430,8 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         return (mk.kind, mk.points.map { fm.map(SIMD2($0[0], $0[1])) })
     }
     let tubeKinds: Set<String> = ["tentacle", "tail", "arm", "leg", "top"]
+    let dbg0 = ProcessInfo.processInfo.environment["MF_DEBUG"] != nil
+    if dbg0 { print("  marks \(markPx.count) first \(markPx.first?.pts.prefix(3) ?? [])") }
     var strokes: [(kind: String, pts: [SIMD2<Float>], r: [Float], layer: Int)] = []
     var inflV = front
     var groundBody = ground
@@ -1451,6 +1453,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         for i in r.indices.reversed() where i > r.count * 3 / 4 { r[i] = min(r[i], r[r.count * 3 / 4]) }
         strokes.append((k, pts, r, 0))
     }
+    if dbg0 { print("  strokes built \(strokes.count)") }
     if !strokes.isEmpty {
         // depth layers: 0, +1, -1, +2, ... chosen so strokes that come close never share one
         let order = strokes.indices.sorted { strokes[$0].pts[0].x < strokes[$1].pts[0].x }
@@ -1469,6 +1472,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             strokes[i].layer = [0, 1, -1, 2, -2, 3, -3, 4, -4].first { !used.contains($0) } ?? 0
             done.append(i)
         }
+        if dbg0 { print("  layers \(strokes.map(\.layer))") }
         // take the tube pixels out of the body silhouette
         let core = front.sdist.max() ?? 1
         var m2 = front.mask
@@ -1483,7 +1487,9 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                 }
             }
         }
+        if dbg0 { print("  removed") }
         m2 = largestBlob(m2)
+        if dbg0 { print("  blob \(m2.count)") }
         if m2.count > front.mask.count / 6 {
             inflV = PreparedView(img: front.img, mask: m2)
             groundBody = ground && Float(inflV.y1) >= Float(front.y1) - 0.04 * front.heightPx
