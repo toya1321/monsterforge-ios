@@ -124,6 +124,8 @@ struct ImagePanel: View {
                 slider("輪郭のなめらかさ", "smooth", 0.3...2)
                 Toggle("底を地面に接地(平らな底)", isOn: Binding(get: { (studio.imageParams["ground"] ?? 1) > 0.5 },
                                                     set: { studio.imageParams["ground"] = $0 ? 1 : 0 }))
+                Toggle("元の絵の色をそのまま使う(描き込みの多い絵向け)", isOn: Binding(get: { (studio.imageParams["raw"] ?? 0) > 0.5 },
+                                                    set: { studio.imageParams["raw"] = $0 ? 1 : 0 }))
                 Toggle("手足・触手にボーンを入れる", isOn: Binding(get: { (studio.imageParams["limbs"] ?? 1) > 0.5 },
                                                     set: { studio.imageParams["limbs"] = $0 ? 1 : 0 }))
                 Button {

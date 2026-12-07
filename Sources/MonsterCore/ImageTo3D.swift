@@ -1389,7 +1389,7 @@ func meshImplicit(_ f: (V3) -> Float, lo: V3, hi: V3, h: Float, smoothIters: Int
 enum ImageModelError: Error { case noFrontImage, noSubject }
 
 let IMAGE_PARAM_DEFAULTS: [String: Float] = ["size": 1, "thickness": 1, "roundness": 0.9, "colors": 12, "delight": 1,
-                                              "ground": 1, "smooth": 1, "limbs": 1]
+                                              "ground": 1, "smooth": 1, "limbs": 1, "raw": 0]
 
 func imageSpec(name: String, front: String, side: String? = nil, back: String? = nil,
                params: [String: Float] = [:], hint: String? = nil, marks: [ImageMark] = []) -> Spec {
@@ -1508,12 +1508,14 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             for y in 0..<mhh {
                 for x in 0..<mw where m2.m[y * mw + x] && !coreM[y * mw + x] {
                     let q = SIMD2(Float(x), Float(y))
+                    // tubes already took their own band of pixels; the rest goes to the body core or
+                    // to the nearest wing (a membrane can be far from its leading-edge stroke)
                     var best = dCore[y * mw + x], who = -1
-                    for (si, st) in strokes.enumerated() {
-                        let d = dPoly(q, st.pts) - (st.plate ? 0 : (st.r.max() ?? 0))
-                        if d < best { best = d; who = si }
+                    for wi in wingIdx {
+                        let d = dPoly(q, strokes[wi].pts)
+                        if d < best { best = d; who = wi }
                     }
-                    if who >= 0 && strokes[who].plate { owner[y * mw + x] = who }
+                    if who >= 0 { owner[y * mw + x] = who }
                 }
             }
             for wi in wingIdx {
@@ -1764,6 +1766,8 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     var atlas = [UInt8](repeating: 255, count: AW * AH * 4)
     let k = palette.count
     var votes = [Float](repeating: 0, count: k)
+    // "original colours": the front half keeps the picture's own colours (detailed / painted art)
+    let rawColors = (P["raw"] ?? 0) > 0.5
     let inkLabel = palette.map { 0.3 * $0.x + 0.59 * $0.y + 0.11 * $0.z < 0.28 }
     for (half, lab) in [(0, frontLab), (1, backLabFront)] {
         for Y in 0..<AH {
@@ -1772,6 +1776,16 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             for X in 0..<(w * up) {
                 let sx = (Float(X) + 0.5) / Float(up) - 0.5
                 let x0 = Int(floor(sx))
+                if rawColors && half == 0 {
+                    let fx = min(max(sx, 0), Float(w - 1)), fy = min(max(sy, 0), Float(fh - 1))
+                    let ix = min(Int(fx), w - 2), iy = min(Int(fy), fh - 2), ax = fx - Float(ix), ay = fy - Float(iy)
+                    let c = (front.img.rgb(ix, iy) * (1 - ax) + front.img.rgb(ix + 1, iy) * ax) * (1 - ay)
+                        + (front.img.rgb(ix, iy + 1) * (1 - ax) + front.img.rgb(ix + 1, iy + 1) * ax) * ay
+                    let o = (Y * AW + X) * 4
+                    atlas[o] = UInt8(clamp01(c.x) * 255); atlas[o + 1] = UInt8(clamp01(c.y) * 255)
+                    atlas[o + 2] = UInt8(clamp01(c.z) * 255)
+                    continue
+                }
                 for i in 0..<k { votes[i] = 0 }
                 for yy in (y0 - 2)...(y0 + 3) {
                     let cy = min(max(yy, 0), fh - 1)
