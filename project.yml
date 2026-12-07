@@ -20,6 +20,8 @@ targets:
       path: Generated/Info.plist
       properties:
         CFBundleDisplayName: MonsterForge
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
