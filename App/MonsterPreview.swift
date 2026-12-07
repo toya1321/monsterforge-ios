@@ -79,6 +79,7 @@ struct MonsterPreview: UIViewRepresentable {
         var radius: Float = 1
         var lastCel: Bool?
         var lastFrameKey = ""
+        var texImage: CGImage?
 
         override init() {
             super.init()
@@ -111,6 +112,14 @@ struct MonsterPreview: UIViewRepresentable {
 
         func setMonster(_ m: Monster, rig: Rig, baked: [BakedClip]) {
             mesh = splitByFaceSlot(m)
+            texImage = m.texture.flatMap { t -> CGImage? in
+                let data = Data(t.rgba) as CFData
+                guard let prov = CGDataProvider(data: data) else { return nil }
+                return CGImage(width: t.w, height: t.h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: t.w * 4,
+                               space: CGColorSpaceCreateDeviceRGB(),
+                               bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                               provider: prov, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+            }
             self.rig = rig
             self.baked = Dictionary(uniqueKeysWithValues: baked.map { ($0.name, $0) })
             fps = Float(m.quality.fps)
@@ -177,11 +186,15 @@ struct MonsterPreview: UIViewRepresentable {
                 col.append(SCNVector3(c.x, c.y, c.z))
             }
             let idx = mm.faces.flatMap { [UInt32($0.x), UInt32($0.y), UInt32($0.z)] }
-            let g = SCNGeometry(sources: [SCNGeometrySource(vertices: pos), SCNGeometrySource(normals: nrm),
-                                          colorSource(col)],
-                                elements: [SCNGeometryElement(indices: idx, primitiveType: .triangles)])
+            var sources = [SCNGeometrySource(vertices: pos), SCNGeometrySource(normals: nrm)]
+            if texImage != nil {
+                sources.append(SCNGeometrySource(textureCoordinates: mm.uv.map { CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)) }))
+            } else {
+                sources.append(colorSource(col))
+            }
+            let g = SCNGeometry(sources: sources, elements: [SCNGeometryElement(indices: idx, primitiveType: .triangles)])
             let mat = SCNMaterial()
-            mat.diffuse.contents = UIColor.white
+            mat.diffuse.contents = texImage ?? UIColor.white
             mat.lightingModel = .lambert
             if cel {
                 mat.shaderModifiers = [.lightingModel: """

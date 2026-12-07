@@ -113,8 +113,10 @@ func writeGLB(_ url: URL, _ m: Monster, baked: [BakedClip], lod: LOD? = nil) thr
                             type: "SCALAR", target: ELEM)
     }
     let W = PAL_GRID * PAL_CELL
-    var images: [[String: Any]] = [["bufferView": B.view(pngData(rgba: paletteImage(m.colors), width: W, height: W)),
-                                    "mimeType": "image/png", "name": "palette"]]
+    let baseImage: Data = m.texture.map { pngData(rgba: $0.rgba, width: $0.w, height: $0.h) }
+        ?? pngData(rgba: paletteImage(m.colors), width: W, height: W)
+    var images: [[String: Any]] = [["bufferView": B.view(baseImage), "mimeType": "image/png",
+                                    "name": m.texture == nil ? "palette" : "projection"]]
     var textures: [[String: Any]] = [["source": 0, "sampler": 0]]
     let mat = m.material
     var material: [String: Any] = [
@@ -180,7 +182,8 @@ func writeGLB(_ url: URL, _ m: Monster, baked: [BakedClip], lod: LOD? = nil) thr
         "materials": [material],
         "textures": textures,
         "images": images,
-        "samplers": [["magFilter": 9728, "minFilter": 9728, "wrapS": 33071, "wrapT": 33071]],
+        "samplers": [m.texture == nil ? ["magFilter": 9728, "minFilter": 9728, "wrapS": 33071, "wrapT": 33071]
+                                      : ["magFilter": 9729, "minFilter": 9729, "wrapS": 33071, "wrapT": 33071]],
     ]
     if !animations.isEmpty { gl["animations"] = animations }
     B.align()

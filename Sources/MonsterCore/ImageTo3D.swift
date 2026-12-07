@@ -310,6 +310,71 @@ func cleanLabels(_ v: PreparedView, _ pal: [V3]) -> [Int] {
     return modeFilter(lab, w, h, radius: 1, iterations: 2, k: pal.count)
 }
 
+/// Back of a monster drawn only from the front: keep colour regions that reach the outline
+/// (body, ears, feet...) and paint over interior-only details (eyes, mouth, belly).
+func backFallback(_ lab: [Int], _ mask: Mask) -> [Int] {
+    let w = mask.w, h = mask.h
+    var comp = [Int32](repeating: -1, count: w * h)
+    var out = lab
+    var queue = [Int]()
+    var cid: Int32 = 0
+    for s0 in 0..<(w * h) where mask.m[s0] && comp[s0] < 0 {
+        queue.removeAll(keepingCapacity: true)
+        queue.append(s0)
+        comp[s0] = cid
+        var touches = false
+        var head = 0
+        while head < queue.count {
+            let p = queue[head]; head += 1
+            let x = p % w, y = p / w
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let nx = x + dx, ny = y + dy
+                if nx < 0 || ny < 0 || nx >= w || ny >= h { touches = true; continue }
+                let q = ny * w + nx
+                if !mask.m[q] { touches = true; continue }
+                if comp[q] < 0 && lab[q] == lab[s0] { comp[q] = cid; queue.append(q) }
+            }
+        }
+        if !touches { for p in queue { out[p] = -1 } }
+        cid += 1
+    }
+    var pending = out.filter { $0 < 0 }.count
+    var iter = 0
+    while pending > 0 && iter < max(w, h) {
+        iter += 1
+        var next = out
+        for y in 0..<h {
+            for x in 0..<w where out[y * w + x] < 0 {
+                var counts = [Int: Int]()
+                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let nx = x + dx, ny = y + dy
+                    if nx < 0 || ny < 0 || nx >= w || ny >= h { continue }
+                    let l = out[ny * w + nx]
+                    if l >= 0 { counts[l, default: 0] += 1 }
+                }
+                if let b = counts.max(by: { $0.value < $1.value }) { next[y * w + x] = b.key; pending -= 1 }
+            }
+        }
+        out = next
+    }
+    return out.map { max($0, 0) }
+}
+
+/// Front/back projected texture: left half = front view, right half = back (in front-view pixel space).
+struct TextureAtlas {
+    let w: Int
+    let h: Int
+    let rgba: [UInt8]
+    let uvOf: (V3, Bool) -> SIMD2<Float>
+    let behind: (V3) -> Bool
+
+    func sample(_ uv: SIMD2<Float>) -> V3 {
+        let x = min(max(Int(uv.x * Float(w)), 0), w - 1), y = min(max(Int(uv.y * Float(h)), 0), h - 1)
+        let o = (y * w + x) * 4
+        return V3(Float(rgba[o]), Float(rgba[o + 1]), Float(rgba[o + 2])) / 255
+    }
+}
+
 // MARK: - one view (front / side / back) prepared for modelling ------------------------------
 struct PreparedView {
     let img: RGBAImage      // colour-bled image
@@ -524,26 +589,52 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         if kept.count >= 2 { palette = kept.map { palette[$0] } }
     }
     let frontLab = cleanLabels(front, palette)
-    let backLab = back.map { cleanLabels($0, palette) }
-    let fallbackLab = back == nil ? modeFilter(frontLab, w, front.mask.h, radius: max(3, Int(front.heightPx / 25)),
-                                               iterations: 2, k: palette.count) : []
-    let bs = back.map { H / $0.heightPx } ?? 1
+    let fh = front.mask.h
+    // back labels expressed in front-view pixel space
+    var backLabFront = [Int](repeating: 0, count: w * fh)
+    if let bv = back {
+        let bl = cleanLabels(bv, palette)
+        let bs = H / bv.heightPx
+        for y in 0..<fh {
+            for x in 0..<w {
+                let X = (Float(x) - cx) * s, Y = (by1 - Float(y)) * s
+                let bx = min(max(Int((X / bs + bv.centerX).rounded()), 0), bv.mask.w - 1)
+                let byy = min(max(Int((Float(bv.y1) - Y / bs).rounded()), 0), bv.mask.h - 1)
+                backLabFront[y * w + x] = bl[byy * bv.mask.w + bx]
+            }
+        }
+    } else {
+        backLabFront = backFallback(frontLab, front.mask)
+    }
+    // atlas (2W x H): palette colours of the cleaned label maps
+    var atlas = [UInt8](repeating: 255, count: 2 * w * fh * 4)
+    for y in 0..<fh {
+        for x in 0..<w {
+            for (half, lab) in [(0, frontLab), (1, backLabFront)] {
+                let c = palette[lab[y * w + x]]
+                let o = (y * 2 * w + x + half * w) * 4
+                atlas[o] = UInt8(clamp01(c.x) * 255); atlas[o + 1] = UInt8(clamp01(c.y) * 255)
+                atlas[o + 2] = UInt8(clamp01(c.z) * 255)
+            }
+        }
+    }
+    let texture = TextureAtlas(w: 2 * w, h: fh, rgba: atlas, uvOf: { p, back in
+        let (px, py) = toPix(p)
+        let cxp = min(max(px, 0.5), Float(w) - 0.5), cyp = min(max(py, 0.5), Float(fh) - 0.5)
+        return SIMD2((cxp + (back ? Float(w) : 0)) / Float(2 * w), cyp / Float(fh))
+    }, behind: { p in
+        let (_, py) = toPix(p)
+        let ry = min(max(Int(py.rounded()), 0), fh - 1)
+        return p.z < rowZ[ry]
+    })
     func label(_ p: V3) -> Int {
         let (px, py) = toPix(p)
-        let ry = min(max(Int(py.rounded()), 0), front.mask.h - 1)
-        let behind = p.z < rowZ[ry] - 0.15 * s * 4
-        if behind, let bv = back, let bl = backLab {
-            let bx = min(max(Int((p.x / bs + bv.centerX).rounded()), 0), bv.mask.w - 1)
-            let byy = min(max(Int((Float(bv.y1) - p.y / bs).rounded()), 0), bv.mask.h - 1)
-            return bl[byy * bv.mask.w + bx]
-        }
-        let ix = min(max(Int(px.rounded()), 0), w - 1)
-        return behind ? fallbackLab[ry * w + ix] : frontLab[ry * w + ix]
+        let ix = min(max(Int(px.rounded()), 0), w - 1), iy = min(max(Int(py.rounded()), 0), fh - 1)
+        return texture.behind(p) ? backLabFront[iy * w + ix] : frontLab[iy * w + ix]
     }
     let slotsFor: ([V3]) -> [Int] = { vs in vs.map { label($0) } }
     let budget = quality.tris
-    let labels = slotsFor(mesh.verts)
-    let (dv, df) = decimate(mesh.verts, mesh.faces, target: budget, labels: labels)
+    let (dv, df) = decimate(mesh.verts, mesh.faces, target: budget)  // colours come from the texture
     func normalsOf(_ vs: [V3]) -> [V3] {
         vs.map { v in
             unit(V3(field(v + V3(cell * 0.5, 0, 0)) - field(v - V3(cell * 0.5, 0, 0)),
@@ -556,7 +647,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     if lods {
         var src = main
         for r: Float in [0.45, 0.18] {
-            let (lv, lf) = decimate(src.verts, src.faces, target: Int(Float(budget) * r), labels: slotsFor(src.verts))
+            let (lv, lf) = decimate(src.verts, src.faces, target: Int(Float(budget) * r))
             let l = LOD(verts: lv, faces: lf, normals: normalsOf(lv))
             lodList.append(l)
             src = l
@@ -582,10 +673,12 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     let (jj, ww) = weightsFor(main.verts, main.faces)
     var colors = palette
     while colors.count < Slot.allCases.count { colors.append(V3(0.5, 0.5, 0.5)) }
-    return Monster(spec: spec, quality: quality, bones: bones, prims: [], main: main, slot: slotsFor(main.verts),
-                   joints: jj, weights: ww, colors: colors, emissive: [V3](repeating: .zero, count: colors.count),
-                   material: MATERIAL_PRESETS[spec.material] ?? MATERIAL_PRESETS["skin"]!, lods: lodList, sigma: 0,
-                   seconds: Date().timeIntervalSince(t0), slotsFor: slotsFor, weightsFor: weightsFor)
+    let m = Monster(spec: spec, quality: quality, bones: bones, prims: [], main: main, slot: slotsFor(main.verts),
+                    joints: jj, weights: ww, colors: colors, emissive: [V3](repeating: .zero, count: colors.count),
+                    material: MATERIAL_PRESETS[spec.material] ?? MATERIAL_PRESETS["skin"]!, lods: lodList, sigma: 0,
+                    seconds: Date().timeIntervalSince(t0), slotsFor: slotsFor, weightsFor: weightsFor)
+    m.texture = texture
+    return m
 }
 
 /// When the image is missing/unusable: a plain slime so the app never crashes.

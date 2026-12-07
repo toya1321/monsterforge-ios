@@ -69,6 +69,8 @@ final class Monster {
     /// colour slot / skin weights for any vertex set (used for LODs and export)
     let slotsFor: ([V3]) -> [Int]
     let weightsFor: ([V3], [Tri]) -> ([SIMD4<UInt16>], [SIMD4<Float>])
+    /// projected texture (image-based monsters); nil = palette colours per face
+    var texture: TextureAtlas?
 
     init(spec: Spec, quality: Quality, bones: [Bone], prims: [Prim], main: LOD, slot: [Int],
          joints: [SIMD4<UInt16>], weights: [SIMD4<Float>], colors: [V3], emissive: [V3], material: MaterialPreset,
@@ -193,6 +195,7 @@ func splitByFaceSlot(_ m: Monster, lod: LOD? = nil) -> RenderMesh {
         joints = m.joints
         weights = m.weights
     }
+    if let tex = m.texture { return splitByTexture(tex, verts, faces, normals, joints, weights) }
     let ns = max(m.colors.count, Slot.allCases.count)
     var map: [Int: Int32] = [:]
     var out = RenderMesh(verts: [], normals: [], uv: [], color: [], joints: [], weights: [], faces: [])
@@ -212,6 +215,38 @@ func splitByFaceSlot(_ m: Monster, lod: LOD? = nil) -> RenderMesh {
                 out.normals.append(normals[v])
                 out.uv.append(slotUV(fs))
                 out.color.append(m.colors[fs])
+                out.joints.append(joints[v])
+                out.weights.append(weights[v])
+                nt[k] = id
+            }
+        }
+        out.faces.append(nt)
+    }
+    return out
+}
+
+/// Texture path: faces are split into front/back projection; UVs from the projection.
+func splitByTexture(_ tex: TextureAtlas, _ verts: [V3], _ faces: [Tri], _ normals: [V3],
+                    _ joints: [SIMD4<UInt16>], _ weights: [SIMD4<Float>]) -> RenderMesh {
+    var map: [Int: Int32] = [:]
+    var out = RenderMesh(verts: [], normals: [], uv: [], color: [], joints: [], weights: [], faces: [])
+    for t in faces {
+        let c = (verts[Int(t.x)] + verts[Int(t.y)] + verts[Int(t.z)]) / 3
+        let back = tex.behind(c)
+        var nt = Tri(0, 0, 0)
+        for k in 0..<3 {
+            let v = Int(t[k])
+            let key = v * 2 + (back ? 1 : 0)
+            if let e = map[key] {
+                nt[k] = e
+            } else {
+                let id = Int32(out.verts.count)
+                map[key] = id
+                let uv = tex.uvOf(verts[v], back)
+                out.verts.append(verts[v])
+                out.normals.append(normals[v])
+                out.uv.append(uv)
+                out.color.append(tex.sample(uv))
                 out.joints.append(joints[v])
                 out.weights.append(weights[v])
                 nt[k] = id
