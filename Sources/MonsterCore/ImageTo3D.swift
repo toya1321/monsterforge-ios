@@ -1362,7 +1362,9 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     let frontPaint = delightOn ? smoothPaint(front.img, front.mask) : front.img
     for i in 0..<(front.mask.w * front.mask.h) where front.mask.m[i] { samples.append(frontPaint.rgb(i % w, i / w)) }
     if let bv = back { for i in 0..<(bv.mask.w * bv.mask.h) where bv.mask.m[i] { samples.append(bv.img.rgb(i % bv.mask.w, i / bv.mask.w)) } }
-    var palette = quantize(samples, k: min(max(ncol, 2), 16))
+    // with de-lighting, extra clusters keep a pattern tone apart from a nearby shadow tone (shadow
+    // tones are merged again later, patterns are kept)
+    var palette = quantize(samples, k: min(max(ncol, 2) + (delightOn ? 6 : 0), 22))
     // drop tiny clusters (anti-aliasing colours) by merging them into their nearest neighbour
     do {
         var cnt = [Int](repeating: 0, count: palette.count)
