@@ -749,11 +749,36 @@ func cleanLabels(_ v: PreparedView, _ pal: [V3], remap: [Int]? = nil, delight: B
     for y in 0..<h { for x in 0..<w where v.mask.m[y * w + x] { lowest[x] = y; topRow = min(topRow, y) } }
     let maskH = (lowest.max() ?? 0) - topRow + 1
     let zone = max(4, Int(Float(maskH) * 0.04))
+    // per column, continue the largest region found just above the zone (the body or a foot),
+    // never a small spot that happens to sit there
+    var comp = [Int](repeating: -1, count: w * h)
+    var compArea = [Int]()
+    var cq = [Int]()
+    for s0 in 0..<(w * h) where comp[s0] < 0 {
+        let id = compArea.count
+        cq.removeAll(keepingCapacity: true); cq.append(s0); comp[s0] = id
+        var head = 0
+        while head < cq.count {
+            let p = cq[head]; head += 1
+            let x = p % w, y = p / w
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let nx = x + dx, ny = y + dy
+                if nx < 0 || ny < 0 || nx >= w || ny >= h { continue }
+                let n2 = ny * w + nx
+                if comp[n2] < 0 && out[n2] == out[p] { comp[n2] = id; cq.append(n2) }
+            }
+        }
+        compArea.append(cq.count)
+    }
+    let snapshot = out
     for x in 0..<w where lowest[x] >= 0 {
-        var counts = [Int: Int]()
-        for y in max(0, lowest[x] - 3 * zone)..<max(0, lowest[x] - zone) { counts[out[y * w + x], default: 0] += 1 }
-        guard let base = counts.max(by: { $0.value < $1.value })?.key else { continue }
-        for y in max(0, lowest[x] - zone)..<h { out[y * w + x] = base }
+        var best = -1, bestArea = -1
+        for y in max(0, lowest[x] - 3 * zone)..<max(0, lowest[x] - zone) {
+            let p = y * w + x
+            if compArea[comp[p]] > bestArea { bestArea = compArea[comp[p]]; best = snapshot[p] }
+        }
+        guard best >= 0 else { continue }
+        for y in max(0, lowest[x] - zone)..<h { out[y * w + x] = best }
     }
     return out.map { max($0, 0) }
 }
