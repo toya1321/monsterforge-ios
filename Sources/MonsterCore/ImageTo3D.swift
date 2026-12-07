@@ -855,7 +855,9 @@ func unifyMaterials(_ lab: [Int], _ v: PreparedView, _ pal: [V3], band: Float) -
         let inked = border > 0 && Float(ink) / Float(border) > 0.4
         let crisp = toBase > 0 && step / Float(toBase) > 0.6
         let hugsOutline = Float(rim) / Float(max(n, 1)) > 0.25 && n > mask.count / 60
-        let pattern = n >= 6 && (inked || (crisp && !hugsOutline))
+        // a marking has body (at least ~4 px wide); thin same-hue strokes are shading lines
+        let thick = n >= 2 * max(border, 1)
+        let pattern = n >= 6 && (inked || (crisp && thick && !hugsOutline))
         if !pattern { for p in q { out[p] = base } }
     }
     // A pattern whose tone is close to a shadow tone shares its colour cluster, so the test above
@@ -895,7 +897,7 @@ func unifyMaterials(_ lab: [Int], _ v: PreparedView, _ pal: [V3], band: Float) -
             }
         }
         let n = q.count
-        guard n >= 6, n < mask.count / 10, Float(rim) / Float(n) < 0.15,
+        guard n >= 6, n >= 2 * max(border, 1), n < mask.count / 10, Float(rim) / Float(n) < 0.15,
               let cur = coarse.max(by: { $0.value < $1.value })?.key, cur >= 0, cur < pal.count else { continue }
         // only blobs that were flattened into a body colour, darker than it, same hue
         let B = hsv[cur], T = fhsv[F]
