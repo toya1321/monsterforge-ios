@@ -7,7 +7,32 @@ import simd
 // Each limb gets a bone chain; skin weights come from proxy shapes (body slices + limb cones)
 // through the same SDF-ownership skinning the procedural monsters use.
 
-enum LimbKind: String { case leg, arm, top, tentacle }
+enum LimbKind: String { case leg, arm, top, tentacle, wing }
+
+/// What the user told us in words. Keywords in Japanese or English; anything else is ignored.
+struct RigHints {
+    var wings = false, noWings = false
+    var tentacles = false, noLegs = false, noArms = false
+    var quadruped = false, insect = false, biped = false
+    var tail = false
+    var text: String
+
+    init(_ raw: String) {
+        text = raw
+        let t = raw.lowercased()
+        func has(_ ws: [String]) -> Bool { ws.contains { t.contains($0) } }
+        noWings = has(["翼なし", "翼が無", "翼がな", "羽なし", "羽がな", "no wing"])
+        wings = !noWings && has(["翼", "羽", "はね", "ハネ", "つばさ", "wing", "コウモリ", "ドラゴン", "鳥"])
+        tentacles = has(["触手", "しょくしゅ", "tentacle", "タコ", "イカ", "クラゲ"])
+        noLegs = has(["脚なし", "足なし", "脚がな", "足がな", "no leg"])
+        noArms = has(["腕なし", "手なし", "腕がな", "手がな", "no arm"])
+        quadruped = has(["四足", "4本足", "４本足", "四本足", "四つ足", "4足", "quadruped", "獣"])
+        insect = has(["六本足", "6本足", "６本足", "多足", "虫", "昆虫", "クモ", "蜘蛛", "insect", "spider"])
+        biped = has(["二足", "2本足", "２本足", "二本足", "biped", "人型"])
+        tail = has(["しっぽ", "尻尾", "尾", "tail"])
+    }
+    var isEmpty: Bool { text.trimmingCharacters(in: .whitespaces).isEmpty }
+}
 
 struct Limb {
     var path: [SIMD2<Float>]   // pixel coords, from inside the body to the tip
@@ -59,7 +84,7 @@ func thinMask(_ m: [Bool], _ w: Int, _ h: Int) -> [Bool] {
 }
 
 /// Finds limbs in the front view. `ground`: legs are recognised by reaching the floor.
-func detectLimbs(_ v: PreparedView) -> (limbs: [Limb], core: SIMD2<Float>, coreR: Float) {
+func detectLimbs(_ v: PreparedView, hints: RigHints = RigHints("")) -> (limbs: [Limb], core: SIMD2<Float>, coreR: Float) {
     let w = v.mask.w, h = v.mask.h
     let sk = thinMask(v.mask.m, w, h)
     if let dir = ProcessInfo.processInfo.environment["MF_DEBUG_DIR"] {
@@ -136,14 +161,20 @@ func detectLimbs(_ v: PreparedView) -> (limbs: [Limb], core: SIMD2<Float>, coreR
     // classify
     let floorY = Float(v.y1)
     for i in limbs.indices {
-        let r = limbs[i].root, t = limbs[i].tip
+        let r = limbs[i].root, t = limbs[i].tip, len = limbs[i].length
         // the skeleton ends about one radius short of the outline
         let rTip = limbs[i].radius[limbs[i].rootIndex...].reduce(0, +) / Float(limbs[i].path.count - limbs[i].rootIndex)
         let nearGround = t.y + rTip >= floorY - 0.08 * H
         let lateral = abs(r.x - C.x) > 0.5 * Rb && r.y < C.y + 0.5 * Rb
-        if nearGround && r.y > C.y && limbs[i].length < 0.65 * H {
+        let dx = t.x - r.x, dy = t.y - r.y
+        let outward = (dx > 0) == (r.x > C.x) && abs(r.x - C.x) > 0.35 * Rb
+        // wings spread out sideways (and usually up) from the upper body, wide and long
+        let wingShape = outward && abs(dx) >= 0.8 * abs(dy) && dy <= 0.3 * len && len > 0.6 * Rb && r.y < C.y + 0.3 * Rb
+        if nearGround && r.y > C.y && len < 0.65 * H {
             limbs[i].kind = .leg
-        } else if r.y < C.y - 0.2 * Rb && t.y < r.y {
+        } else if wingShape && !hints.noWings {
+            limbs[i].kind = .wing
+        } else if r.y < C.y - 0.2 * Rb && dy < 0 {
             limbs[i].kind = .top        // ears, horns, a pointed tip
         } else if lateral {
             limbs[i].kind = .arm
@@ -152,15 +183,33 @@ func detectLimbs(_ v: PreparedView) -> (limbs: [Limb], core: SIMD2<Float>, coreR
         } else {
             limbs[i].kind = .arm
         }
+        // words from the user win over the shape guess
+        if hints.wings && (limbs[i].kind == .arm || limbs[i].kind == .top) && outward && r.y < C.y + 0.3 * Rb
+            && !(limbs[i].kind == .top && abs(dx) < 0.5 * abs(dy)) {
+            limbs[i].kind = .wing
+        }
+        if hints.noArms && limbs[i].kind == .arm { limbs[i].kind = r.y > C.y ? .tentacle : .top }
+        if hints.tentacles && r.y > C.y - 0.2 * Rb && (limbs[i].kind == .leg || limbs[i].kind == .arm) { limbs[i].kind = .tentacle }
+        if hints.noLegs && limbs[i].kind == .leg { limbs[i].kind = .tentacle }
+        if (hints.insect || hints.quadruped || hints.biped) && limbs[i].kind == .tentacle && nearGround { limbs[i].kind = .leg }
+    }
+    // if the user says it has wings but nothing looked like one, the highest side pair is
+    if hints.wings && !limbs.contains(where: { $0.kind == .wing }) {
+        let side = limbs.indices.filter { limbs[$0].kind != .leg && abs(limbs[$0].root.x - C.x) > 0.3 * Rb }
+            .sorted { limbs[$0].root.y < limbs[$1].root.y }
+        for i in side.prefix(2) { limbs[i].kind = .wing }
     }
     if ProcessInfo.processInfo.environment["MF_DEBUG"] != nil {
         print("  limbs C=\(C) Rb=\(Rb) floor=\(floorY) H=\(H) cands=\(cands.count)")
         for l in limbs { print("    \(l.kind) root=\(l.root) tip=\(l.tip) len=\(l.length)") }
     }
     let lower = limbs.indices.filter { limbs[$0].kind == .leg || limbs[$0].kind == .tentacle }
-    if lower.count >= 3 {
+    let legCount = lower.filter { limbs[$0].kind == .leg }.count
+    if hints.insect || hints.quadruped || hints.biped {
+        // the user said it walks: keep its legs as legs
+    } else if lower.count >= 3 {
         for i in lower { limbs[i].kind = .tentacle }       // many lower limbs: tentacles, not legs
-    } else if lower.filter({ limbs[$0].kind == .leg }).count == 1 {
+    } else if legCount == 1 {
         for i in lower { limbs[i].kind = .tentacle }       // a single stump: let it sway
     }
     return (limbs, C, Rb)
@@ -171,13 +220,13 @@ func detectLimbs(_ v: PreparedView) -> (limbs: [Limb], core: SIMD2<Float>, coreR
 struct ImageRigResult {
     let bones: [Bone]
     let prims: [Prim]
-    let legged: Bool
+    let animKind: BodyType
     let summary: String
 }
 
-func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float,
+func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float, hints: RigHints,
                    zAt: (Float) -> Float, depthAt: (Float) -> Float) -> ImageRigResult? {
-    let (limbs, C, Rb) = detectLimbs(v)
+    let (limbs, C, Rb) = detectLimbs(v, hints: hints)
     guard !limbs.isEmpty else { return nil }
     func world(_ p: SIMD2<Float>) -> V3 { V3((p.x - cx) * s, (by1 - p.y) * s, zAt(p.y)) }
     func at(_ l: Limb, _ f: Float) -> (V3, Float) {
@@ -190,7 +239,14 @@ func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float,
         return (world(p), r * s)
     }
     let legs = limbs.filter { $0.kind == .leg }
-    let legged = legs.count == 2
+    // walking style: two legs -> biped; told 4-legged -> quadruped (front pair visible);
+    // three or more legs (or told insect) -> insect
+    let animKind: BodyType
+    if legs.count >= 3 || (hints.insect && legs.count >= 2) { animKind = .insect }
+    else if legs.count == 2 && hints.quadruped { animKind = .quadruped }
+    else if legs.count == 2 { animKind = .biped }
+    else { animKind = .image }
+    let legged = animKind != .image
     var bones: [Bone] = []
     var prims: [Prim] = []
     func bone(_ name: String, _ a: V3, _ b: V3, _ parent: String?, _ role: String, side: Float = 0,
@@ -218,7 +274,7 @@ func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float,
     _ = rows
     var bodyFor: (Float) -> String
     if legged {
-        let hipY = legs.map { world($0.root).y }.reduce(0, +) / 2
+        let hipY = legs.map { world($0.root).y }.reduce(0, +) / Float(legs.count)
         let y1 = hipY + (H - hipY) * 0.15, y2 = hipY + (H - hipY) * 0.45, y3 = hipY + (H - hipY) * 0.72
         bone("hips", V3(0, hipY, 0), V3(0, y1, 0), nil, "root")
         bone("spine", V3(0, y1, 0), V3(0, y2, 0), "hips", "spine")
@@ -251,17 +307,27 @@ func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float,
         let start = at(l, 0)  // inside the body
         switch l.kind {
         case .leg:
+            let key = "leg" + sf
+            let k = sideCounts[key, default: 0]
+            sideCounts[key] = k + 1
+            let nm = k == 0 ? sf : "\(sf)\(k + 1)"
             let knee = pt(0.5)
             let tip = pt(1)
             let footH = max(tip.1, 0.03 * H)
             let ankle = (V3(tip.0.x, max(footH, tip.0.y), tip.0.z), tip.1)
             let toe = ankle.0 + V3(0, -footH * 0.7, max(tip.1 * 1.6, 0.05 * H))
-            let tag = side > 0 ? "L" : "R"
-            bone("thigh" + sf, start.0, knee.0, par, "leg", side: side, meta: ["index": 0, "count": 2, "pole_z": 1], tag: tag)
-            bone("shin" + sf, knee.0, ankle.0, "thigh" + sf, "leg", side: side, meta: ["index": 1, "count": 2, "pole_z": 1], tag: tag)
-            bone("foot" + sf, ankle.0, toe, "shin" + sf, "foot", side: side)
-            cone(start, knee, "thigh" + sf); cone(knee, ankle, "shin" + sf)
-            cone(ankle, (toe, tip.1 * 0.8), "foot" + sf)
+            let tag: String
+            switch animKind {
+            case .quadruped: tag = side > 0 ? "FL" : "FR"
+            case .insect: tag = (side > 0 ? "L" : "R") + "\(k)"
+            default: tag = side > 0 ? "L" : "R"
+            }
+            let meta: [String: Float] = ["index": 0, "count": 2, "pole_z": 1, "pair": Float(k)]
+            bone("thigh" + nm, start.0, knee.0, par, "leg", side: side, meta: meta, tag: tag)
+            bone("shin" + nm, knee.0, ankle.0, "thigh" + nm, "leg", side: side, meta: ["index": 1, "count": 2, "pole_z": 1], tag: tag)
+            bone("foot" + nm, ankle.0, toe, "shin" + nm, "foot", side: side)
+            cone(start, knee, "thigh" + nm); cone(knee, ankle, "shin" + nm)
+            cone(ankle, (toe, tip.1 * 0.8), "foot" + nm)
         case .arm:
             let key = "arm" + sf
             let k = sideCounts[key, default: 0]
@@ -272,6 +338,16 @@ func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float,
             bone("forearm" + nm, el.0, wr.0, "upper_arm" + nm, "arm", side: side, meta: ["index": 1, "count": 2])
             bone("hand" + nm, wr.0, tip.0, "forearm" + nm, "hand", side: side)
             cone(start, el, "upper_arm" + nm); cone(el, wr, "forearm" + nm); cone(wr, tip, "hand" + nm)
+        case .wing:
+            let key = "wing" + sf
+            let k = sideCounts[key, default: 0]
+            sideCounts[key] = k + 1
+            let nm = k == 0 ? sf : "\(sf)\(k + 1)"
+            // shoulder (flap) -> elbow (fold) -> tip; membrane weights follow the nearest wing bone
+            let mid = pt(0.45), tip = pt(1)
+            bone("wing" + nm, start.0, mid.0, par, "wing", side: side, meta: ["index": 0, "count": 2])
+            bone("wingtip" + nm, mid.0, tip.0, "wing" + nm, "wing", side: side, meta: ["index": 1, "count": 2])
+            cone(start, mid, "wing" + nm); cone(mid, tip, "wingtip" + nm)
         case .top, .tentacle:
             let role = l.kind == .top ? "antenna" : "tentacle"
             let rbar = l.radius.reduce(0, +) / Float(l.radius.count)
@@ -288,9 +364,12 @@ func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float,
             }
         }
     }
-    let summary = [LimbKind.leg, .arm, .top, .tentacle].compactMap { k -> String? in
+    var summary = [LimbKind.leg, .arm, .wing, .top, .tentacle].compactMap { k -> String? in
         guard let c = counts[k], c > 0 else { return nil }
-        return "\(["leg": "脚", "arm": "腕", "top": "頭の突起", "tentacle": "触手"][k.rawValue]!)\(c)"
+        return "\(["leg": "脚", "arm": "腕", "wing": "翼", "top": "頭の突起", "tentacle": "触手"][k.rawValue]!)\(c)"
     }.joined(separator: " ")
-    return ImageRigResult(bones: bones, prims: prims, legged: legged, summary: summary)
+    if animKind == .quadruped { summary += " 四足歩行" } else if animKind == .insect { summary += " 多足歩行" }
+    if hints.tail { summary += " ※しっぽは正面の絵から見えないため未対応(側面画像は形のみ)" }
+    if hints.wings && counts[.wing] == nil { summary += " ※翼が見つかりません" }
+    return ImageRigResult(bones: bones, prims: prims, animKind: animKind, summary: summary)
 }

@@ -15,6 +15,8 @@ struct Spec: Codable, Equatable {
     var imageFront: String? = nil
     var imageSide: String? = nil
     var imageBack: String? = nil
+    /// free-text notes for image monsters ("翼がある", "4本足", "触手" …)
+    var imageHint: String? = nil
 
     static func make(_ t: BodyType, seed: Int, name: String? = nil, overrides: [String: Float] = [:],
                      material: String? = nil) -> Spec {

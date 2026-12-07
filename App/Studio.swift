@@ -29,6 +29,8 @@ final class Studio: ObservableObject {
     @Published var thumbBack: UIImage?
     @Published var useVision = true
     @Published var imageParams: [String: Float] = IMAGE_PARAM_DEFAULTS
+    /// free-text notes for the image rig ("翼がある", "4本足" …)
+    @Published var imageHint: String = ""
 
     let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     /// Internal data (not shown in the Files app): specs, thumbnails, source images, folder index.

@@ -84,7 +84,7 @@ extension Studio {
         }
         // re-generating from the same picture updates that model instead of adding a new one
         let name = (spec.bodyType == .image && spec.imageFront == f) ? spec.name : newImageModelName()
-        generate(imageSpec(name: name, front: f, side: imageSide, back: imageBack, params: imageParams))
+        generate(imageSpec(name: name, front: f, side: imageSide, back: imageBack, params: imageParams, hint: imageHint))
     }
 }
 
@@ -124,6 +124,14 @@ struct ImagePanel: View {
                                                     set: { studio.imageParams["ground"] = $0 ? 1 : 0 }))
                 Toggle("手足・触手にボーンを入れる", isOn: Binding(get: { (studio.imageParams["limbs"] ?? 1) > 0.5 },
                                                     set: { studio.imageParams["limbs"] = $0 ? 1 : 0 }))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("補足(文章で伝える)").font(.subheadline)
+                    TextField("例: 翼がある / 4本足 / 触手 / 腕なし / 虫", text: $studio.imageHint, axis: .vertical)
+                        .lineLimit(1...3)
+                        .textFieldStyle(.roundedBorder)
+                    Text("翼・羽、触手、二足・4本足・6本足(虫)、腕なし・脚なし、翼なし が分かります。")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
                 slider("色数", "colors", 4...16, step: 1)
             }
             Section {

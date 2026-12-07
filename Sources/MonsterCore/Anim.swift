@@ -765,6 +765,14 @@ func appendages(_ p: Pose, _ u: Float, _ clip: String) {
         if clip == "death" || clip == "sleep" { p.chain(chain, 0.6, 0, 0) }  // droop
     }
     guard rig.blob else { return }
+    if rig.winged {
+        // blob bodies' clips do not move wings: flap here (strong when flying or jumping)
+        let amp: Float = ["fly": 0.9, "jump": 0.6, "run": 0.45, "victory": 0.6, "joy": 0.6, "attack": 0.5,
+                          "walk": 0.3, "dodge": 0.5, "hit": 0.3, "death": 0, "sleep": 0, "guard": 0.1][clip] ?? 0.15
+        let speed: Float = clip == "fly" || clip == "run" ? 2 : 1
+        wings(p, amp * sin(TAU * u * speed + 0.5), 0.3 * amp * sin(TAU * u * speed - 0.6))
+        if clip == "death" || clip == "sleep" || clip == "guard" { wings(p, -0.35, 0.4) }  // folded
+    }
     antenna(p, u, 0.18 * energy, clip == "run" ? 2 : 1)
     for a in rig.arms {
         let opp: Float = a.side > 0 ? 0 : .pi

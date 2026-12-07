@@ -1278,13 +1278,14 @@ let IMAGE_PARAM_DEFAULTS: [String: Float] = ["size": 1, "thickness": 1, "roundne
                                               "ground": 1, "smooth": 1, "limbs": 1]
 
 func imageSpec(name: String, front: String, side: String? = nil, back: String? = nil,
-               params: [String: Float] = [:]) -> Spec {
+               params: [String: Float] = [:], hint: String? = nil) -> Spec {
     var p = IMAGE_PARAM_DEFAULTS
     for (k, v) in params { p[k] = v }
     var s = Spec(name: name, bodyType: .image, seed: 0, params: p, material: "skin")
     s.imageFront = front
     s.imageSide = side
     s.imageBack = back
+    s.imageHint = (hint?.isEmpty ?? true) ? nil : hint
     return s
 }
 
@@ -1566,7 +1567,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     // skeleton: limbs found in the silhouette get bone chains; otherwise the blob rig
     // (root / body / top, weights by height)
     let rigged = (P["limbs"] ?? 1) > 0.5
-        ? buildImageRig(front, H: H, s: s, cx: cx, by1: by1,
+        ? buildImageRig(front, H: H, s: s, cx: cx, by1: by1, hints: RigHints(spec.imageHint ?? ""),
                         zAt: { py in rowZ[min(max(Int(py.rounded()), 0), rowZ.count - 1)] },
                         depthAt: { py in
                             let y = min(max(Int(py.rounded()), 0), front.mask.h - 1)
@@ -1608,7 +1609,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                     seconds: Date().timeIntervalSince(t0), slotsFor: slotsFor, weightsFor: weightsFor)
     m.texture = texture
     if let r = rigged {
-        if r.legged { m.animKind = .biped }
+        m.animKind = r.animKind
         m.rigSummary = r.summary
     }
     return m
