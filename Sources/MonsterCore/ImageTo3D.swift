@@ -764,7 +764,7 @@ struct PreparedView {
         let raw = subjectMask(im)
         guard raw.count > 30 else { return nil }
         let rb = raw.bbox
-        let mk = smoothMask(raw, radius: max(1, (rb.y1 - rb.y0) / 120))
+        let mk = smoothMask(raw, radius: max(2, (rb.y1 - rb.y0) / 60))
         guard mk.count > 30 else { return nil }
         let bb = mk.bbox
         mask = mk
@@ -859,17 +859,24 @@ func inflationMap(_ v: PreparedView, roundness: Float, ground: Bool) -> [Float] 
         // contact band: the lowest ~12% of the figure. A rounded bottom only touches the floor at
         // one point; using a band keeps the whole lower body evenly deep (no bulge under the face).
         let band = max(2, Int(v.heightPx * 0.12))
+        // the continuation length tapers smoothly with how close each column reaches the floor,
+        // so there is no step in thickness at the edge of the contact band
         for x in 0..<w {
             var lowest = -1
             for y in stride(from: v.y1, through: max(0, v.y1 - band), by: -1) where v.mask.m[y * w + x] { lowest = y; break }
-            if lowest >= 0 { for y in (lowest + 1)..<H2 { region[y * w + x] = true } }
+            if lowest < 0 { continue }
+            let closeness = smooth01(1 - Float(v.y1 - lowest) / Float(band))
+            let len = Int((Float(v.y1 - lowest) + Float(ext) * closeness).rounded())
+            if len <= 0 { continue }
+            for y in (lowest + 1)...min(H2 - 1, lowest + len) { region[y * w + x] = true }
         }
     }
     let u = poissonInflate(region, w, H2)
     let c = 2 + 2 * clamp01(roundness)
     var t = [Float](repeating: 0, count: w * h)
     for i in 0..<(w * h) { t[i] = v.mask.m[i] ? sqrt(max(0, c * u[i])) : v.sdist[i] }
-    t = boxBlur(t, w, h, radius: 1)
+    let r = max(1, Int(v.heightPx / 70))
+    for _ in 0..<3 { t = boxBlur(t, w, h, radius: r) }
     return t
 }
 
@@ -988,7 +995,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     for y in 0..<front.mask.h { for x in 0..<w { maxDepth = max(maxDepth, tMap[y * w + x] * rowK[y] * s + abs(rowZ[y])) } }
     let lo = V3((Float(front.x0) - cx - 3) * s, -3 * s, -maxDepth - 4 * s)
     let hi = V3((Float(front.x1) - cx + 3) * s, H + 3 * s, maxDepth + 4 * s)
-    let cell = max(H / Float(quality.res + 24), s * 0.6)
+    let cell = max(H / Float(quality.res + 40), s * 0.6)
     let mesh = meshImplicit(field, lo: lo, hi: hi, h: cell, smoothIters: 6)
 
     // colours: flat palette regions. Front view for the front half; the (mirrored) back view
@@ -1056,7 +1063,25 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     }
     let slotsFor: ([V3]) -> [Int] = { vs in vs.map { label($0) } }
     let budget = quality.tris * 3 / 2  // round organic shapes need more triangles than templates
-    let (dv, df) = decimate(mesh.verts, mesh.faces, target: budget)  // colours come from the texture
+    /// post-decimation fairing: smooth facets, then snap back onto the exact surface
+    func fair(_ vs: inout [V3], _ fs: [Tri]) {
+        let nb = neighbors(vs.count, fs)
+        taubin(&vs, nb, iters: 3)
+        for i in vs.indices {
+            let p0 = vs[i]
+            var p = p0
+            for _ in 0..<2 {
+                let e = cell * 0.5
+                let g = V3(field(p + V3(e, 0, 0)) - field(p - V3(e, 0, 0)), field(p + V3(0, e, 0)) - field(p - V3(0, e, 0)),
+                           field(p + V3(0, 0, e)) - field(p - V3(0, 0, e))) / (2 * e)
+                p -= (field(p) / max(simd_dot(g, g), 1e-6)) * g
+            }
+            let d = p - p0, l = simd_length(d)
+            vs[i] = l > cell ? p0 + d * (cell / l) : p
+        }
+    }
+    var (dv, df) = decimate(mesh.verts, mesh.faces, target: budget)  // colours come from the texture
+    fair(&dv, df)
     func normalsOf(_ vs: [V3]) -> [V3] {
         vs.map { v in
             unit(V3(field(v + V3(cell * 0.5, 0, 0)) - field(v - V3(cell * 0.5, 0, 0)),
@@ -1069,7 +1094,8 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     if lods {
         var src = main
         for r: Float in [0.45, 0.18] {
-            let (lv, lf) = decimate(src.verts, src.faces, target: Int(Float(budget) * r))
+            var (lv, lf) = decimate(src.verts, src.faces, target: Int(Float(budget) * r))
+            fair(&lv, lf)
             let l = LOD(verts: lv, faces: lf, normals: normalsOf(lv))
             lodList.append(l)
             src = l
