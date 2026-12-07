@@ -35,6 +35,9 @@ func decimate(_ vIn: [V3], _ fIn: [Tri], target: Int, labels: [Int]? = nil,
             let c = simd_dot(h, Qs * h)
             if c < best { best = c; bx = x }
         }
+        // flat areas have zero quadric cost: prefer short edges there, so the plane is simplified
+        // evenly instead of into one huge fan (slow, and slivers shade badly)
+        best += 1e-10 * simd_length_squared(V[a] - V[b])
         if lab[a] != lab[b] { best = best * boundaryPenalty + 1e-3 }
         return (best, bx)
     }
@@ -65,6 +68,7 @@ func decimate(_ vIn: [V3], _ fIn: [Tri], target: Int, labels: [Int]? = nil,
         if shared.count != 2 { continue }
         let na = nbrs(a), nb = nbrs(b)
         if !na.contains(b) || na.intersection(nb).count != 2 { continue }
+        if na.union(nb).count - 2 > 12 { continue }  // keep valence bounded (no fans)
         let x = cost(a, b).1
         var ok = true
         outer: for v in [a, b] {
