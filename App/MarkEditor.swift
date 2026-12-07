@@ -19,65 +19,96 @@ struct MarkEditor: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
-                Picker("部位", selection: $kind) {
-                    ForEach(Self.kinds, id: \.id) { Text($0.label).tag($0.id) }
-                }
-                .pickerStyle(.segmented)
+                kindPicker
                 Text("付け根から先端へ、なぞるように1本線を引いてください。線がそのままボーンになります。")
                     .font(.caption).foregroundStyle(.secondary)
-                GeometryReader { geo in
-                    let rect = fitRect(image.size, in: geo.size)
-                    ZStack(alignment: .topLeading) {
-                        Image(uiImage: image).resizable().scaledToFit()
-                            .frame(width: rect.width, height: rect.height)
-                            .offset(x: rect.minX, y: rect.minY)
-                        Canvas { ctx, _ in
-                            for m in marks { draw(&ctx, m.points.map { toView($0, rect) }, Self.color(m.kind)) }
-                            draw(&ctx, current, Self.color(kind))
-                        }
-                    }
-                    .contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 0)
-                        .onChanged { g in
-                            if current.isEmpty || hypot(g.location.x - current.last!.x, g.location.y - current.last!.y) > 3 {
-                                current.append(g.location)
-                            }
-                        }
-                        .onEnded { _ in
-                            let pts = current.map { toImage($0, rect) }.filter { $0[0] >= -0.05 && $0[0] <= 1.05 && $0[1] >= -0.05 && $0[1] <= 1.05 }
-                            if pts.count >= 2 { marks.append(ImageMark(kind: kind, points: pts)) }
-                            current = []
-                        })
-                }
-                .background(Color(.secondarySystemBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                if !marks.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack {
-                            ForEach(Array(marks.enumerated()), id: \.offset) { i, m in
-                                HStack(spacing: 4) {
-                                    Circle().fill(Self.color(m.kind)).frame(width: 10, height: 10)
-                                    Text(Self.label(m.kind)).font(.caption)
-                                    Button { marks.remove(at: i) } label: { Image(systemName: "xmark.circle.fill") }
-                                        .buttonStyle(.plain).foregroundStyle(.secondary)
-                                }
-                                .padding(.horizontal, 8).padding(.vertical, 4)
-                                .background(Capsule().fill(Color(.tertiarySystemBackground)))
-                            }
-                        }
-                    }
-                }
+                drawingArea
+                if !marks.isEmpty { markList }
             }
             .padding()
             .navigationTitle("印を付けて説明")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("全部消す", role: .destructive) { marks = [] }.disabled(marks.isEmpty)
+            .toolbar { toolbar }
+        }
+    }
+
+    private var kindPicker: some View {
+        Picker("部位", selection: $kind) {
+            ForEach(Self.kinds, id: \.id) { k in Text(k.label).tag(k.id) }
+        }
+        .pickerStyle(.segmented)
+    }
+
+    @ToolbarContentBuilder
+    private var toolbar: some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            Button("全部消す", role: .destructive) { marks = [] }.disabled(marks.isEmpty)
+        }
+        ToolbarItem(placement: .topBarTrailing) { Button("完了") { dismiss() } }
+    }
+
+    private var drawingArea: some View {
+        GeometryReader { geo in
+            canvas(fitRect(image.size, in: geo.size))
+        }
+        .background(Color(.secondarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func canvas(_ rect: CGRect) -> some View {
+        ZStack(alignment: .topLeading) {
+            Image(uiImage: image).resizable().scaledToFit()
+                .frame(width: rect.width, height: rect.height)
+                .offset(x: rect.minX, y: rect.minY)
+            Canvas { ctx, _ in
+                for m in marks {
+                    let pts: [CGPoint] = m.points.map { toView($0, rect) }
+                    draw(&ctx, pts, Self.color(m.kind))
                 }
-                ToolbarItem(placement: .topBarTrailing) { Button("完了") { dismiss() } }
+                draw(&ctx, current, Self.color(kind))
             }
         }
+        .contentShape(Rectangle())
+        .gesture(stroke(rect))
+    }
+
+    private func stroke(_ rect: CGRect) -> some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { g in
+                let p = g.location
+                if let last = current.last {
+                    let d: CGFloat = hypot(p.x - last.x, p.y - last.y)
+                    if d > 3 { current.append(p) }
+                } else {
+                    current.append(p)
+                }
+            }
+            .onEnded { _ in
+                let pts: [[Float]] = current.map { toImage($0, rect) }.filter { q in
+                    q[0] >= -0.05 && q[0] <= 1.05 && q[1] >= -0.05 && q[1] <= 1.05
+                }
+                if pts.count >= 2 { marks.append(ImageMark(kind: kind, points: pts)) }
+                current = []
+            }
+    }
+
+    private var markList: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack {
+                ForEach(Array(marks.enumerated()), id: \.offset) { i, m in chip(i, m) }
+            }
+        }
+    }
+
+    private func chip(_ i: Int, _ m: ImageMark) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(Self.color(m.kind)).frame(width: 10, height: 10)
+            Text(Self.label(m.kind)).font(.caption)
+            Button { marks.remove(at: i) } label: { Image(systemName: "xmark.circle.fill") }
+                .buttonStyle(.plain).foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .background(Capsule().fill(Color(.tertiarySystemBackground)))
     }
 
     private func fitRect(_ img: CGSize, in box: CGSize) -> CGRect {
