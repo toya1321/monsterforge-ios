@@ -1364,7 +1364,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     if let bv = back { for i in 0..<(bv.mask.w * bv.mask.h) where bv.mask.m[i] { samples.append(bv.img.rgb(i % bv.mask.w, i / bv.mask.w)) } }
     // with de-lighting, extra clusters keep a pattern tone apart from a nearby shadow tone (shadow
     // tones are merged again later, patterns are kept)
-    var palette = quantize(samples, k: min(max(ncol, 2) + (delightOn ? 6 : 0), 22))
+    var palette = quantize(samples, k: min(max(ncol, 2) + (delightOn ? 3 : 0), 19))
     // drop tiny clusters (anti-aliasing colours) by merging them into their nearest neighbour
     do {
         var cnt = [Int](repeating: 0, count: palette.count)
