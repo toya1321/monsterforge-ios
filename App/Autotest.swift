@@ -1,0 +1,99 @@
+import Foundation
+import UIKit
+
+/// Scripted smoke test, enabled with the launch argument -autotest (used by CI on the iOS Simulator).
+/// Writes Documents/autotest.log; lines "SHOT n" ask the CI script to take a screenshot.
+@MainActor
+struct Autotest {
+    let studio: Studio
+    let setTab: (Int) -> Void
+    let setOpts: (PreviewOptions) -> Void
+    let opts: () -> PreviewOptions
+
+    var logURL: URL { studio.docs.appendingPathComponent("autotest.log") }
+
+    func log(_ s: String) {
+        let line = "\(String(format: "%.1f", Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 10000))) \(s)\n"
+        if let h = try? FileHandle(forWritingTo: logURL) {
+            h.seekToEndOfFile()
+            h.write(line.data(using: .utf8)!)
+            try? h.close()
+        } else {
+            try? line.data(using: .utf8)!.write(to: logURL)
+        }
+    }
+
+    func waitIdle(_ label: String, timeout: Double = 120) async -> Bool {
+        let t0 = Date()
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        while studio.busy {
+            if Date().timeIntervalSince(t0) > timeout { log("TIMEOUT \(label)"); return false }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        log("DONE \(label) (\(String(format: "%.1f", Date().timeIntervalSince(t0)))s): \(studio.message)")
+        return true
+    }
+
+    func shot(_ n: Int, _ what: String) async {
+        log("SHOT \(n) \(what)")
+        try? await Task.sleep(nanoseconds: 2_500_000_000)
+    }
+
+    func run() async {
+        try? FileManager.default.removeItem(at: logURL)
+        log("START autotest")
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        // 1. template monster
+        setTab(0)
+        studio.generate()
+        _ = await waitIdle("generate dragon")
+        studio.clip = "fly"
+        log("monster=\(studio.monster?.spec.name ?? "nil") faces=\(studio.monster?.faces.count ?? -1) clips=\(studio.baked.count)")
+        await shot(1, "dragon fly")
+        var o = opts()
+        o.bones = true
+        o.wireframe = true
+        setOpts(o)
+        await shot(2, "wireframe+bones")
+        o.bones = false
+        o.wireframe = false
+        o.view = 2
+        o.viewToken += 1
+        setOpts(o)
+        // 2. image -> 3D with the bundled sample drawings
+        setTab(3)
+        studio.loadSamples()
+        log("samples front=\(studio.imageFront ?? "nil") side=\(studio.imageSide ?? "nil") back=\(studio.imageBack ?? "nil")")
+        studio.generateFromImages()
+        _ = await waitIdle("generate from images")
+        studio.clip = "jump"
+        log("monster=\(studio.monster?.spec.name ?? "nil") faces=\(studio.monster?.faces.count ?? -1)")
+        await shot(3, "image monster side view")
+        o.view = 0
+        o.viewToken += 1
+        setOpts(o)
+        studio.clip = "joy"
+        await shot(4, "image monster joy")
+        // 3. export
+        studio.exportGLB(withLODs: true)
+        _ = await waitIdle("export")
+        if let u = studio.exportURL {
+            let size = (try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? Int) ?? -1
+            log("export \(u.lastPathComponent) bytes=\(size)")
+        }
+        // 4. Vision cutout availability
+        if let url = Bundle.main.url(forResource: "mossbun_front", withExtension: "png"),
+           let ui = UIImage(contentsOfFile: url.path), let cg = ui.cgImage {
+            log("vision cutout: \(visionCutout(cg) != nil ? "ok" : "unavailable")")
+        }
+        // 5. derive + library
+        setTab(1)
+        studio.evolveCurrent(stage: 2)
+        _ = await waitIdle("evolve")
+        await shot(5, "derive tab")
+        setTab(2)
+        await shot(6, "library")
+        log("library count=\(studio.library.count)")
+        log("END autotest")
+    }
+}

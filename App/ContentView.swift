@@ -29,6 +29,7 @@ struct ContentView: View {
             clipBar
             Picker("", selection: $tab) {
                 Text("作成").tag(0)
+                Text("画像").tag(3)
                 Text("派生").tag(1)
                 Text("ライブラリ").tag(2)
             }
@@ -39,6 +40,7 @@ struct ContentView: View {
                 switch tab {
                 case 0: CreatePanel()
                 case 1: DerivePanel()
+                case 3: ImagePanel()
                 default: LibraryPanel()
                 }
             }
@@ -46,6 +48,11 @@ struct ContentView: View {
             statusBar
         }
         .ignoresSafeArea(.keyboard)
+        .task {
+            if ProcessInfo.processInfo.arguments.contains("-autotest") {
+                await Autotest(studio: studio, setTab: { tab = $0 }, setOpts: { opts = $0 }, opts: { opts }).run()
+            }
+        }
     }
 
     private var previewToolbar: some View {

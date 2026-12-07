@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 /// App state: current spec, generated monster, library on disk, export.
 @MainActor
@@ -17,6 +18,15 @@ final class Studio: ObservableObject {
     @Published var library: [Spec] = []
     @Published var exportURL: URL?
     @Published var generation = 0  // bumps when a new monster is ready (preview rebuild)
+    // image -> 3D
+    @Published var imageFront: String?
+    @Published var imageSide: String?
+    @Published var imageBack: String?
+    @Published var thumbFront: UIImage?
+    @Published var thumbSide: UIImage?
+    @Published var thumbBack: UIImage?
+    @Published var useVision = true
+    @Published var imageParams: [String: Float] = IMAGE_PARAM_DEFAULTS
 
     let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     var libDir: URL { docs.appendingPathComponent("library", isDirectory: true) }
@@ -25,6 +35,8 @@ final class Studio: ObservableObject {
     init() {
         try? FileManager.default.createDirectory(at: libDir, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+        MFImageDirectory = libDir.appendingPathComponent("images", isDirectory: true)
+        try? FileManager.default.createDirectory(at: MFImageDirectory, withIntermediateDirectories: true)
         loadLibrary()
     }
 

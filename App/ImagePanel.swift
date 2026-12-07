@@ -1,0 +1,173 @@
+import CoreImage
+import PhotosUI
+import SwiftUI
+import Vision
+
+enum ImageSlot: String { case front, side, back }
+
+/// Background removal with Apple's on-device subject lifting (iOS 17+). Returns nil if unavailable.
+func visionCutout(_ cg: CGImage) -> CGImage? {
+    let req = VNGenerateForegroundInstanceMaskRequest()
+    let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+    do {
+        try handler.perform([req])
+        guard let obs = req.results?.first else { return nil }
+        let pb = try obs.generateMaskedImage(ofInstances: obs.allInstances, from: handler, croppedToInstancesExtent: true)
+        let ci = CIImage(cvPixelBuffer: pb)
+        return CIContext().createCGImage(ci, from: ci.extent)
+    } catch {
+        return nil
+    }
+}
+
+/// Redraw with orientation applied and limit the size.
+func normalized(_ ui: UIImage, maxSide: CGFloat = 640) -> UIImage {
+    let s = min(1, maxSide / max(ui.size.width, ui.size.height))
+    let size = CGSize(width: ui.size.width * s, height: ui.size.height * s)
+    let fmt = UIGraphicsImageRendererFormat()
+    fmt.scale = 1
+    fmt.opaque = false
+    return UIGraphicsImageRenderer(size: size, format: fmt).image { _ in ui.draw(in: CGRect(origin: .zero, size: size)) }
+}
+
+extension Studio {
+    /// Stores the picked image (optionally background-removed) in the image folder and returns its file name.
+    func storeImage(_ ui: UIImage, slot: ImageSlot) -> String? {
+        let img = normalized(ui)
+        var out = img
+        var note = ""
+        if useVision, let cg = img.cgImage {
+            if let cut = visionCutout(cg) {
+                out = UIImage(cgImage: cut)
+                note = "(背景を自動で切り抜きました)"
+            } else {
+                note = "(自動切り抜き不可。背景色で判定します)"
+            }
+        }
+        guard let data = out.pngData() else { return nil }
+        let name = "\(slot.rawValue)_\(Int(Date().timeIntervalSince1970 * 1000)).png"
+        do {
+            try data.write(to: MFImageDirectory.appendingPathComponent(name))
+        } catch {
+            message = "画像の保存に失敗: \(error.localizedDescription)"
+            return nil
+        }
+        message = "\(slot == .front ? "正面" : slot == .side ? "側面" : "背面")画像を設定 \(note)"
+        return name
+    }
+
+    func setImage(_ ui: UIImage, slot: ImageSlot) {
+        guard let name = storeImage(ui, slot: slot) else { return }
+        let thumb = UIImage(contentsOfFile: MFImageDirectory.appendingPathComponent(name).path)
+        switch slot {
+        case .front: imageFront = name; thumbFront = thumb
+        case .side: imageSide = name; thumbSide = thumb
+        case .back: imageBack = name; thumbBack = thumb
+        }
+    }
+
+    func loadSamples() {
+        for (slot, file) in [(ImageSlot.front, "mossbun_front"), (.side, "mossbun_side"), (.back, "mossbun_back")] {
+            if let url = Bundle.main.url(forResource: file, withExtension: "png"), let ui = UIImage(contentsOfFile: url.path) {
+                let keep = useVision
+                useVision = false  // samples are already on a plain background
+                setImage(ui, slot: slot)
+                useVision = keep
+            }
+        }
+    }
+
+    func generateFromImages() {
+        guard let f = imageFront else {
+            message = "正面画像を選んでください"
+            return
+        }
+        let name = "img_\(Int(Date().timeIntervalSince1970) % 1_000_000)"
+        generate(imageSpec(name: name, front: f, side: imageSide, back: imageBack, params: imageParams))
+    }
+}
+
+struct ImagePanel: View {
+    @EnvironmentObject var studio: Studio
+    @State private var front: PhotosPickerItem?
+    @State private var side: PhotosPickerItem?
+    @State private var back: PhotosPickerItem?
+
+    var body: some View {
+        Form {
+            Section {
+                pickerRow("正面(必須)", item: $front, thumb: studio.thumbFront)
+                pickerRow("側面(任意・右向き)", item: $side, thumb: studio.thumbSide)
+                pickerRow("背面(任意)", item: $back, thumb: studio.thumbBack)
+                Toggle("背景を自動で切り抜く", isOn: $studio.useVision)
+                Button("サンプル画像で試す") { studio.loadSamples() }
+                if studio.imageSide != nil || studio.imageBack != nil {
+                    Button("側面・背面を外す", role: .destructive) {
+                        studio.imageSide = nil; studio.thumbSide = nil
+                        studio.imageBack = nil; studio.thumbBack = nil
+                    }
+                }
+            } header: {
+                Text("B. 参考画像から")
+            } footer: {
+                Text("無地の背景だと切り抜きが安定します。側面は顔が右を向いた絵にしてください。")
+            }
+            Section("形") {
+                slider("大きさ", "size", 0.5...2)
+                slider("厚み", "thickness", 0.3...2)
+                slider("丸み", "roundness", 0...1)
+                slider("色数", "colors", 4...16, step: 1)
+            }
+            Section {
+                Button {
+                    studio.generateFromImages()
+                } label: {
+                    Label("画像から生成", systemImage: "photo.badge.checkmark").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(studio.busy || studio.imageFront == nil)
+                ExportButtons()
+            } footer: {
+                Text("現在の版では手足は独立して動かず、体全体の伸縮・傾き・跳ねでモーションします。")
+            }
+        }
+        .onChange(of: front) { _, it in load(it, .front) }
+        .onChange(of: side) { _, it in load(it, .side) }
+        .onChange(of: back) { _, it in load(it, .back) }
+    }
+
+    private func load(_ item: PhotosPickerItem?, _ slot: ImageSlot) {
+        guard let item else { return }
+        Task {
+            if let data = try? await item.loadTransferable(type: Data.self), let ui = UIImage(data: data) {
+                studio.setImage(ui, slot: slot)
+            } else {
+                studio.message = "画像を読み込めませんでした"
+            }
+        }
+    }
+
+    private func pickerRow(_ title: String, item: Binding<PhotosPickerItem?>, thumb: UIImage?) -> some View {
+        HStack {
+            PhotosPicker(selection: item, matching: .images) { Text(title) }
+            Spacer()
+            if let t = thumb {
+                Image(uiImage: t).resizable().scaledToFit().frame(width: 44, height: 44)
+                    .background(Color(.tertiarySystemBackground))
+            }
+        }
+    }
+
+    private func slider(_ label: String, _ key: String, _ range: ClosedRange<Float>, step: Float = 0.01) -> some View {
+        let b = Binding<Float>(get: { studio.imageParams[key] ?? IMAGE_PARAM_DEFAULTS[key] ?? 1 },
+                               set: { studio.imageParams[key] = $0 })
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(label).font(.caption)
+                Spacer()
+                Text(step >= 1 ? "\(Int(b.wrappedValue))" : String(format: "%.2f", b.wrappedValue)).font(.caption.monospacedDigit())
+            }
+            Slider(value: b, in: range, step: step)
+        }
+    }
+}

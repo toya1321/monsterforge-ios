@@ -219,6 +219,97 @@ func quantize(_ samples: [V3], k: Int, iterations: Int = 10) -> [V3] {
     return best
 }
 
+// MARK: - colour label maps (flat toon regions, line-art removal) -----------------------------
+/// nearest-palette label for every pixel of the (colour-bled) image
+func labelMap(_ img: RGBAImage, _ pal: [V3]) -> [Int] {
+    (0..<(img.w * img.h)).map { nearestIndex(img.rgb($0 % img.w, $0 / img.w), pal) }
+}
+
+/// majority filter
+func modeFilter(_ lab: [Int], _ w: Int, _ h: Int, radius r: Int, iterations: Int, k: Int,
+                keep: [Bool]? = nil) -> [Int] {
+    var cur = lab
+    var counts = [Int](repeating: 0, count: k)
+    for _ in 0..<iterations {
+        var out = cur
+        for y in 0..<h {
+            for x in 0..<w {
+                if let kp = keep, kp[y * w + x] { continue }
+                for i in 0..<k { counts[i] = 0 }
+                for yy in max(0, y - r)...min(h - 1, y + r) {
+                    for xx in max(0, x - r)...min(w - 1, x + r) {
+                        let l = cur[yy * w + xx]
+                        if l >= 0 { counts[l] += 1 }
+                    }
+                }
+                var best = cur[y * w + x], bc = -1
+                for i in 0..<k where counts[i] > bc { bc = counts[i]; best = i }
+                out[y * w + x] = best
+            }
+        }
+        cur = out
+    }
+    return cur
+}
+
+/// Removes thin dark strokes (line art) while keeping dark blobs such as pupils:
+/// morphological opening of the dark-label mask, then refill from neighbouring colours.
+func removeLineArt(_ lab: [Int], _ w: Int, _ h: Int, _ pal: [V3], width r: Int) -> [Int] {
+    let lum = pal.map { 0.3 * $0.x + 0.59 * $0.y + 0.11 * $0.z }
+    let dark = lab.map { lum[$0] < 0.28 }
+    func morph(_ m: [Bool], erode: Bool) -> [Bool] {
+        var o = m
+        for y in 0..<h {
+            for x in 0..<w {
+                var v = erode
+                outer: for yy in max(0, y - r)...min(h - 1, y + r) {
+                    for xx in max(0, x - r)...min(w - 1, x + r) where m[yy * w + xx] != erode {
+                        v = !erode
+                        break outer
+                    }
+                }
+                o[y * w + x] = v
+            }
+        }
+        return o
+    }
+    let opened = morph(morph(dark, erode: true), erode: false)
+    var out = lab
+    var unknown = 0
+    for i in 0..<(w * h) where dark[i] && !opened[i] { out[i] = -1; unknown += 1 }
+    var guardIter = 0
+    while unknown > 0 && guardIter < 2 * r + 12 {
+        guardIter += 1
+        var next = out
+        for y in 0..<h {
+            for x in 0..<w where out[y * w + x] < 0 {
+                var counts = [Int: Int]()
+                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1)] {
+                    let nx = x + dx, ny = y + dy
+                    if nx < 0 || ny < 0 || nx >= w || ny >= h { continue }
+                    let l = out[ny * w + nx]
+                    if l >= 0 { counts[l, default: 0] += 1 }
+                }
+                if let best = counts.max(by: { $0.value < $1.value }) {
+                    next[y * w + x] = best.key
+                    unknown -= 1
+                }
+            }
+        }
+        out = next
+    }
+    return out.map { max($0, 0) }
+}
+
+/// clean flat-colour label map for one view
+func cleanLabels(_ v: PreparedView, _ pal: [V3]) -> [Int] {
+    let w = v.mask.w, h = v.mask.h
+    let lineW = max(1, Int((v.heightPx / 90).rounded()))
+    var lab = labelMap(v.img, pal)
+    lab = removeLineArt(lab, w, h, pal, width: lineW)
+    return modeFilter(lab, w, h, radius: 1, iterations: 2, k: pal.count)
+}
+
 // MARK: - one view (front / side / back) prepared for modelling ------------------------------
 struct PreparedView {
     let img: RGBAImage      // colour-bled image
@@ -416,21 +507,40 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     let cell = max(H / Float(quality.res + 16), s * 0.6)
     let mesh = meshImplicit(field, lo: lo, hi: hi, h: cell)
 
-    // colours: front for the front half, (mirrored) back view for the back half
-    let bs = back.map { H / $0.heightPx } ?? 1
-    func sample(_ p: V3, _ n: V3) -> V3 {
-        let (px, py) = toPix(p)
-        let ry = min(max(Int(py.rounded()), 0), front.mask.h - 1)
-        if let bv = back, p.z < rowZ[ry] {
-            return bv.color(p.x / bs + bv.centerX, Float(bv.y1) - p.y / bs)
-        }
-        return front.color(px, py)
-    }
+    // colours: flat palette regions. Front view for the front half; the (mirrored) back view
+    // for the back half, or — without a back view — a heavily smoothed front map (body colours
+    // only, so the face is not copied onto the back).
     var samples: [V3] = []
     for i in 0..<(front.mask.w * front.mask.h) where front.mask.m[i] { samples.append(front.img.rgb(i % w, i / w)) }
     if let bv = back { for i in 0..<(bv.mask.w * bv.mask.h) where bv.mask.m[i] { samples.append(bv.img.rgb(i % bv.mask.w, i / bv.mask.w)) } }
-    let palette = quantize(samples, k: min(max(ncol, 2), 16))
-    let slotsFor: ([V3]) -> [Int] = { vs in vs.map { nearestIndex(sample($0, .zero), palette) } }
+    var palette = quantize(samples, k: min(max(ncol, 2), 16))
+    // drop tiny clusters (anti-aliasing colours) by merging them into their nearest neighbour
+    do {
+        var cnt = [Int](repeating: 0, count: palette.count)
+        let step = max(1, samples.count / 8000)
+        for i in stride(from: 0, to: samples.count, by: step) { cnt[nearestIndex(samples[i], palette)] += 1 }
+        let total = cnt.reduce(0, +)
+        let kept = palette.indices.filter { cnt[$0] * 200 >= total }
+        if kept.count >= 2 { palette = kept.map { palette[$0] } }
+    }
+    let frontLab = cleanLabels(front, palette)
+    let backLab = back.map { cleanLabels($0, palette) }
+    let fallbackLab = back == nil ? modeFilter(frontLab, w, front.mask.h, radius: max(3, Int(front.heightPx / 25)),
+                                               iterations: 2, k: palette.count) : []
+    let bs = back.map { H / $0.heightPx } ?? 1
+    func label(_ p: V3) -> Int {
+        let (px, py) = toPix(p)
+        let ry = min(max(Int(py.rounded()), 0), front.mask.h - 1)
+        let behind = p.z < rowZ[ry] - 0.15 * s * 4
+        if behind, let bv = back, let bl = backLab {
+            let bx = min(max(Int((p.x / bs + bv.centerX).rounded()), 0), bv.mask.w - 1)
+            let byy = min(max(Int((Float(bv.y1) - p.y / bs).rounded()), 0), bv.mask.h - 1)
+            return bl[byy * bv.mask.w + bx]
+        }
+        let ix = min(max(Int(px.rounded()), 0), w - 1)
+        return behind ? fallbackLab[ry * w + ix] : frontLab[ry * w + ix]
+    }
+    let slotsFor: ([V3]) -> [Int] = { vs in vs.map { label($0) } }
     let budget = quality.tris
     let labels = slotsFor(mesh.verts)
     let (dv, df) = decimate(mesh.verts, mesh.faces, target: budget, labels: labels)
