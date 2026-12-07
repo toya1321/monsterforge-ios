@@ -676,7 +676,14 @@ func interiorStrokes(_ v: PreparedView, _ pal: [V3], remap: [Int]?, lineW: Int) 
         return 0.3 * c.x + 0.59 * c.y + 0.11 * c.z
     }
     let band = Float(2 * lineW + 2)
-    let dark = (0..<(w * h)).map { v.mask.m[$0] && lumAt($0) < 0.25 && lumP[raw[$0]] < 0.3 }
+    // ink only: near-black or dull dark colours; saturated dark body tones are shading, not lines
+    func ink(_ p: Int) -> Bool {
+        let c = v.img.rgb(p % w, p / w)
+        let mx = max(c.x, c.y, c.z), mn = min(c.x, c.y, c.z)
+        let sat = mx > 0 ? (mx - mn) / mx : 0
+        return lumAt(p) < 0.25 && (mx < 0.35 || sat < 0.35)
+    }
+    let dark = (0..<(w * h)).map { v.mask.m[$0] && ink($0) && lumP[raw[$0]] < 0.3 }
     var seen = [Bool](repeating: false, count: w * h)
     var out = [(Int, Int)]()
     var q = [Int]()
@@ -734,6 +741,19 @@ func cleanLabels(_ v: PreparedView, _ pal: [V3], remap: [Int]? = nil, delight: B
             let n2 = ny * w + nx
             if out[n2] < 0 { out[n2] = out[p]; q.append(n2) }
         }
+    }
+    // the flat underside samples the lowest rows of the view: keep them plain body colour,
+    // otherwise any mark there is stretched across the whole bottom
+    var lowest = [Int](repeating: -1, count: w)
+    var topRow = h
+    for y in 0..<h { for x in 0..<w where v.mask.m[y * w + x] { lowest[x] = y; topRow = min(topRow, y) } }
+    let maskH = (lowest.max() ?? 0) - topRow + 1
+    let zone = max(4, Int(Float(maskH) * 0.04))
+    for x in 0..<w where lowest[x] >= 0 {
+        var counts = [Int: Int]()
+        for y in max(0, lowest[x] - 3 * zone)..<max(0, lowest[x] - zone) { counts[out[y * w + x], default: 0] += 1 }
+        guard let base = counts.max(by: { $0.value < $1.value })?.key else { continue }
+        for y in max(0, lowest[x] - zone)..<h { out[y * w + x] = base }
     }
     return out.map { max($0, 0) }
 }
