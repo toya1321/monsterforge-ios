@@ -132,7 +132,9 @@ func detectLimbs(_ v: PreparedView) -> (limbs: [Limb], core: SIMD2<Float>, coreR
     let floorY = Float(v.y1)
     for i in limbs.indices {
         let r = limbs[i].root, t = limbs[i].tip
-        let nearGround = t.y >= floorY - 0.08 * H
+        // the skeleton ends about one radius short of the outline
+        let rTip = limbs[i].radius[limbs[i].rootIndex...].reduce(0, +) / Float(limbs[i].path.count - limbs[i].rootIndex)
+        let nearGround = t.y + rTip >= floorY - 0.08 * H
         let lateral = abs(r.x - C.x) > 0.5 * Rb && r.y < C.y + 0.5 * Rb
         if nearGround && r.y > C.y && limbs[i].length < 0.65 * H {
             limbs[i].kind = .leg
@@ -145,6 +147,10 @@ func detectLimbs(_ v: PreparedView) -> (limbs: [Limb], core: SIMD2<Float>, coreR
         } else {
             limbs[i].kind = .arm
         }
+    }
+    if ProcessInfo.processInfo.environment["MF_DEBUG"] != nil {
+        print("  limbs C=\(C) Rb=\(Rb) floor=\(floorY) H=\(H) cands=\(cands.count)")
+        for l in limbs { print("    \(l.kind) root=\(l.root) tip=\(l.tip) len=\(l.length)") }
     }
     let lower = limbs.indices.filter { limbs[$0].kind == .leg || limbs[$0].kind == .tentacle }
     if lower.count >= 3 {
