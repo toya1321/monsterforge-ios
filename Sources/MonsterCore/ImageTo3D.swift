@@ -1086,7 +1086,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     let P = spec.params
     let size = P["size"] ?? 1, thick = P["thickness"] ?? 1, round = P["roundness"] ?? 0.85
     let ncol = Int((P["colors"] ?? 12).rounded())
-    let load: (String?) -> RGBAImage? = { n in n.flatMap { loadRGBA(MFImageDirectory.appendingPathComponent($0), maxSide: 420) } }
+    let load: (String?) -> RGBAImage? = { n in n.flatMap { loadRGBA(MFImageDirectory.appendingPathComponent($0), maxSide: 300) } }
     let smoothing = P["smooth"] ?? 1
     guard let fr = load(spec.imageFront), let front = PreparedView(fr, smoothing: smoothing) else {
         return fallbackMonster(spec, quality: quality, t0: t0)
