@@ -781,8 +781,12 @@ func deAlias(_ lab: [Int], _ w: Int, _ h: Int, _ pal: [V3], iterations: Int = 3)
 
 /// Painted light/shadow leaves several tones of one material (light, mid, dark blue). Tones whose
 /// hue and saturation match and that differ only in brightness become one colour - the tone with
-/// the largest area. Colours of a different hue or saturation (belly, spots, eyes, mouth) stay.
-func unifyMaterials(_ lab: [Int], _ mask: Mask, _ pal: [V3]) -> [Int] {
+/// the largest area - unless a region of that tone is clearly a drawn pattern:
+///  - drawn with ink (mostly bordered by dark line art), or
+///  - a crisp edge (a step in the slightly blurred picture, unlike a soft gradient or dither) and
+///    not a shadow hugging the silhouette (shadows run along the outline, patterns do not).
+func unifyMaterials(_ lab: [Int], _ v: PreparedView, _ pal: [V3], band: Float) -> [Int] {
+    let mask = v.mask, w = mask.w, h = mask.h
     var area = [Int](repeating: 0, count: pal.count)
     for i in 0..<lab.count where mask.m[i] && lab[i] >= 0 && lab[i] < pal.count { area[lab[i]] += 1 }
     let hsv = pal.map(hsvOf)
@@ -799,7 +803,62 @@ func unifyMaterials(_ lab: [Int], _ mask: Mask, _ pal: [V3]) -> [Int] {
         done[a] = true
         for b in order where !done[b] && same(a, b) { map[b] = a; done[b] = true }
     }
-    return lab.map { $0 >= 0 && $0 < pal.count ? map[$0] : $0 }
+    if map.enumerated().allSatisfy({ $0.offset == $0.element }) { return lab }
+    // blurred picture (radius 1, twice): dither disappears, crisp edges stay steep
+    var ch: [[Float]] = [[], [], []]
+    for c in 0..<3 {
+        var a = [Float](repeating: 0, count: w * h)
+        for i in 0..<(w * h) { let p = v.img.rgb(i % w, i / w); a[i] = c == 0 ? p.x : c == 1 ? p.y : p.z }
+        ch[c] = boxBlur(boxBlur(a, w, h, radius: 1), w, h, radius: 1)
+    }
+    func blurred(_ i: Int) -> V3 { V3(ch[0][i], ch[1][i], ch[2][i]) }
+    func lum(_ c: V3) -> Float { 0.3 * c.x + 0.59 * c.y + 0.11 * c.z }
+    var out = lab
+    var seen = [Bool](repeating: false, count: w * h)
+    var q = [Int]()
+    for s0 in 0..<(w * h) where mask.m[s0] && !seen[s0] {
+        let L = lab[s0]
+        q.removeAll(keepingCapacity: true); q.append(s0); seen[s0] = true
+        var head = 0
+        var border = 0, ink = 0, rim = 0, toBase = 0
+        var step: Float = 0
+        let base = (L >= 0 && L < pal.count) ? map[L] : L
+        while head < q.count {
+            let p = q[head]; head += 1
+            if v.sdist[p] < band { rim += 1 }
+            let x = p % w, y = p / w
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let nx = x + dx, ny = y + dy
+                if nx < 0 || ny < 0 || nx >= w || ny >= h { continue }
+                let n2 = ny * w + nx
+                if lab[n2] == L {
+                    if !seen[n2] && mask.m[n2] { seen[n2] = true; q.append(n2) }
+                    continue
+                }
+                border += 1
+                if !mask.m[n2] { continue }
+                let nl = lab[n2]
+                if nl >= 0 && nl < pal.count && lum(pal[nl]) < 0.25 && hsv[nl].s < 0.5 { ink += 1 }
+                if nl == base {
+                    toBase += 1
+                    // brightness step across the edge, 2 px either side, relative to the tone gap
+                    let gap = abs(lum(pal[L]) - lum(pal[base]))
+                    let xa = min(max(x - 2 * dx, 0), w - 1), ya = min(max(y - 2 * dy, 0), h - 1)
+                    let xb = min(max(nx + 2 * dx, 0), w - 1), yb = min(max(ny + 2 * dy, 0), h - 1)
+                    let d = abs(lum(blurred(ya * w + xa)) - lum(blurred(yb * w + xb)))
+                    step += gap > 0.02 ? min(d / gap, 1.5) : 0
+                }
+            }
+        }
+        guard L >= 0, L < pal.count, base != L else { continue }
+        let n = q.count
+        let inked = border > 0 && Float(ink) / Float(border) > 0.4
+        let crisp = toBase > 0 && step / Float(toBase) > 0.6
+        let hugsOutline = Float(rim) / Float(max(n, 1)) > 0.25 && n > mask.count / 60
+        let pattern = n >= 6 && (inked || (crisp && !hugsOutline))
+        if !pattern { for p in q { out[p] = base } }
+    }
+    return out
 }
 
 func cleanLabels(_ v: PreparedView, _ pal: [V3], remap: [Int]? = nil, delight: Bool = false) -> [Int] {
@@ -820,7 +879,7 @@ func cleanLabels(_ v: PreparedView, _ pal: [V3], remap: [Int]? = nil, delight: B
     // thin face lines (mouth, brows, closed eyes) are drawn features, not shading: put them back
     for (p, l) in strokes { lab[p] = l }
     lab = deAlias(lab, w, h, pal)
-    if delight { lab = unifyMaterials(lab, v.mask, pal) }
+    if delight { lab = unifyMaterials(lab, v, pal, band: Float(2 * lineW + 2)) }
     // outside the silhouette: nearest inside label (BFS), so rim texels never show background
     // the silhouette rim band still carries anti-aliased outline colours: refill it from inside too
     let band = Float(2 * lineW + 1)
