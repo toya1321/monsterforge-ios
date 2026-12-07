@@ -49,6 +49,8 @@ final class Rig {
     let antenna: [Bone]
     let mandible: [Bone]
     var arms: [ArmInfo] = []
+    /// tentacle chains (image monsters), each root -> tip
+    var tentacles: [[String]] = []
     var legs: [LegInfo] = []
     var legLen: Float = 0.3
 
@@ -104,6 +106,9 @@ final class Rig {
             legs.append(leg)
         }
         if !legs.isEmpty { legLen = legs.map { $0.L1 + $0.L2 }.reduce(0, +) / Float(legs.count) }
+        var chains: [Int: [Bone]] = [:]
+        for b in bones where b.role == "tentacle" { chains[Int(b.meta["chain"] ?? 0), default: []].append(b) }
+        tentacles = chains.keys.sorted().map { k in chains[k]!.sorted { ($0.meta["index"] ?? 0) < ($1.meta["index"] ?? 0) }.map(\.name) }
     }
 
     var winged: Bool { !wingL.isEmpty || !wingR.isEmpty }
@@ -731,6 +736,7 @@ func bake(_ rig: Rig, fps: Int) -> [BakedClip] {
         for f in 0...n {
             let p = Pose(rig)
             c.fn(p, Float(f) / Float(n))
+            appendages(p, Float(f) / Float(n), c.name)
             frames.append(solve(rig, p))
         }
         for f in 1..<frames.count {  // keep quaternion hemisphere continuous
@@ -739,6 +745,48 @@ func bake(_ rig: Rig, fps: Int) -> [BakedClip] {
             }
         }
         return BakedClip(name: c.name, loop: c.loop, times: (0...n).map { Float($0) / Float(fps) }, frames: frames)
+    }
+}
+
+/// Extra motion for limbs the clip itself does not drive: tentacles always; arms and ear/horn
+/// chains on blob-type (slime-like) bodies, whose clips only squash and hop.
+func appendages(_ p: Pose, _ u: Float, _ clip: String) {
+    let rig = p.rig
+    let energy: Float = ["idle": 0.5, "walk": 0.8, "run": 1.1, "jump": 1, "fly": 1, "attack": 1.2, "bite": 1, "claw": 1.2,
+                         "tackle": 1.1, "cast": 0.9, "breath": 0.8, "hit": 1, "dodge": 1, "guard": 0.5, "death": 0.3,
+                         "victory": 1, "joy": 1.2, "anger": 1.2, "sleep": 0.2][clip] ?? 0.6
+    for (ci, chain) in rig.tentacles.enumerated() {
+        let ph = Float(ci) * 1.7
+        let k = 1 / Float(max(chain.count, 1))
+        for (i, n) in chain.enumerated() {
+            let w = sin(TAU * u * (clip == "run" ? 2 : 1) + ph - Float(i) * 0.8)
+            p.r(n, 0.35 * energy * k * 2 * w, 0, 0.25 * energy * k * 2 * cos(TAU * u + ph - Float(i) * 0.8))
+        }
+        if clip == "death" || clip == "sleep" { p.chain(chain, 0.6, 0, 0) }  // droop
+    }
+    guard rig.blob else { return }
+    antenna(p, u, 0.18 * energy, clip == "run" ? 2 : 1)
+    for a in rig.arms {
+        let opp: Float = a.side > 0 ? 0 : .pi
+        switch clip {
+        case "walk", "run":
+            p.r(a.upper, 0.5 * energy * sin(TAU * u * (clip == "run" ? 2 : 1) + opp))
+            p.r(a.lower, -0.3)
+        case "attack", "claw", "tackle", "anger":
+            let hit = env(u, 0.15, 0.4, 0.5, 0.8)
+            p.r(a.upper, -1.2 * hit, 0, -a.side * 0.3 * hit)
+            p.r(a.lower, -0.6 * hit)
+        case "victory", "joy", "cast":
+            let up = env(u, 0, 0.2, 0.8, 1)
+            p.r(a.upper, 0, 0, a.side * 1.2 * up + a.side * 0.2 * sin(TAU * u * 2))
+        case "guard":
+            p.r(a.upper, -0.9, 0, -a.side * 0.4)
+            p.r(a.lower, -1.0)
+        case "death", "sleep":
+            p.r(a.upper, 0, 0, -a.side * 0.3)
+        default:
+            p.r(a.upper, 0.12 * sin(TAU * u + opp), 0, a.side * 0.05 * sin(TAU * u))
+        }
     }
 }
 

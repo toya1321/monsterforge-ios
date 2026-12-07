@@ -71,12 +71,17 @@ final class Monster {
     let weightsFor: ([V3], [Tri]) -> ([SIMD4<UInt16>], [SIMD4<Float>])
     /// projected texture (image-based monsters); nil = palette colours per face
     var texture: TextureAtlas?
+    /// which animation style the skeleton gets (an image monster with two legs walks like a biped)
+    var animKind: BodyType
+    /// short description of the detected limbs (image monsters)
+    var rigSummary: String = ""
 
     init(spec: Spec, quality: Quality, bones: [Bone], prims: [Prim], main: LOD, slot: [Int],
          joints: [SIMD4<UInt16>], weights: [SIMD4<Float>], colors: [V3], emissive: [V3], material: MaterialPreset,
          lods: [LOD], sigma: Float, seconds: Double, slotsFor: @escaping ([V3]) -> [Int],
          weightsFor: @escaping ([V3], [Tri]) -> ([SIMD4<UInt16>], [SIMD4<Float>])) {
         self.spec = spec
+        self.animKind = spec.bodyType
         self.quality = quality
         self.bones = bones
         boneNames = bones.map { $0.name }

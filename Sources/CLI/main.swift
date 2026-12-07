@@ -35,6 +35,8 @@ specs.append(imageSpec(name: "img_rimshine", front: "rimshine_front.png"))
 specs.append(imageSpec(name: "img_underside", front: "pebble_front.png"))
 specs.append(imageSpec(name: "img_ragged", front: "ragged_front.png"))
 specs.append(imageSpec(name: "img_patterns", front: "spotty_front.png"))
+specs.append(imageSpec(name: "img_limbs", front: "limby_front.png"))
+specs.append(imageSpec(name: "img_tentacles", front: "tentacle_front.png"))
 specs.append(imageSpec(name: "img_mochi_noground", front: "mochibun_front.png", params: ["ground": 0]))
 specs.append(imageSpec(name: "img_shaded_raw", front: "emberpup_front.png", params: ["delight": 0]))
 
@@ -42,7 +44,7 @@ var failures = 0
 for spec in specs {
     let t0 = Date()
     let m = buildMonster(spec, quality: quality)
-    let rig = Rig(m.bones, kind: spec.bodyType)
+    let rig = Rig(m.bones, kind: m.animKind)
     let baked = bake(rig, fps: quality.fps)
     do {
         let info = try writeGLB(out.appendingPathComponent("\(spec.name).glb"), m, baked: baked)
@@ -55,6 +57,7 @@ for spec in specs {
             print("ERROR spec round trip failed for \(spec.name)")
             failures += 1
         }
+        if !m.rigSummary.isEmpty { print("  rig \(spec.name) [\(m.animKind.rawValue)]: \(m.rigSummary) bones=\(m.bones.map(\.name).joined(separator: ","))") }
         print(String(format: "%@ %@: %ld verts %ld tris %ld bones %ld clips %.1fs", spec.name, quality.rawValue,
                      info["vertices"]!, info["triangles"]!, info["bones"]!, info["animations"]!,
                      Date().timeIntervalSince(t0)))

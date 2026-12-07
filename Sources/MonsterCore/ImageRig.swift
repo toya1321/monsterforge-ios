@@ -1,0 +1,273 @@
+import Foundation
+import simd
+
+// Auto-rigging for image-based monsters.
+// The front silhouette is thinned to a skeleton; branches that leave the main body become limbs
+// (legs that reach the ground, arms at the sides, ears/horns/tips on top, tentacles below).
+// Each limb gets a bone chain; skin weights come from proxy shapes (body slices + limb cones)
+// through the same SDF-ownership skinning the procedural monsters use.
+
+enum LimbKind: String { case leg, arm, top, tentacle }
+
+struct Limb {
+    var path: [SIMD2<Float>]   // pixel coords, from inside the body to the tip
+    var radius: [Float]        // half-width in pixels along the path
+    var kind: LimbKind
+    var rootIndex: Int         // index in `path` where the limb leaves the body
+    var length: Float { Float(path.count - rootIndex) }
+    var root: SIMD2<Float> { path[rootIndex] }
+    var tip: SIMD2<Float> { path[path.count - 1] }
+}
+
+/// Zhang-Suen thinning: 1-pixel-wide skeleton that keeps the shape's connectivity.
+func thinMask(_ m: [Bool], _ w: Int, _ h: Int) -> [Bool] {
+    var img = m
+    for y in 0..<h { img[y * w] = false; img[y * w + w - 1] = false }
+    for x in 0..<w { img[x] = false; img[(h - 1) * w + x] = false }
+    var changed = true
+    var del = [Int]()
+    while changed {
+        changed = false
+        for step in 0..<2 {
+            del.removeAll(keepingCapacity: true)
+            for y in 1..<(h - 1) {
+                for x in 1..<(w - 1) where img[y * w + x] {
+                    let p2 = img[(y - 1) * w + x], p3 = img[(y - 1) * w + x + 1], p4 = img[y * w + x + 1]
+                    let p5 = img[(y + 1) * w + x + 1], p6 = img[(y + 1) * w + x], p7 = img[(y + 1) * w + x - 1]
+                    let p8 = img[y * w + x - 1], p9 = img[(y - 1) * w + x - 1]
+                    let nbr = [p2, p3, p4, p5, p6, p7, p8, p9]
+                    let b = nbr.filter { $0 }.count
+                    guard b >= 2 && b <= 6 else { continue }
+                    var a = 0
+                    for i in 0..<8 where !nbr[i] && nbr[(i + 1) % 8] { a += 1 }
+                    guard a == 1 else { continue }
+                    if step == 0 {
+                        if p2 && p4 && p6 { continue }
+                        if p4 && p6 && p8 { continue }
+                    } else {
+                        if p2 && p4 && p8 { continue }
+                        if p2 && p6 && p8 { continue }
+                    }
+                    del.append(y * w + x)
+                }
+            }
+            if !del.isEmpty { changed = true }
+            for i in del { img[i] = false }
+        }
+    }
+    return img
+}
+
+/// Finds limbs in the front view. `ground`: legs are recognised by reaching the floor.
+func detectLimbs(_ v: PreparedView) -> (limbs: [Limb], core: SIMD2<Float>, coreR: Float) {
+    let w = v.mask.w, h = v.mask.h
+    let sk = thinMask(v.mask.m, w, h)
+    var best = -1
+    var bestD: Float = -1
+    for i in 0..<(w * h) where sk[i] && v.sdist[i] > bestD { bestD = v.sdist[i]; best = i }
+    guard best >= 0 else { return ([], SIMD2(0, 0), 0) }
+    let C = SIMD2<Float>(Float(best % w), Float(best / w))
+    let Rb = bestD
+    // BFS over the skeleton from the core
+    var parent = [Int](repeating: -2, count: w * h)
+    var q = [best]
+    parent[best] = -1
+    var head = 0
+    var nbCount = [Int](repeating: 0, count: w * h)
+    while head < q.count {
+        let p = q[head]; head += 1
+        let x = p % w, y = p / w
+        for dy in -1...1 { for dx in -1...1 where dx != 0 || dy != 0 {
+            let nx = x + dx, ny = y + dy
+            if nx < 0 || ny < 0 || nx >= w || ny >= h { continue }
+            let n = ny * w + nx
+            guard sk[n] else { continue }
+            nbCount[p] += 1
+            if parent[n] == -2 { parent[n] = p; q.append(n) }
+        } }
+    }
+    let H = v.heightPx
+    func inBody(_ p: Int) -> Bool {
+        let d = SIMD2<Float>(Float(p % w), Float(p / w)) - C
+        return v.sdist[p] > 0.55 * Rb || simd_length(d) < Rb * 1.05
+    }
+    var cands: [Limb] = []
+    for e in q where nbCount[e] == 1 && e != best {
+        var path = [Int]()
+        var c = e
+        while c >= 0 { path.append(c); c = parent[c] }
+        path.reverse()  // core -> tip
+        guard let lastBody = path.lastIndex(where: inBody), lastBody < path.count - 1 else { continue }
+        let limbPx = Array(path[(lastBody + 1)...])
+        let rbar = limbPx.map { max(v.sdist[$0], 1) }.reduce(0, +) / Float(limbPx.count)
+        // reach a little into the body so the first bone starts inside it
+        let into = max(0, lastBody - Int(max(rbar, 2)))
+        let pts = Array(path[into...])
+        let limb = Limb(path: pts.map { SIMD2(Float($0 % w), Float($0 / w)) },
+                        radius: pts.map { max(v.sdist[$0], 1) }, kind: .arm, rootIndex: lastBody - into)
+        guard limb.length >= max(2.2 * rbar, 0.07 * H, 6) else { continue }
+        cands.append(limb)
+    }
+    // longest first; drop branches that mostly retrace an accepted limb (fingers, forked tips)
+    cands.sort { $0.length > $1.length }
+    var used = Set<Int>()
+    var limbs: [Limb] = []
+    for l in cands {
+        let px = l.path[l.rootIndex...].map { Int($0.y) * w + Int($0.x) }
+        let overlap = px.filter { used.contains($0) }.count
+        if Float(overlap) > 0.4 * Float(px.count) { continue }
+        px.forEach { used.insert($0) }
+        limbs.append(l)
+    }
+    // classify
+    let floorY = Float(v.y1)
+    for i in limbs.indices {
+        let r = limbs[i].root, t = limbs[i].tip
+        let nearGround = t.y >= floorY - 0.08 * H
+        if nearGround && r.y > C.y && limbs[i].length < 0.65 * H {
+            limbs[i].kind = .leg
+        } else if r.y < C.y - 0.2 * Rb && t.y < r.y {
+            limbs[i].kind = .top
+        } else if r.y > C.y && t.y > r.y && abs(t.x - r.x) < (t.y - r.y) {
+            limbs[i].kind = .tentacle  // hangs down from the lower body
+        } else {
+            limbs[i].kind = .arm
+        }
+    }
+    let lower = limbs.indices.filter { limbs[$0].kind == .leg || limbs[$0].kind == .tentacle }
+    if lower.count >= 3 {
+        for i in lower { limbs[i].kind = .tentacle }       // many lower limbs: tentacles, not legs
+    } else if lower.filter({ limbs[$0].kind == .leg }).count == 1 {
+        for i in lower { limbs[i].kind = .tentacle }       // a single stump: let it sway
+    }
+    return (limbs, C, Rb)
+}
+
+/// Bones + proxy shapes for an image monster with limbs. Returns nil when no limb was found
+/// (the blob rig is used then).
+struct ImageRigResult {
+    let bones: [Bone]
+    let prims: [Prim]
+    let legged: Bool
+    let summary: String
+}
+
+func buildImageRig(_ v: PreparedView, H: Float, s: Float, cx: Float, by1: Float,
+                   zAt: (Float) -> Float, depthAt: (Float) -> Float) -> ImageRigResult? {
+    let (limbs, C, Rb) = detectLimbs(v)
+    guard !limbs.isEmpty else { return nil }
+    func world(_ p: SIMD2<Float>) -> V3 { V3((p.x - cx) * s, (by1 - p.y) * s, zAt(p.y)) }
+    func at(_ l: Limb, _ f: Float) -> (V3, Float) {
+        // point at fraction f along the limb part (0 = root inside body, 1 = tip)
+        let n = l.path.count - 1
+        let fi = min(max(f, 0), 1) * Float(n)
+        let i0 = Int(fi), i1 = min(i0 + 1, n), k = fi - Float(i0)
+        let p = l.path[i0] * (1 - k) + l.path[i1] * k
+        let r = l.radius[i0] * (1 - k) + l.radius[i1] * k
+        return (world(p), r * s)
+    }
+    let legs = limbs.filter { $0.kind == .leg }
+    let legged = legs.count == 2
+    var bones: [Bone] = []
+    var prims: [Prim] = []
+    func bone(_ name: String, _ a: V3, _ b: V3, _ parent: String?, _ role: String, side: Float = 0,
+              meta: [String: Float] = [:], tag: String = "") {
+        bones.append(Bone(name, a, b, parent, role, side: side, meta: meta, tag: tag))
+    }
+    // body bones + body slice proxies (ellipsoids sized from the silhouette rows)
+    let rows = (v.y0...v.y1)
+    func rowExtent(_ py: Float) -> (Float, Float) {
+        let y = min(max(Int(py.rounded()), v.y0), v.y1)
+        var l = -1, r = -1
+        for x in 0..<v.mask.w where v.mask.m[y * v.mask.w + x] { if l < 0 { l = x }; r = x }
+        return l < 0 ? (cx, cx) : (Float(l), Float(r))
+    }
+    func slice(_ y0w: Float, _ y1w: Float, _ boneName: String) {
+        // world heights -> pixel rows; core body only (exclude limbs by using the core width)
+        let pyA = by1 - y0w / s, pyB = by1 - y1w / s
+        let pyM = (pyA + pyB) / 2
+        let (l, r) = rowExtent(pyM)
+        let half = max(min((r - l) / 2, Rb * 1.3), Rb * 0.4) * s
+        let c = V3(((l + r) / 2 - cx) * s, (y0w + y1w) / 2, zAt(pyM))
+        let ry = max(abs(y1w - y0w) / 2, 0.02 * H) * 1.15
+        prims.append(Prim(.ellipsoid(c: c, r: V3(half, ry, max(depthAt(pyM), 0.02 * H)), rot: nil), bone: boneName, k: 0.02))
+    }
+    _ = rows
+    var bodyFor: (Float) -> String
+    if legged {
+        let hipY = legs.map { world($0.root).y }.reduce(0, +) / 2
+        let y1 = hipY + (H - hipY) * 0.15, y2 = hipY + (H - hipY) * 0.45, y3 = hipY + (H - hipY) * 0.72
+        bone("hips", V3(0, hipY, 0), V3(0, y1, 0), nil, "root")
+        bone("spine", V3(0, y1, 0), V3(0, y2, 0), "hips", "spine")
+        bone("chest", V3(0, y2, 0), V3(0, y3, 0), "spine", "chest")
+        bone("head", V3(0, y3, 0), V3(0, H, 0), "chest", "head")
+        slice(0, y1, "hips"); slice(y1, y2, "spine"); slice(y2, y3, "chest"); slice(y3, H, "head")
+        bodyFor = { y in y < y1 ? "hips" : y < y2 ? "spine" : y < y3 ? "chest" : "head" }
+    } else {
+        bone("root", V3(0, 0, 0), V3(0, 0.15 * H, 0), nil, "root")
+        bone("body", V3(0, 0, 0), V3(0, 0.5 * H, 0), "root", "body")
+        bone("top", V3(0, 0.5 * H, 0), V3(0, H, 0), "body", "top")
+        slice(0, 0.2 * H, "root"); slice(0.2 * H, 0.55 * H, "body"); slice(0.55 * H, H, "top")
+        bodyFor = { y in y < 0.2 * H ? "root" : y < 0.55 * H ? "body" : "top" }
+    }
+    var counts: [LimbKind: Int] = [:]
+    var sideCounts: [String: Int] = [:]
+    let coreX = (C.x - cx) * s
+    for l in limbs {
+        let n = counts[l.kind, default: 0]
+        counts[l.kind] = n + 1
+        let (rootW, _) = at(l, Float(l.rootIndex) / Float(max(l.path.count - 1, 1)))
+        let side: Float = rootW.x >= coreX ? 1 : -1
+        let sf = side > 0 ? "_L" : "_R"
+        let par = bodyFor(rootW.y)
+        let f0 = Float(l.rootIndex) / Float(max(l.path.count - 1, 1))
+        func pt(_ f: Float) -> (V3, Float) { at(l, f0 + (1 - f0) * f) }
+        func cone(_ a: (V3, Float), _ b: (V3, Float), _ boneName: String) {
+            prims.append(Prim(.cone(a: a.0, b: b.0, r1: max(a.1, 0.01 * H), r2: max(b.1, 0.008 * H)), bone: boneName, k: 0.01))
+        }
+        let start = at(l, 0)  // inside the body
+        switch l.kind {
+        case .leg:
+            let knee = pt(0.5)
+            let tip = pt(1)
+            let footH = max(tip.1, 0.03 * H)
+            let ankle = (V3(tip.0.x, max(footH, tip.0.y), tip.0.z), tip.1)
+            let toe = ankle.0 + V3(0, -footH * 0.7, max(tip.1 * 1.6, 0.05 * H))
+            let tag = side > 0 ? "L" : "R"
+            bone("thigh" + sf, start.0, knee.0, par, "leg", side: side, meta: ["index": 0, "count": 2, "pole_z": 1], tag: tag)
+            bone("shin" + sf, knee.0, ankle.0, "thigh" + sf, "leg", side: side, meta: ["index": 1, "count": 2, "pole_z": 1], tag: tag)
+            bone("foot" + sf, ankle.0, toe, "shin" + sf, "foot", side: side)
+            cone(start, knee, "thigh" + sf); cone(knee, ankle, "shin" + sf)
+            cone(ankle, (toe, tip.1 * 0.8), "foot" + sf)
+        case .arm:
+            let key = "arm" + sf
+            let k = sideCounts[key, default: 0]
+            sideCounts[key] = k + 1
+            let nm = k == 0 ? sf : "\(sf)\(k + 1)"
+            let el = pt(0.5), wr = pt(0.85), tip = pt(1)
+            bone("upper_arm" + nm, start.0, el.0, par, "arm", side: side, meta: ["index": 0, "count": 2])
+            bone("forearm" + nm, el.0, wr.0, "upper_arm" + nm, "arm", side: side, meta: ["index": 1, "count": 2])
+            bone("hand" + nm, wr.0, tip.0, "forearm" + nm, "hand", side: side)
+            cone(start, el, "upper_arm" + nm); cone(el, wr, "forearm" + nm); cone(wr, tip, "hand" + nm)
+        case .top, .tentacle:
+            let role = l.kind == .top ? "antenna" : "tentacle"
+            let rbar = l.radius.reduce(0, +) / Float(l.radius.count)
+            let segs = min(max(Int((l.length / max(3 * rbar, 1)).rounded()), 2), 5)
+            var prev = par
+            var a = start
+            for k in 0..<segs {
+                let b = pt(Float(k + 1) / Float(segs))
+                let name = "\(role)\(n)_\(k)"
+                bone(name, a.0, b.0, prev, role, side: side, meta: ["index": Float(k), "count": Float(segs), "chain": Float(n)])
+                cone(a, b, name)
+                prev = name
+                a = b
+            }
+        }
+    }
+    let summary = [LimbKind.leg, .arm, .top, .tentacle].compactMap { k -> String? in
+        guard let c = counts[k], c > 0 else { return nil }
+        return "\(["leg": "脚", "arm": "腕", "top": "頭の突起", "tentacle": "触手"][k.rawValue]!)\(c)"
+    }.joined(separator: " ")
+    return ImageRigResult(bones: bones, prims: prims, legged: legged, summary: summary)
+}

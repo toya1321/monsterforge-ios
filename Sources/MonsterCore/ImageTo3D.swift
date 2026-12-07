@@ -1275,7 +1275,7 @@ func meshImplicit(_ f: (V3) -> Float, lo: V3, hi: V3, h: Float, smoothIters: Int
 enum ImageModelError: Error { case noFrontImage, noSubject }
 
 let IMAGE_PARAM_DEFAULTS: [String: Float] = ["size": 1, "thickness": 1, "roundness": 0.9, "colors": 12, "delight": 1,
-                                              "ground": 1, "smooth": 1]
+                                              "ground": 1, "smooth": 1, "limbs": 1]
 
 func imageSpec(name: String, front: String, side: String? = nil, back: String? = nil,
                params: [String: Float] = [:]) -> Spec {
@@ -1563,22 +1563,41 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             src = l
         }
     }
-    // blob skeleton: root (floor) / body / top, weights by height
-    let bones = [Bone("root", V3(0, 0, 0), V3(0, 0.15 * H, 0), nil, "root"),
+    // skeleton: limbs found in the silhouette get bone chains; otherwise the blob rig
+    // (root / body / top, weights by height)
+    let rigged = (P["limbs"] ?? 1) > 0.5
+        ? buildImageRig(front, H: H, s: s, cx: cx, by1: by1,
+                        zAt: { py in rowZ[min(max(Int(py.rounded()), 0), rowZ.count - 1)] },
+                        depthAt: { py in
+                            let y = min(max(Int(py.rounded()), 0), front.mask.h - 1)
+                            var tmax: Float = 0
+                            for x in 0..<w { tmax = max(tmax, tMap[y * w + x]) }
+                            return tmax * rowK[y] * s
+                        })
+        : nil
+    let bones: [Bone]
+    let weightsFor: ([V3], [Tri]) -> ([SIMD4<UInt16>], [SIMD4<Float>])
+    if let r = rigged {
+        bones = r.bones
+        let names = r.bones.map(\.name), prims = r.prims
+        weightsFor = { vs, fs in skinWeights(vs, fs, prims, boneNames: names, sigma: 0.025 * H, smooth: 4) }
+    } else {
+        bones = [Bone("root", V3(0, 0, 0), V3(0, 0.15 * H, 0), nil, "root"),
                  Bone("body", V3(0, 0, 0), V3(0, 0.5 * H, 0), "root", "body"),
                  Bone("top", V3(0, 0.5 * H, 0), V3(0, H, 0), "body", "top")]
-    let weightsFor: ([V3], [Tri]) -> ([SIMD4<UInt16>], [SIMD4<Float>]) = { vs, _ in
-        var j = [SIMD4<UInt16>](), wts = [SIMD4<Float>]()
-        for v in vs {
-            let u = v.y / H
-            let wr = 1 - smooth01(u / 0.25)
-            let wt = smooth01((u - 0.45) / 0.35)
-            let wb = max(0, 1 - wr - wt)
-            let s = wr + wt + wb
-            j.append(SIMD4(0, 1, 2, 0))
-            wts.append(SIMD4(wr / s, wb / s, wt / s, 0))
+        weightsFor = { vs, _ in
+            var j = [SIMD4<UInt16>](), wts = [SIMD4<Float>]()
+            for v in vs {
+                let u = v.y / H
+                let wr = 1 - smooth01(u / 0.25)
+                let wt = smooth01((u - 0.45) / 0.35)
+                let wb = max(0, 1 - wr - wt)
+                let s = wr + wt + wb
+                j.append(SIMD4(0, 1, 2, 0))
+                wts.append(SIMD4(wr / s, wb / s, wt / s, 0))
+            }
+            return (j, wts)
         }
-        return (j, wts)
     }
     let (jj, ww) = weightsFor(main.verts, main.faces)
     var colors = palette
@@ -1588,6 +1607,10 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                     material: MATERIAL_PRESETS[spec.material] ?? MATERIAL_PRESETS["skin"]!, lods: lodList, sigma: 0,
                     seconds: Date().timeIntervalSince(t0), slotsFor: slotsFor, weightsFor: weightsFor)
     m.texture = texture
+    if let r = rigged {
+        if r.legged { m.animKind = .biped }
+        m.rigSummary = r.summary
+    }
     return m
 }
 

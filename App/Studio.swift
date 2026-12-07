@@ -90,7 +90,7 @@ final class Studio: ObservableObject {
         let q = quality
         Task.detached(priority: .userInitiated) {
             let m = buildMonster(target, quality: q, lods: false)
-            let rig = Rig(m.bones, kind: target.bodyType)
+            let rig = Rig(m.bones, kind: m.animKind)
             let baked = bake(rig, fps: q.fps)
             await MainActor.run {
                 self.monster = m
@@ -100,7 +100,7 @@ final class Studio: ObservableObject {
                 self.generation += 1
                 self.exportURL = nil
                 self.message = String(format: "%@: %ld三角形 / ボーン%ld / %.1f秒", m.spec.name, m.faces.count,
-                                      m.bones.count, m.buildSeconds)
+                                      m.bones.count, m.buildSeconds) + (m.rigSummary.isEmpty ? "" : " (\(m.rigSummary))")
                 self.save(target)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { self.saveThumbnail(target.name) }
             }
@@ -337,7 +337,7 @@ final class Studio: ObservableObject {
         let where_ = dir.deletingLastPathComponent().lastPathComponent + " > " + s.name
         Task.detached(priority: .userInitiated) {
             let m = buildMonster(s, quality: q, lods: withLODs)
-            let rig = Rig(m.bones, kind: s.bodyType)
+            let rig = Rig(m.bones, kind: m.animKind)
             let baked = bake(rig, fps: q.fps)
             let url = dir.appendingPathComponent("\(s.name).glb")
             var msg = ""
