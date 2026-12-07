@@ -757,7 +757,8 @@ func appendages(_ p: Pose, _ u: Float, _ clip: String) {
                          "victory": 1, "joy": 1.2, "anger": 1.2, "sleep": 0.2][clip] ?? 0.6
     // tentacles: a wave travelling from root to tip, stronger toward the tip, each tentacle on
     // its own phase; attacks whip them forward, death/sleep let them droop
-    let whip = ["attack": 1.0, "bite": 0.7, "claw": 1.0, "tackle": 0.8, "anger": 0.6][clip] ?? 0
+    let whipTable: [String: Float] = ["attack": 1.0, "bite": 0.7, "claw": 1.0, "tackle": 0.8, "anger": 0.6]
+    let whip: Float = whipTable[clip] ?? 0
     for (ci, chain) in rig.tentacles.enumerated() {
         let ph = Float(ci) * 2.39
         let n = Float(max(chain.count, 1))
@@ -770,7 +771,7 @@ func appendages(_ p: Pose, _ u: Float, _ clip: String) {
             p.r(name, 0.32 * energy * grow / n * 2 * w, 0, 0.22 * energy * grow / n * 2 * w2)
         }
         if whip > 0 {
-            let hit = Float(env(u, 0.1, 0.35, 0.45, 0.8)) * Float(whip)
+            let hit: Float = env(u, 0.1, 0.35, 0.45, 0.8) * whip
             for (i, name) in chain.enumerated() { p.r(name, -1.4 * hit * (0.5 + Float(i) / n) / n * 2) }
         }
         if clip == "death" || clip == "sleep" { p.chain(chain, 0.6, 0, 0) }  // droop
