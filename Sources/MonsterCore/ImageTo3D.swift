@@ -1477,7 +1477,10 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         // tubes: take their pixels out of the body silhouette
         for st in strokes where !st.plate {
             for (i, p) in st.pts.enumerated() {
-                let rr = st.r[i] * 1.35 + 1
+                // a wide band along the limb (no flaps of silhouette left beside the tube), but
+                // tight at the tip so claws/toes beyond it stay attached to the tube's end
+                let tipZone = i > st.pts.count * 3 / 4
+                let rr = st.r[i] * (tipZone ? 1.02 : 1.35) + (tipZone ? 0.5 : 1)
                 let ya = max(0, Int(p.y - rr)), yb = min(mhh - 1, Int(p.y + rr))
                 let xa = max(0, Int(p.x - rr)), xb = min(mw - 1, Int(p.x + rr))
                 guard ya <= yb, xa <= xb else { continue }  // stroke point outside the picture
@@ -1585,7 +1588,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         let mainId = sizes.indices.max { sizes[$0] < sizes[$1] } ?? 0
         var islandOf = [Int: Int]()   // component -> stroke it belongs to
         for (ci, n) in sizes.enumerated() where ci != mainId {
-            guard n >= 12 else { continue }
+            guard n >= 25 else { continue }
             var anyPx = 0
             for i in 0..<(mw * mhh) where comp[i] == Int32(ci) { anyPx = i; break }
             let q0 = SIMD2(Float(anyPx % mw), Float(anyPx / mw))
