@@ -743,6 +743,39 @@ func deAlias(_ lab: [Int], _ w: Int, _ h: Int, _ pal: [V3], iterations: Int = 3)
         cur = next
         if !changed { break }
     }
+    // whole small regions of an in-between colour (grey patches inside an eye white, between the
+    // white and the black ring) go to the nearer of their two neighbours as well
+    var comp = [Int](repeating: -1, count: w * h)
+    var q = [Int]()
+    for s0 in 0..<(w * h) where comp[s0] < 0 {
+        let L = cur[s0]
+        q.removeAll(keepingCapacity: true); q.append(s0); comp[s0] = s0
+        var nb = [Int: Int](), head = 0
+        while head < q.count {
+            let p = q[head]; head += 1
+            let x = p % w, y = p / w
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let nx = x + dx, ny = y + dy
+                if nx < 0 || ny < 0 || nx >= w || ny >= h { continue }
+                let n2 = ny * w + nx
+                if cur[n2] == L { if comp[n2] < 0 { comp[n2] = s0; q.append(n2) } } else { nb[cur[n2], default: 0] += 1 }
+            }
+        }
+        guard q.count <= max(40, w * h / 400), nb.count >= 2 else { continue }
+        let top = nb.sorted { $0.value > $1.value }.prefix(4).map(\.key)
+        let c = pal[L]
+        var bestD: Float = 0.15, pick = -1
+        for i in 0..<top.count { for j in (i + 1)..<top.count {
+            let a = pal[top[i]], b = pal[top[j]], ab = b - a
+            let len2 = simd_dot(ab, ab)
+            if len2 < 0.04 { continue }
+            let t = simd_dot(c - a, ab) / len2
+            if t < 0.05 || t > 0.95 { continue }
+            let d = simd_length(c - (a + ab * t))
+            if d < bestD { bestD = d; pick = t < 0.5 ? top[i] : top[j] }
+        } }
+        if pick >= 0 { for p in q { cur[p] = pick } }
+    }
     return cur
 }
 
@@ -940,6 +973,31 @@ struct PreparedView {
         let a00 = a[iy * mask.w + ix], a10 = a[iy * mask.w + ix + 1]
         let a01 = a[(iy + 1) * mask.w + ix], a11 = a[(iy + 1) * mask.w + ix + 1]
         return (a00 * (1 - fx) + a10 * fx) * (1 - fy) + (a01 * (1 - fx) + a11 * fx) * fy
+    }
+
+    /// Cubic B-spline sample (C2-smooth): bilinear is only C0, and its kinks at every pixel
+    /// show up as a grainy, faceted surface under toon shading.
+    func bspline(_ a: [Float], _ x: Float, _ y: Float, outside: Float) -> Float {
+        if x < -1 || y < -1 || x > Float(mask.w) || y > Float(mask.h) { return outside }
+        let ix = Int(x.rounded(.down)), iy = Int(y.rounded(.down))
+        let fx = x - Float(ix), fy = y - Float(iy)
+        @inline(__always) func wts(_ t: Float) -> (Float, Float, Float, Float) {
+            let t2 = t * t, t3 = t2 * t
+            return ((1 - t) * (1 - t) * (1 - t) / 6, (3 * t3 - 6 * t2 + 4) / 6, (-3 * t3 + 3 * t2 + 3 * t + 1) / 6, t3 / 6)
+        }
+        let wx = wts(fx), wy = wts(fy)
+        let wxa = [wx.0, wx.1, wx.2, wx.3], wya = [wy.0, wy.1, wy.2, wy.3]
+        var sum: Float = 0
+        for j in 0..<4 {
+            let yy = min(max(iy - 1 + j, 0), mask.h - 1)
+            var row: Float = 0
+            for i in 0..<4 {
+                let xx = min(max(ix - 1 + i, 0), mask.w - 1)
+                row += wxa[i] * a[yy * mask.w + xx]
+            }
+            sum += wya[j] * row
+        }
+        return sum
     }
 
     func color(_ x: Float, _ y: Float) -> V3 {
@@ -1175,10 +1233,13 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             let u = (px - l0) / max(r0 - l0, 1)
             px = l1 + u * (r1 - l1)
         }
-        let t = front.bilinear(tMap, px, py, outside: -1e3)
-        let ry = min(max(Int(py.rounded()), 0), front.mask.h - 1)
-        let k = t > 0 ? rowK[ry] : 1
-        let f = (abs(p.z - rowZ[ry]) - t * k * s) / max(k, 1)
+        let t = front.bspline(tMap, px, py, outside: -1e3)
+        // per-row depth scale/centre, interpolated between rows (nearest-row lookup made ridges)
+        let yc = min(max(py, 0), Float(front.mask.h - 1))
+        let r0 = min(Int(yc), front.mask.h - 1), r1 = min(r0 + 1, front.mask.h - 1), fr = yc - Float(r0)
+        let kRow = rowK[r0] * (1 - fr) + rowK[r1] * fr, zRow = rowZ[r0] * (1 - fr) + rowZ[r1] * fr
+        let k = t > 0 ? kRow : 1
+        let f = (abs(p.z - zRow) - t * k * s) / max(k, 1)
         return ground ? smax(f, -p.y, 0.05 * H) : f  // flat base with a rounded edge
     }
     var maxDepth: Float = 0
