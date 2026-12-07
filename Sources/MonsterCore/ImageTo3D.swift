@@ -1082,8 +1082,20 @@ func inflationMap(_ v: PreparedView, roundness: Float, ground: Bool) -> [Float] 
         for i in 0..<(w * H2) where !region[i] { u[i] = 0 }
     }
     let c = 2 + 2 * clamp01(roundness)
+    // The pixel mask's outline is a staircase; using it directly gives a ridge on the surface at
+    // every pixel row (grainy, stripy toon shading on the sides). Continue u outside the mask as a
+    // signed ramp, blur slightly, and let the zero crossing - the silhouette - become a smooth curve.
+    var ub: Float = 0, nb = 0
+    for y in 1..<(h - 1) { for x in 1..<(w - 1) where v.mask.m[y * w + x] {
+        let i = y * w + x
+        if !v.mask.m[i - 1] || !v.mask.m[i + 1] || !v.mask.m[i - w] || !v.mask.m[i + w] { ub += u[i]; nb += 1 }
+    } }
+    ub = max(nb > 0 ? ub / Float(nb) : 1, 1e-3)
+    var us = [Float](repeating: 0, count: w * h)
+    for i in 0..<(w * h) { us[i] = v.mask.m[i] ? u[i] : v.sdist[i] * ub }
+    for _ in 0..<2 { us = boxBlur(us, w, h, radius: 1) }
     var t = [Float](repeating: 0, count: w * h)
-    for i in 0..<(w * h) { t[i] = v.mask.m[i] ? sqrt(max(0, c * u[i])) : v.sdist[i] }
+    for i in 0..<(w * h) { t[i] = us[i] > 0 ? sqrt(c * us[i]) : us[i] / ub }
     return t
 }
 
