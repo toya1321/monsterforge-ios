@@ -2040,9 +2040,15 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     lap("fair")
     func normalsOf(_ vs: [V3]) -> [V3] {
         vs.map { v in
-            unit(V3(field(v + V3(cell * 0.5, 0, 0)) - field(v - V3(cell * 0.5, 0, 0)),
-                    field(v + V3(0, cell * 0.5, 0)) - field(v - V3(0, cell * 0.5, 0)),
-                    field(v + V3(0, 0, cell * 0.5)) - field(v - V3(0, 0, cell * 0.5))))
+            var g = V3(0, 0, 0)
+            for step: Float in [0.5, 1.5, 4] {  // flat spots in the field: look a bit further
+                g = V3(field(v + V3(cell * step, 0, 0)) - field(v - V3(cell * step, 0, 0)),
+                       field(v + V3(0, cell * step, 0)) - field(v - V3(0, cell * step, 0)),
+                       field(v + V3(0, 0, cell * step)) - field(v - V3(0, 0, cell * step)))
+                if simd_length(g) > 1e-7 && g.x.isFinite && g.y.isFinite && g.z.isFinite { break }
+            }
+            let n = simd_length(g) > 1e-7 ? simd_normalize(g) : V3(0, 1, 0)
+            return n.x.isFinite ? n : V3(0, 1, 0)
         }
     }
     let dn = normalsOf(dv)
