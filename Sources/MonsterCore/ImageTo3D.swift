@@ -839,10 +839,10 @@ func unifyMaterials(_ lab: [Int], _ v: PreparedView, _ pal: [V3], band: Float) -
                 if !mask.m[n2] { continue }
                 let nl = lab[n2]
                 if nl >= 0 && nl < pal.count && lum(pal[nl]) < 0.25 && hsv[nl].s < 0.5 { ink += 1 }
-                if nl == base {
+                if nl >= 0 && nl < pal.count && map[nl] == base && nl != L {
                     toBase += 1
                     // brightness step across the edge, 2 px either side, relative to the tone gap
-                    let gap = abs(lum(pal[L]) - lum(pal[base]))
+                    let gap = abs(lum(pal[L]) - lum(pal[nl]))
                     let xa = min(max(x - 2 * dx, 0), w - 1), ya = min(max(y - 2 * dy, 0), h - 1)
                     let xb = min(max(nx + 2 * dx, 0), w - 1), yb = min(max(ny + 2 * dy, 0), h - 1)
                     let d = abs(lum(blurred(ya * w + xa)) - lum(blurred(yb * w + xb)))
