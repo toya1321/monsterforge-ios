@@ -779,6 +779,29 @@ func deAlias(_ lab: [Int], _ w: Int, _ h: Int, _ pal: [V3], iterations: Int = 3)
     return cur
 }
 
+/// Painted light/shadow leaves several tones of one material (light, mid, dark blue). Tones whose
+/// hue and saturation match and that differ only in brightness become one colour - the tone with
+/// the largest area. Colours of a different hue or saturation (belly, spots, eyes, mouth) stay.
+func unifyMaterials(_ lab: [Int], _ mask: Mask, _ pal: [V3]) -> [Int] {
+    var area = [Int](repeating: 0, count: pal.count)
+    for i in 0..<lab.count where mask.m[i] && lab[i] >= 0 && lab[i] < pal.count { area[lab[i]] += 1 }
+    let hsv = pal.map(hsvOf)
+    func same(_ a: Int, _ b: Int) -> Bool {
+        let A = hsv[a], B = hsv[b]
+        guard A.s > 0.25, B.s > 0.25, A.v > 0.2, B.v > 0.2 else { return false }
+        let dh = min(abs(A.h - B.h), 1 - abs(A.h - B.h))
+        return dh < 0.04 && abs(A.s - B.s) < 0.2
+    }
+    var map = Array(0..<pal.count)
+    let order = (0..<pal.count).sorted { area[$0] > area[$1] }
+    var done = [Bool](repeating: false, count: pal.count)
+    for a in order where !done[a] && area[a] > 0 {
+        done[a] = true
+        for b in order where !done[b] && same(a, b) { map[b] = a; done[b] = true }
+    }
+    return lab.map { $0 >= 0 && $0 < pal.count ? map[$0] : $0 }
+}
+
 func cleanLabels(_ v: PreparedView, _ pal: [V3], remap: [Int]? = nil, delight: Bool = false) -> [Int] {
     let w = v.mask.w, h = v.mask.h
     let lineW = max(1, Int((v.heightPx / 90).rounded()))
@@ -797,6 +820,7 @@ func cleanLabels(_ v: PreparedView, _ pal: [V3], remap: [Int]? = nil, delight: B
     // thin face lines (mouth, brows, closed eyes) are drawn features, not shading: put them back
     for (p, l) in strokes { lab[p] = l }
     lab = deAlias(lab, w, h, pal)
+    if delight { lab = unifyMaterials(lab, v.mask, pal) }
     // outside the silhouette: nearest inside label (BFS), so rim texels never show background
     // the silhouette rim band still carries anti-aliased outline colours: refill it from inside too
     let band = Float(2 * lineW + 1)
