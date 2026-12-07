@@ -1453,6 +1453,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         strokes.append((k, pts, r, 0, k == "wing"))
     }
     var plateRegions: [Int: [Float]] = [:]   // stroke index -> signed distance map of its wing region
+    var islandOwner = [Int](repeating: -1, count: front.mask.w * front.mask.h)  // pixel -> drawn part
     if !strokes.isEmpty {
         // depth layers: 0, +1, -1, +2, ... chosen so tubes that come close never share one
         let order = strokes.indices.filter { !strokes[$0].plate }.sorted { strokes[$0].pts[0].x < strokes[$1].pts[0].x }
@@ -1488,34 +1489,67 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                 }
             }
         }
-        // wings: pixels nearer to a wing stroke than to the body core and to any tube
+        // wings: the membrane is whatever part of the picture is reached from the wing stroke
+        // before it is reached from the body (geodesic, inside the silhouette). The body seed is
+        // the area between where the drawn parts attach (convex hull of their roots) plus the
+        // thickest point; a plain "thick = body" test fails because a membrane is thick too.
         let wingIdx = strokes.indices.filter { strokes[$0].plate }
         if !wingIdx.isEmpty {
-            let coreM = (0..<(mw * mhh)).map { front.sdist[$0] >= 0.45 * core }
-            let dCore = edt(coreM.map { !$0 }, mw, mhh)   // distance to the body core
-            func dPoly(_ q: SIMD2<Float>, _ pts: [SIMD2<Float>]) -> Float {
-                var best = Float.infinity
-                var i = 0
-                while i < pts.count - 1 {
-                    let a = pts[i], b = pts[min(i + 3, pts.count - 1)], ab = b - a
-                    let t = min(max(simd_dot(q - a, ab) / max(simd_dot(ab, ab), 1e-6), 0), 1)
-                    best = min(best, simd_distance(q, a + ab * t))
-                    i += 3
-                }
-                return best
+            var owner = [Int](repeating: -2, count: mw * mhh)   // -2 unvisited, -1 body, else stroke
+            var q = [Int]()
+            func seed(_ i: Int, _ who: Int) {
+                guard i >= 0, i < mw * mhh, m2.m[i], owner[i] == -2 else { return }
+                owner[i] = who; q.append(i)
             }
-            var owner = [Int](repeating: -1, count: mw * mhh)
-            for y in 0..<mhh {
-                for x in 0..<mw where m2.m[y * mw + x] && !coreM[y * mw + x] {
-                    let q = SIMD2(Float(x), Float(y))
-                    // tubes already took their own band of pixels; the rest goes to the body core or
-                    // to the nearest wing (a membrane can be far from its leading-edge stroke)
-                    var best = dCore[y * mw + x], who = -1
-                    for wi in wingIdx {
-                        let d = dPoly(q, strokes[wi].pts)
-                        if d < best { best = d; who = wi }
+            // body seed: hull of the stroke roots, segments between them, and the thickest point
+            var roots = strokes.map { $0.pts[0] }
+            if let mx = front.sdist.indices.max(by: { front.sdist[$0] < front.sdist[$1] }) {
+                roots.append(SIMD2(Float(mx % mw), Float(mx / mw)))
+            }
+            let hull: [SIMD2<Float>] = {
+                let ps = roots.sorted { $0.x == $1.x ? $0.y < $1.y : $0.x < $1.x }
+                func cross(_ o: SIMD2<Float>, _ a: SIMD2<Float>, _ b: SIMD2<Float>) -> Float {
+                    (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+                }
+                var lower: [SIMD2<Float>] = [], upper: [SIMD2<Float>] = []
+                for p in ps { while lower.count >= 2 && cross(lower[lower.count - 2], lower[lower.count - 1], p) <= 0 { lower.removeLast() }; lower.append(p) }
+                for p in ps.reversed() { while upper.count >= 2 && cross(upper[upper.count - 2], upper[upper.count - 1], p) <= 0 { upper.removeLast() }; upper.append(p) }
+                return Array(lower.dropLast()) + Array(upper.dropLast())
+            }()
+            func inHull(_ p: SIMD2<Float>) -> Bool {
+                guard hull.count >= 3 else { return false }
+                for i in 0..<hull.count {
+                    let a = hull[i], b = hull[(i + 1) % hull.count]
+                    if (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x) < 0 { return false }
+                }
+                return true
+            }
+            for y in 0..<mhh { for x in 0..<mw where inHull(SIMD2(Float(x), Float(y))) { seed(y * mw + x, -1) } }
+            for i in 0..<roots.count {
+                for j in (i + 1)..<roots.count {
+                    let a = roots[i], b = roots[j], n = Int(simd_distance(a, b)) + 1
+                    for k in 0...n {
+                        let p = a + (b - a) * (Float(k) / Float(n))
+                        seed(Int(p.y.rounded()) * mw + Int(p.x.rounded()), -1)
                     }
-                    if who >= 0 { owner[y * mw + x] = who }
+                }
+            }
+            // wing seeds: the stroke beyond its root part
+            for wi in wingIdx {
+                let pts = strokes[wi].pts
+                for p in pts[(pts.count / 6)...] {
+                    let x = Int(p.x.rounded()), y = Int(p.y.rounded())
+                    if x >= 0, y >= 0, x < mw, y < mhh { owner[y * mw + x] = -2; seed(y * mw + x, wi) }
+                }
+            }
+            var head = 0
+            while head < q.count {
+                let p = q[head]; head += 1
+                let x = p % mw, y = p / mw
+                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let nx = x + dx, ny = y + dy
+                    if nx < 0 || ny < 0 || nx >= mw || ny >= mhh { continue }
+                    seed(ny * mw + nx, owner[p])
                 }
             }
             for wi in wingIdx {
@@ -1527,7 +1561,45 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                 plateRegions[wi] = (0..<(mw * mhh)).map { reg.m[$0] ? din[$0] - 0.5 : -(dout[$0] - 0.5) }
             }
         }
-        m2 = largestBlob(m2)
+        // what is left: the main body plus islands cut off by the tubes (claws, toes, fingers wider
+        // than the tube). Islands stay in the model and move with the nearest drawn part.
+        var comp = [Int32](repeating: -1, count: mw * mhh)
+        var sizes: [Int] = []
+        var cq = [Int]()
+        for s0 in 0..<(mw * mhh) where m2.m[s0] && comp[s0] < 0 {
+            let id = Int32(sizes.count)
+            cq.removeAll(keepingCapacity: true); cq.append(s0); comp[s0] = id
+            var head = 0
+            while head < cq.count {
+                let p = cq[head]; head += 1
+                let x = p % mw, y = p / mw
+                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let nx = x + dx, ny = y + dy
+                    if nx < 0 || ny < 0 || nx >= mw || ny >= mhh { continue }
+                    let n = ny * mw + nx
+                    if m2.m[n] && comp[n] < 0 { comp[n] = id; cq.append(n) }
+                }
+            }
+            sizes.append(cq.count)
+        }
+        let mainId = sizes.indices.max { sizes[$0] < sizes[$1] } ?? 0
+        var islandOf = [Int: Int]()   // component -> stroke it belongs to
+        for (ci, n) in sizes.enumerated() where ci != mainId {
+            guard n >= 12 else { continue }
+            var anyPx = 0
+            for i in 0..<(mw * mhh) where comp[i] == Int32(ci) { anyPx = i; break }
+            let q0 = SIMD2(Float(anyPx % mw), Float(anyPx / mw))
+            var best = Float.infinity, who = -1
+            for (si, st) in strokes.enumerated() {
+                for p in st.pts { let d = simd_distance(p, q0); if d < best { best = d; who = si } }
+            }
+            if who >= 0 { islandOf[ci] = who }
+        }
+        for i in 0..<(mw * mhh) where m2.m[i] {
+            let c = Int(comp[i])
+            if c != mainId && islandOf[c] == nil { m2.m[i] = false }   // specks
+            if c != mainId, let si = islandOf[c] { islandOwner[i] = si }
+        }
         if m2.count > front.mask.count / 8 {
             inflV = PreparedView(img: front.img, mask: m2)
             groundBody = ground && Float(inflV.y1) >= Float(front.y1) - 0.04 * front.heightPx
@@ -1677,6 +1749,22 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     }
     func partAt(_ p: V3) -> (si: Int, u: Float) {
         var best = bodyField(p), who = -1, u: Float = 0
+        do {  // body islands (claws, toes) belong to the part they were cut from
+            let (px, py) = toPix(p)
+            let ix = min(max(Int(px.rounded()), 0), w - 1), iy = min(max(Int(py.rounded()), 0), front.mask.h - 1)
+            let si = islandOwner[iy * w + ix]
+            if si >= 0 {
+                who = si
+                let pts = strokes[si].pts, q = SIMD2(px, py)
+                var bd = Float.infinity
+                for i in 0..<(pts.count - 1) {
+                    let a = pts[i], b = pts[i + 1], ab = b - a
+                    let t = min(max(simd_dot(q - a, ab) / max(simd_dot(ab, ab), 1e-6), 0), 1)
+                    let dd = simd_distance(q, a + ab * t)
+                    if dd < bd { bd = dd; u = (Float(i) + t) / Float(pts.count - 1) }
+                }
+            }
+        }
         for (ti, tb) in tubes.enumerated() {
             let d = tb.dist(p)
             if d < best - 1e-5 {
