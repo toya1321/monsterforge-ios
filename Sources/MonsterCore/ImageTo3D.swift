@@ -254,7 +254,7 @@ func modeFilter(_ lab: [Int], _ w: Int, _ h: Int, radius r: Int, iterations: Int
 
 /// Removes thin dark strokes (line art) while keeping dark blobs such as pupils:
 /// morphological opening of the dark-label mask, then refill from neighbouring colours.
-func removeLineArt(_ lab: [Int], _ w: Int, _ h: Int, _ pal: [V3], width r: Int) -> [Int] {
+func removeLineArt(_ lab: [Int], _ w: Int, _ h: Int, _ pal: [V3], width r: Int, insideDist: [Float]? = nil) -> [Int] {
     let lum = pal.map { 0.3 * $0.x + 0.59 * $0.y + 0.11 * $0.z }
     let dark = lab.map { lum[$0] < 0.28 }
     func morph(_ m: [Bool], erode: Bool) -> [Bool] {
@@ -276,7 +276,32 @@ func removeLineArt(_ lab: [Int], _ w: Int, _ h: Int, _ pal: [V3], width r: Int) 
     let opened = morph(morph(dark, erode: true), erode: false)
     var out = lab
     var unknown = 0
-    for i in 0..<(w * h) where dark[i] && !opened[i] { out[i] = -1; unknown += 1 }
+    var thin = (0..<(w * h)).map { dark[$0] && !opened[$0] }
+    if let dist = insideDist {
+        // keep interior strokes (mouth, eyebrows): only strokes connected to the outline band are removed
+        var keep = [Bool](repeating: false, count: w * h)
+        var seen = [Bool](repeating: false, count: w * h)
+        var q = [Int]()
+        for s0 in 0..<(w * h) where thin[s0] && !seen[s0] {
+            q.removeAll(keepingCapacity: true)
+            q.append(s0); seen[s0] = true
+            var touches = false, head = 0
+            while head < q.count {
+                let p = q[head]; head += 1
+                if dist[p] < Float(2 * r + 2) { touches = true }
+                let x = p % w, y = p / w
+                for dy in -1...1 { for dx in -1...1 {
+                    let nx = x + dx, ny = y + dy
+                    if nx < 0 || ny < 0 || nx >= w || ny >= h { continue }
+                    let n2 = ny * w + nx
+                    if thin[n2] && !seen[n2] { seen[n2] = true; q.append(n2) }
+                } }
+            }
+            if !touches { for p in q { keep[p] = true } }
+        }
+        for i in 0..<(w * h) where keep[i] { thin[i] = false }
+    }
+    for i in 0..<(w * h) where thin[i] { out[i] = -1; unknown += 1 }
     var guardIter = 0
     while unknown > 0 && guardIter < 2 * r + 12 {
         guardIter += 1
@@ -306,8 +331,23 @@ func cleanLabels(_ v: PreparedView, _ pal: [V3]) -> [Int] {
     let w = v.mask.w, h = v.mask.h
     let lineW = max(1, Int((v.heightPx / 90).rounded()))
     var lab = labelMap(v.img, pal)
-    lab = removeLineArt(lab, w, h, pal, width: lineW)
-    return modeFilter(lab, w, h, radius: 1, iterations: 2, k: pal.count)
+    lab = removeLineArt(lab, w, h, pal, width: lineW, insideDist: v.sdist)
+    lab = modeFilter(lab, w, h, radius: 1, iterations: 2, k: pal.count)
+    // outside the silhouette: nearest inside label (BFS), so rim texels never show background
+    var out = (0..<(w * h)).map { v.mask.m[$0] ? lab[$0] : -1 }
+    var q = (0..<(w * h)).filter { out[$0] >= 0 }
+    var head = 0
+    while head < q.count {
+        let p = q[head]; head += 1
+        let x = p % w, y = p / w
+        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let nx = x + dx, ny = y + dy
+            if nx < 0 || ny < 0 || nx >= w || ny >= h { continue }
+            let n2 = ny * w + nx
+            if out[n2] < 0 { out[n2] = out[p]; q.append(n2) }
+        }
+    }
+    return out.map { max($0, 0) }
 }
 
 /// Back of a monster drawn only from the front: keep colour regions that reach the outline
