@@ -871,12 +871,17 @@ func inflationMap(_ v: PreparedView, roundness: Float, ground: Bool) -> [Float] 
             for y in (lowest + 1)...min(H2 - 1, lowest + len) { region[y * w + x] = true }
         }
     }
-    let u = poissonInflate(region, w, H2)
+    var u = poissonInflate(region, w, H2)
+    // smooth u inside the region only (u = 0 outside is the boundary condition), then take the
+    // square root: this keeps the round, vertical-tangent profile at the outline (no crease)
+    let r = max(1, Int(v.heightPx / 70))
+    for _ in 0..<2 {
+        u = boxBlur(u, w, H2, radius: r)
+        for i in 0..<(w * H2) where !region[i] { u[i] = 0 }
+    }
     let c = 2 + 2 * clamp01(roundness)
     var t = [Float](repeating: 0, count: w * h)
     for i in 0..<(w * h) { t[i] = v.mask.m[i] ? sqrt(max(0, c * u[i])) : v.sdist[i] }
-    let r = max(1, Int(v.heightPx / 70))
-    for _ in 0..<3 { t = boxBlur(t, w, h, radius: r) }
     return t
 }
 
@@ -993,9 +998,10 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     }
     var maxDepth: Float = 0
     for y in 0..<front.mask.h { for x in 0..<w { maxDepth = max(maxDepth, tMap[y * w + x] * rowK[y] * s + abs(rowZ[y])) } }
-    let lo = V3((Float(front.x0) - cx - 3) * s, -3 * s, -maxDepth - 4 * s)
-    let hi = V3((Float(front.x1) - cx + 3) * s, H + 3 * s, maxDepth + 4 * s)
     let cell = max(H / Float(quality.res + 40), s * 0.6)
+    let pad = 4 * cell + 4 * s  // the surface must never touch the grid border (would leave holes)
+    let lo = V3((Float(front.x0) - cx) * s - pad, -pad, -maxDepth - pad)
+    let hi = V3((Float(front.x1) - cx) * s + pad, H + pad, maxDepth + pad)
     let mesh = meshImplicit(field, lo: lo, hi: hi, h: cell, smoothIters: 6)
 
     // colours: flat palette regions. Front view for the front half; the (mirrored) back view

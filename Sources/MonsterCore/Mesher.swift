@@ -114,9 +114,8 @@ func compact(_ v: [V3], _ f: [Tri]) -> ([V3], [Tri]) {
     var keep: [Tri] = []
     keep.reserveCapacity(f.count)
     for t in f {
+        // only index-degenerate faces are dropped; zero-area faces are kept so no holes open up
         if t.x == t.y || t.y == t.z || t.x == t.z { continue }
-        let a = v[Int(t.x)], b = v[Int(t.y)], c = v[Int(t.z)]
-        if simd_length(simd_cross(b - a, c - a)) <= 1e-12 { continue }
         keep.append(t)
     }
     var remap = [Int32](repeating: -1, count: v.count)
