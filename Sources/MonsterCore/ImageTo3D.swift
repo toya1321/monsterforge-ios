@@ -376,16 +376,18 @@ func shadingRemap(_ views: [PreparedView], _ pal: [V3]) -> [Int] {
             }
         }
     }
-    // representative = brightness-median member (weighted by pixel count): the "lit-neutral" albedo
+    // representative = middle-brightness member: the "lit-neutral" albedo
     var remap = Array(0..<k)
     var groups = [Int: [Int]]()
     for i in 0..<k { groups[find(i), default: []].append(i) }
     for (_, members) in groups where members.count > 1 {
-        let sorted = members.sorted { hsv[$0].v < hsv[$1].v }
-        let total = sorted.reduce(0) { $0 + count[$1] }
-        var acc = 0
-        var rep = sorted[0]
-        for m in sorted { acc += count[m]; if acc * 2 >= total { rep = m; break } }
+        // middle tone by brightness rank (shadow < base < light), ignoring tiny anti-aliasing members,
+        // so a large shadow area does not become the body colour
+        let total = members.reduce(0) { $0 + count[$1] }
+        var main = members.filter { count[$0] * 50 >= total }
+        if main.isEmpty { main = members }
+        let sorted = main.sorted { hsv[$0].v < hsv[$1].v }
+        let rep = sorted[(sorted.count - 1) / 2 + (sorted.count % 2 == 0 ? 1 : 0)]
         for m in members { remap[m] = rep }
     }
     return remap
