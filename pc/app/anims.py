@@ -309,7 +309,9 @@ def base_pose(skel, kind):
             if b["name"] in ("LeftUpperArm", "RightUpperArm"):
                 s = 1 if b["name"].startswith("Left") else -1
                 d = b["tail"] - b["head"]
-                B[i] = qbetween(d, np.array([0.3 * s, -1, 0.04]))
+                d = d / (np.linalg.norm(d) + 1e-12)
+                if d[1] > -0.45:      # T-pose-like arm: lower it; an arm already pointing down keeps the drawn pose
+                    B[i] = qbetween(d, np.array([0.3 * s, -1, 0.04]))
     return B
 
 

@@ -1,0 +1,204 @@
+"""Legs hidden under a skirt: the pictures never show them, so the generator guesses (badly).
+Remove the guessed legs that no picture can see and build clean legs with bare feet and toes in the skin colour."""
+import numpy as np
+from . import glb
+
+
+def _srgb_to_linear(c):
+    c = np.asarray(c, float)
+    return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+
+
+# ---------------------------------------------------------------- mesh building blocks
+def _tube(path, radii, ring=20):
+    """swept circle along a polyline -> (V, N, F)"""
+    path = np.asarray(path, float); radii = np.asarray(radii, float)
+    T = np.gradient(path, axis=0); T /= np.linalg.norm(T, axis=1, keepdims=True) + 1e-12
+    ref = np.array([0, 0, 1.0])
+    V = []; N = []
+    for p, t, r in zip(path, T, radii):
+        a = np.cross(t, ref)
+        if np.linalg.norm(a) < 1e-3:
+            a = np.cross(t, [1, 0, 0])
+        a /= np.linalg.norm(a); b = np.cross(t, a)
+        ang = np.linspace(0, 2 * np.pi, ring, endpoint=False)
+        n = np.cos(ang)[:, None] * a + np.sin(ang)[:, None] * b
+        V.append(p + r * n); N.append(n)
+    V = np.concatenate(V); N = np.concatenate(N)
+    F = []
+    for i in range(len(path) - 1):
+        for k in range(ring):
+            a, b = i * ring + k, i * ring + (k + 1) % ring
+            c, d = a + ring, b + ring
+            F += [[a, c, b], [b, c, d]]
+    # caps
+    for end, sign in ((0, -1), (len(path) - 1, 1)):
+        ci = len(V); V = np.vstack([V, path[end]]); N = np.vstack([N, T[end] * sign])
+        for k in range(ring):
+            a, b = end * ring + k, end * ring + (k + 1) % ring
+            F.append([ci, b, a] if sign < 0 else [ci, a, b])
+    return V, N, np.array(F)
+
+
+def _ellipsoid(c, axes, radii, nu=24, nv=14):
+    """axes: 3x3 rows = unit directions; radii along them"""
+    u = np.linspace(0, 2 * np.pi, nu, endpoint=False); v = np.linspace(0, np.pi, nv)
+    uu, vv = np.meshgrid(u, v)
+    s = np.stack([np.sin(vv) * np.cos(uu), np.sin(vv) * np.sin(uu), np.cos(vv)], -1).reshape(-1, 3)
+    A = np.asarray(axes, float); R = np.asarray(radii, float)
+    V = c + (s * R) @ A
+    Nl = s / R; N = Nl @ A; N /= np.linalg.norm(N, axis=1, keepdims=True) + 1e-12
+    F = []
+    for i in range(nv - 1):
+        for k in range(nu):
+            a, b = i * nu + k, i * nu + (k + 1) % nu
+            F += [[a, b, a + nu], [b, b + nu, a + nu]]
+    F = np.array(F)
+    # make the winding point outwards
+    tri = V[F]; fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    flip = np.einsum("ij,ij->i", fn, tri.mean(1) - c) < 0
+    F[flip] = F[flip][:, ::-1]
+    return V, N, F
+
+
+def _merge(parts):
+    V = []; N = []; F = []; o = 0
+    for v, n, f in parts:
+        V.append(v); N.append(n); F.append(f + o); o += len(v)
+    return np.concatenate(V), np.concatenate(N), np.concatenate(F)
+
+
+def _loft(sections):
+    """sections: list of rings (k,3) with the same k -> closed tube surface with end caps"""
+    R = np.asarray(sections, float); n, k, _ = R.shape
+    V = R.reshape(-1, 3); F = []
+    for i in range(n - 1):
+        for a in range(k):
+            b = (a + 1) % k
+            F += [[i * k + a, (i + 1) * k + a, i * k + b], [i * k + b, (i + 1) * k + a, (i + 1) * k + b]]
+    c0 = len(V); V = np.vstack([V, R[0].mean(0), R[-1].mean(0)])
+    for a in range(k):
+        b = (a + 1) % k
+        F += [[c0, a, b], [c0 + 1, (n - 1) * k + b, (n - 1) * k + a]]
+    F = np.array(F)
+    # orient outwards (by the centroid of each ring) and compute smooth normals
+    tri = V[F]; fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    if np.einsum("ij,ij->", fn, tri.mean(1) - V.mean(0)) < 0:
+        F = F[:, ::-1]; fn = -fn
+    N = np.zeros_like(V); np.add.at(N, F[:, 0], fn); np.add.at(N, F[:, 1], fn); np.add.at(N, F[:, 2], fn)
+    N /= np.linalg.norm(N, axis=1, keepdims=True) + 1e-12
+    return V, N, F
+
+
+def build_leg(hip, knee, ankle, toe, side):
+    """one bare leg from the hip joint to the toe tips (side = +1 left / -1 right, creature faces +Z)"""
+    hip, knee, ankle, toe = (np.asarray(x, float) for x in (hip, knee, ankle, toe))
+    L = np.linalg.norm(knee - hip) + np.linalg.norm(ankle - knee)
+    f = toe - ankle; f[1] = 0
+    if np.linalg.norm(f) < 1e-6:
+        f = np.array([0, 0, 1.0])
+    f /= np.linalg.norm(f); up = np.array([0, 1.0, 0]); lat = np.cross(up, f)   # lat = the creature's left
+    inner = -lat * side                                                          # toward the body centre
+    Lf = 0.34 * L
+    ground = 0.0
+    # ---- leg: thigh, knee, calf, ankle (radius profile as a fraction of the leg length)
+    prof_t = [0.0, 0.2, 0.45, 0.52, 0.66, 0.85, 1.0, 1.12]
+    prof_r = [0.105, 0.088, 0.058, 0.056, 0.062, 0.044, 0.038, 0.05]
+    pts = []; rad = []
+    for t in np.linspace(0, 1.0, 30):
+        if t <= 0.5:
+            p = hip + (knee - hip) * (t / 0.5)
+        else:
+            p = knee + (ankle - knee) * ((t - 0.5) / 0.5)
+        pts.append(p); rad.append(np.interp(t, prof_t, prof_r) * L)
+    # continue straight down into the foot so the ankle always meets the instep
+    end_y = ground + 0.12 * Lf
+    if ankle[1] > end_y:
+        for t in np.linspace(0, 1, 6)[1:]:
+            q = ankle.copy(); q[1] = ankle[1] + (end_y - ankle[1]) * t
+            pts.append(q); rad.append((0.038 + 0.012 * t) * L)
+    hscale = max(1.0, (ankle[1] * 0.9) / (0.27 * Lf))
+    parts = [_tube(pts, rad, 24)]
+    # ---- foot: lofted sole from heel to the ball, flat underneath
+    heel = np.array([ankle[0], ground, ankle[2]]) - f * 0.2 * Lf
+    st = np.linspace(0, 0.76, 22)
+    wid = np.interp(st, [0, 0.08, 0.3, 0.55, 0.7, 0.76], [0.10, 0.25, 0.27, 0.36, 0.39, 0.37])
+    top = np.interp(st, [0, 0.06, 0.2, 0.4, 0.6, 0.76], [0.08, 0.2, 0.27, 0.22, 0.12, 0.09])
+    top = top * np.interp(st, [0, 0.2, 0.5, 0.76], [hscale, hscale, 1 + (hscale - 1) * 0.4, 1.0])
+    shift = np.interp(st, [0, 0.5, 0.76], [0.0, 0.02, 0.04])           # ball widens toward the big toe
+    ang = np.linspace(0, 2 * np.pi, 28, endpoint=False)
+    rings = []
+    for s_, w, h, sh in zip(st, wid, top, shift):
+        c = heel + f * s_ * Lf + inner * sh * Lf
+        x = np.cos(ang); y = np.sin(ang)
+        yy = np.where(y > 0, y * h, y * 0.03) * Lf + 0.03 * Lf          # flat sole
+        xx = x * w * 0.5 * Lf * np.where(y > 0, 1.0, 1.0)
+        rings.append(c + xx[:, None] * lat + yy[:, None] * up)
+    parts.append(_loft(rings))
+    # ---- toes: big toe on the inner side, then four smaller ones curving back
+    ball = heel + f * 0.66 * Lf
+    spec = [(0.075, 0.24, 0.14), (0.05, 0.2, 0.055), (0.046, 0.18, -0.02), (0.042, 0.155, -0.085), (0.038, 0.125, -0.145)]
+    for r, ln, off in spec:
+        r *= Lf; ln *= Lf
+        base = ball + inner * off * Lf + up * (r + 0.01 * Lf)
+        tip = base + f * ln - up * 0.25 * r
+        tp = [base + (tip - base) * t for t in np.linspace(0, 1, 8)]
+        tr = [r * min(1.0, np.sqrt(max(1e-4, (1 - t) * 3))) * (1.0 if t < 0.8 else 0.9) for t in np.linspace(0, 1, 8)]
+        tr[-1] = r * 0.35
+        parts.append(_tube(tp, tr, 14))
+    return _merge(parts)
+
+
+# ---------------------------------------------------------------- hidden-part removal
+def _visible_faces(cent, H, res=320):
+    """face centroids seen from front / back / left / right (orthographic, nearest-point depth test)"""
+    lo = cent.min(0); hi = cent.max(0); cs = (hi - lo).max() / res
+    vis = np.zeros(len(cent), bool)
+    for axis, sign in ((2, 1), (2, -1), (0, 1), (0, -1)):
+        u = 0 if axis == 2 else 2
+        i = ((cent[:, u] - lo[u]) / cs).astype(int); j = ((cent[:, 1] - lo[1]) / cs).astype(int)
+        key = j * (res + 2) + i; d = cent[:, axis] * sign
+        best = np.full(key.max() + 1, -np.inf); np.maximum.at(best, key, d)
+        vis |= d >= best[key] - 0.015 * H
+    return vis
+
+
+def _dist_to_polyline(P, pts):
+    d = np.full(len(P), np.inf)
+    for a, b in zip(pts[:-1], pts[1:]):
+        ab = b - a; t = np.clip(((P - a) @ ab) / max(ab @ ab, 1e-12), 0, 1)
+        d = np.minimum(d, np.linalg.norm(P - (a + t[:, None] * ab), axis=1))
+    return d
+
+
+def replace_hidden_legs(model, markers, skin_srgb, log=print):
+    M = {k: np.asarray(v, float) for k, v in markers.items()}
+    allP = model.all_pos; H = allP[:, 1].max() - allP[:, 1].min()
+    hip_y = M["hips"][1]
+    L = np.linalg.norm(M["knee_L"] - M["upleg_L"]) + np.linalg.norm(M["ankle_L"] - M["knee_L"])
+    # 1. remove generated leg pieces that no picture can see
+    removed = 0
+    cents = [p.pos[p.idx.reshape(-1, 3)].mean(1) for p in model.prims]
+    vis = _visible_faces(np.concatenate(cents), H)
+    off = 0
+    for p, c in zip(model.prims, cents):
+        v = vis[off:off + len(c)]; off += len(c)
+        near = np.zeros(len(c), bool)
+        for s in ("L", "R"):
+            pts = [M["upleg_" + s], M["knee_" + s], M["ankle_" + s], M["toe_" + s]]
+            near |= _dist_to_polyline(c, pts) < 0.2 * L
+        kill = near & ~v & (c[:, 1] < hip_y - 0.03 * H)
+        if kill.any():
+            F = p.idx.reshape(-1, 3)[~kill]
+            p.idx = F.reshape(-1).astype(np.uint32); removed += int(kill.sum())
+    # 2. new legs
+    lin = _srgb_to_linear(skin_srgb)
+    model.materials.append({"name": "legs_skin", "pbrMetallicRoughness": {"baseColorFactor": [*map(float, lin), 1.0],
+                                                                          "metallicFactor": 0.0, "roughnessFactor": 0.65}})
+    mi = len(model.materials) - 1
+    for s, side in (("L", 1), ("R", -1)):
+        V, N, F = build_leg(M["upleg_" + s] + [0, 0.02 * H, 0], M["knee_" + s], M["ankle_" + s], M["toe_" + s], side)
+        pr = glb.Prim(); pr.pos = V; pr.nrm = N; pr.idx = F.reshape(-1).astype(np.uint32); pr.material = mi
+        model.prims.append(pr)
+    log(f"スカートの中の足を作り直しました(見えない部分 {removed} 面を削除、素足+指先まで)")
+    return model

@@ -104,7 +104,7 @@ a.dl{display:block;text-align:center;text-decoration:none}
       <h2><span class="n">2</span>体の設定と関節</h2>
       <label class="row"><span>体のタイプ</span><select id="kind2"></select></label>
       <div class="checks"><label><input type="checkbox" id="wings2">翼</label><label><input type="checkbox" id="tail2">尻尾</label>
-        <label><input type="checkbox" id="skirt2">スカート・ローブ</label></div>
+        <label><input type="checkbox" id="skirt2">スカート・ローブ</label><label><input type="checkbox" id="newlegs2" checked>スカートの中の足を作り直す</label></div>
       <label class="row"><span>向き</span><span class="btns" style="flex:none"><button id="yawL">⟲ 90°</button><button id="yawR">⟳ 90°</button>
         <button id="upfix">上下を直す</button></span></label>
       <label class="row"><span>高さ(m)</span><input type="number" id="height2" step="0.1" min="0.1"></label>
@@ -263,9 +263,9 @@ async function tick(){if(!cur)return;let d;try{d=await api(`/api/project/${cur}`
   const canEdit=d.files['norm.glb']&&!busy;
   $('setcard').classList.toggle('hidden',!canEdit||(st==='done'&&!editMode));$('donecard').classList.toggle('hidden',!(st==='done'&&d.files['rigged.glb']&&!editMode));
   if(!document.activeElement||!['kind2','height2'].includes(document.activeElement.id)){
-    $('kind2').value=s.kind||'humanoid';$('wings2').checked=!!s.wings;$('tail2').checked=!!s.tail;$('skirt2').checked=!!s.skirt;$('paint2').checked=s.paint!==false;$('height2').value=s.height||1.7}
+    $('kind2').value=s.kind||'humanoid';$('wings2').checked=!!s.wings;$('tail2').checked=!!s.tail;$('skirt2').checked=!!s.skirt;$('paint2').checked=s.paint!==false;$('newlegs2').checked=s.newlegs!==false;$('height2').value=s.height||1.7}
   const want=busy?null:(st==='done'&&!editMode&&d.files['rigged.glb'])?'rigged':(canEdit?'markers':null);
-  const key=want+':'+(m.rev||0)+':'+(m.markers?JSON.stringify(Object.keys(m.markers).length):'')+':'+[s.kind,s.wings,s.tail,s.yaw,s.up,s.height,s.paint].join(',')+':'+(want==='rigged'?(m.clips||[]).join():'');
+  const key=want+':'+(m.rev||0)+':'+(m.markers?JSON.stringify(Object.keys(m.markers).length):'')+':'+[s.kind,s.wings,s.tail,s.skirt,s.newlegs,s.yaw,s.up,s.height,s.paint].join(',')+':'+(want==='rigged'?(m.clips||[]).join():'');
   if(want&&key!==shown){shown=key;
     if(want==='markers'){editing=true;await loadGLB(`/api/project/${cur}/file/norm.glb`,{xray:$('xray').checked});markers=JSON.parse(JSON.stringify(m.markers||{}));bones=d.bones;labels=d.labels;buildMarkers();
       mGroup.visible=true;$('legend').style.display='block';$('legend').innerHTML='<span style="color:#ffc247">●</span> 胴体 <span style="color:#4fb3ff">●</span> 左 <span style="color:#ff6b8a">●</span> 右 <span style="color:#b98bff">●</span> 翼 <span style="color:#7be0a0">●</span> 尻尾 ・ 点をドラッグして調整';
@@ -284,7 +284,7 @@ $('clip').onchange=playClip;$('showskel').onchange=skelToggle;
 $('xray').onchange=()=>setXray($('xray').checked);
 async function setSetting(o){await post(`/api/project/${cur}/settings`,o);shown=null;editMode=true;tick()}
 $('kind2').onchange=()=>setSetting({kind:$('kind2').value});$('wings2').onchange=()=>setSetting({wings:$('wings2').checked});
-$('tail2').onchange=()=>setSetting({tail:$('tail2').checked});$('skirt2').onchange=()=>post(`/api/project/${cur}/settings`,{skirt:$('skirt2').checked});
+$('tail2').onchange=()=>setSetting({tail:$('tail2').checked});$('skirt2').onchange=()=>setSetting({skirt:$('skirt2').checked});$('newlegs2').onchange=()=>setSetting({newlegs:$('newlegs2').checked});
 $('paint2').onchange=()=>setSetting({paint:$('paint2').checked});
 $('height2').onchange=()=>setSetting({height:+$('height2').value});
 $('yawL').onclick=()=>setSetting({yaw:((curData.meta.settings.yaw||0)+3)%4});$('yawR').onclick=()=>setSetting({yaw:((curData.meta.settings.yaw||0)+1)%4});

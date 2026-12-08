@@ -213,8 +213,11 @@ def guess_markers(P, F, kind, wings, tail):
             M["knee_" + side] = _P(lx, crotch * 0.5, 0)
             M["ankle_" + side] = _P(lx, 0.06 * H, 0)
             low = pts[(pts[:, 1] < 0.05 * H) & (np.sign(pts[:, 0]) == sgn)]
-            tz = np.percentile(low[:, 2], 97) if len(low) > 20 else 0.08 * H
-            M["toe_" + side] = _P(lx, 0.02 * H, tz)
+            if dress:   # feet hidden under the skirt: a natural foot length in front of the ankle
+                M["toe_" + side] = _P(lx * 1.05, 0.02 * H, V.midz(lx, 0.06 * H) + 0.11 * H)
+            else:
+                tz = np.percentile(low[:, 2], 97) if len(low) > 20 else 0.08 * H
+                M["toe_" + side] = _P(lx, 0.02 * H, tz)
         M["hips"] = _P(0, hips_y, 0)
         M["neck"] = _P(0, neck_y, 0)
         M["spine"] = M["hips"] + (M["neck"] - M["hips"]) * 0.33
@@ -224,6 +227,9 @@ def guess_markers(P, F, kind, wings, tail):
         for k, p in M.items():
             if not k.startswith("toe"):
                 p[2] = V.midz(p[0], p[1])
+        if dress:
+            for sd in ("L", "R"):
+                M["toe_" + sd][2] = M["ankle_" + sd][2] + 0.11 * H
         body = M["chest"]
     elif kind == "quadruped":
         zf, zb = V.lo[2], V.hi[2]; L = zb - zf
@@ -337,7 +343,12 @@ def _weld(P, eps):
     return inv.reshape(-1)
 
 
-def skin_weights(prims, skel, res=96, log=print):
+LIMB_REACH = {"Hand": 0.07, "LowerArm": 0.075, "UpperArm": 0.085, "Shoulder": 0.12, "Foot": 0.075, "LowerLeg": 0.08,
+              "UpperLeg": 0.11, "FrontUpper": 0.1, "FrontLower": 0.08, "FrontFoot": 0.07, "BackUpper": 0.11, "BackLower": 0.08,
+              "BackFoot": 0.07}
+
+
+def skin_weights(prims, skel, res=96, log=print, prim_masks=None):
     """geodesic voxel skinning. prims: list of (P (n,3), F (m,3)). returns per prim (J,W)."""
     P = np.concatenate([p for p, _ in prims]); offs = np.cumsum([0] + [len(p) for p, _ in prims])
     F = np.concatenate([f + offs[i] for i, (_, f) in enumerate(prims)])
@@ -388,10 +399,26 @@ def skin_weights(prims, skel, res=96, log=print):
             ab = b["tail"] - b["head"]; t = np.clip(((P[bad] - b["head"]) @ ab) / max(ab @ ab, 1e-12), 0, 1)
             dv[bad] = np.linalg.norm(P[bad] - (b["head"] + t[:, None] * ab), axis=1) * 1.5 + 0.05 * H
         D[:, bi] = dv
+    # limbs may only pull vertices close to them (a hand resting on a dress must not drag the dress along)
+    allow = np.ones((len(P), nb))
+    for bi, b in enumerate(skel):
+        key = next((k for k in LIMB_REACH if b["name"].endswith(k) or b["name"].replace("Left", "").replace("Right", "") == k), None)
+        if key is None:
+            continue
+        ab = b["tail"] - b["head"]; t = np.clip(((P - b["head"]) @ ab) / max(ab @ ab, 1e-12), 0, 1)
+        de = np.linalg.norm(P - (b["head"] + t[:, None] * ab), axis=1)
+        reach = LIMB_REACH[key] * H
+        allow[:, bi] = np.clip(1.25 - de / reach, 0, 1)
+    if prim_masks is not None:
+        for i, pm in enumerate(prim_masks):
+            if pm is not None:
+                allow[offs[i]:offs[i + 1]] *= np.asarray(pm)[None, :]
+    D = D + (1 - allow) * 10 * H
     tau = 0.018 * H
     dmin = D.min(1, keepdims=True)
     W = np.exp(-(D - dmin) / tau)
     W[(D - dmin) > 5 * tau] = 0
+    W *= np.maximum(allow, 1e-6)
     # smooth over the welded surface
     wid = _weld(P, ext * 1e-5)
     nw = wid.max() + 1
@@ -402,7 +429,8 @@ def skin_weights(prims, skel, res=96, log=print):
     deg = np.asarray(A.sum(1)).ravel(); deg[deg == 0] = 1
     for _ in range(3):
         Ww = 0.5 * Ww + 0.5 * (A @ Ww) / deg[:, None]
-    W = Ww[wid]
+    W = Ww[wid] * allow
+    W[W.sum(1) == 0] = 1.0 / nb
     if nb < 4:
         W = np.concatenate([W, np.zeros((len(W), 4 - nb))], 1)
     top = np.argsort(-W, axis=1)[:, :4]

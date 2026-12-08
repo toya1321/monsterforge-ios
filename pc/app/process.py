@@ -39,11 +39,31 @@ def guess(m, kind, wings, tail):
     return rig.symmetrize(rig.guess_markers(P, F, kind, wings, tail))
 
 
-def build(m, markers, kind, wings, tail, out_path, height, log=print, res=96, skirt=False):
+def skirt_masks(m, skel, n_orig):
+    """skirt cloth follows the hips (thighs a little), never the shins/feet; generated legs follow only their own leg"""
+    names = [b["name"] for b in skel]; masks = []
+    for i, p in enumerate(m.prims):
+        mk = np.ones(len(skel))
+        if i < n_orig:
+            for j, n in enumerate(names):
+                if n.endswith(("LowerLeg", "Foot")):
+                    mk[j] = 0.0
+                elif n.endswith("UpperLeg"):
+                    mk[j] = 0.35
+        else:
+            side = "Left" if p.pos[:, 0].mean() > 0 else "Right"
+            for j, n in enumerate(names):
+                mk[j] = 1.0 if (n == "Hips" or (n.startswith(side) and n.endswith(("UpperLeg", "LowerLeg", "Foot")))) else 0.0
+        masks.append(mk)
+    return masks
+
+
+def build(m, markers, kind, wings, tail, out_path, height, log=print, res=96, skirt=False, n_orig=None):
     t0 = time.time()
     skel = rig.build_skeleton(markers, kind, wings, tail)
     log(f"骨 {len(skel)} 本")
-    W = rig.skin_weights(tris(m), skel, res=res, log=log)
+    masks = skirt_masks(m, skel, n_orig if n_orig is not None else len(m.prims)) if (skirt and kind == "humanoid") else None
+    W = rig.skin_weights(tris(m), skel, res=res, log=log, prim_masks=masks)
     log(f"ウェイト計算 {time.time() - t0:.1f} 秒")
     clips = anims.make_clips(skel, kind, wings, tail, height, skirt)
     glb.write_glb(out_path, m, skel, W, clips)

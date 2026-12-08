@@ -3,7 +3,7 @@ import base64, io, json, os, re, shutil, subprocess, sys, threading, time, trace
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import comfy, process, rig, texproj
+from . import comfy, process, rig, texproj, legs
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB = os.path.join(ROOT, "web")
@@ -87,42 +87,62 @@ def settings_of(m):
 VIEWS = (("front.png", (0,), 1.0), ("back.png", (2,), 0.9), ("side.png", (1, 3), 0.6), ("side2.png", (1, 3), 0.6))
 
 
+def pics(pid):
+    d = pdir(pid)
+    return {k: os.path.join(d, k + ".png") for k in ("front", "back", "side", "side2") if os.path.exists(os.path.join(d, k + ".png"))}
+
+
 def model_for(pid, m, s):
-    """normalised mesh; colour texture repainted from the original pictures (cached per orientation)"""
+    """normalised mesh at the user's orientation; colour texture repainted from the original pictures.
+    The painting is always done with the model turned the way the pictures say (yaw_auto), so a manual
+    turn can never paint the front picture onto the back."""
     d = pdir(pid)
     mesh = process.load_normalised(os.path.join(d, "raw.glb"), s["yaw"], s["up"], s["height"])
     views = [(os.path.join(d, f), c, w) for f, c, w in VIEWS if os.path.exists(os.path.join(d, f))]
-    if not s.get("paint", True) or not views:
+    if not s.get("paint", True) or not views or "yaw_auto" not in s or s.get("yaw_conf", 0) < 1.08:
         return mesh
-    cdir = os.path.join(d, f"paint_{s['yaw']}_{s['up'].replace('-', 'n')}")
+    cdir = os.path.join(d, f"paint2_{s['yaw_auto']}_{s['up'].replace('-', 'n')}")
     idxs = [i for i, b in enumerate(mesh.image_bytes) if b is not None]
-    if os.path.isdir(cdir) and all(os.path.exists(os.path.join(cdir, f"{i}.png")) for i in idxs):
+    if not (os.path.isdir(cdir) and all(os.path.exists(os.path.join(cdir, f"{i}.png")) for i in idxs)):
+        status(pid, msg="元の絵の色をテクスチャに焼き込み中", log="元の絵の色をテクスチャに焼き込み(1〜2分)")
+        pm = process.load_normalised(os.path.join(d, "raw.glb"), s["yaw_auto"], s["up"], s["height"])
+        texproj.project_views(pm, views, log=lambda t: status(pid, log=t))
+        os.makedirs(cdir, exist_ok=True)
         for i in idxs:
-            mesh.image_bytes[i] = open(os.path.join(cdir, f"{i}.png"), "rb").read(); mesh.images[i]["mimeType"] = "image/png"
-        return mesh
-    status(pid, msg="元の絵の色をテクスチャに焼き込み中", log="元の絵の色をテクスチャに焼き込み(1〜2分)")
-    before = list(mesh.image_bytes)
-    texproj.project_views(mesh, views, log=lambda t: status(pid, log=t))
-    os.makedirs(cdir, exist_ok=True)
+            open(os.path.join(cdir, f"{i}.png"), "wb").write(pm.image_bytes[i])
     for i in idxs:
-        open(os.path.join(cdir, f"{i}.png"), "wb").write(mesh.image_bytes[i] if mesh.image_bytes[i] is not None else before[i])
+        mesh.image_bytes[i] = open(os.path.join(cdir, f"{i}.png"), "rb").read(); mesh.images[i]["mimeType"] = "image/png"
+    return mesh
+
+
+def with_legs(pid, mesh, m, s, markers):
+    if s.get("kind") == "humanoid" and s.get("skirt") and s.get("newlegs", True) and all(
+            k in markers for k in ("hips", "upleg_L", "knee_L", "ankle_L", "toe_L", "upleg_R", "knee_R", "ankle_R", "toe_R")):
+        legs.replace_hidden_legs(mesh, markers, s.get("skin") or [1.0, 0.85, 0.75], log=lambda t: status(pid, log=t))
     return mesh
 
 
 def prepare(pid, regrab=True):
     m = load_meta(pid); s = settings_of(m); d = pdir(pid)
     status(pid, "prepare", "形を整えています", log="向きと大きさを整え、関節を自動配置")
-    front = os.path.join(d, "front.png")
-    if os.path.exists(front) and not s.get("yaw_checked"):
-        status(pid, msg="正面の向きを判定中")
+    P = pics(pid)
+    if "front" in P and "yaw_auto" not in s:
+        status(pid, msg="絵と見比べて正面の向きを判定中")
         m0 = process.load_normalised(os.path.join(d, "raw.glb"), 0, s["up"], s["height"])
-        k, _ = texproj.detect_yaw(m0, front, log=lambda t: status(pid, log=t))
-        s["yaw"] = k; s["yaw_checked"] = True; save_meta(pid, m)
+        k, conf = texproj.detect_yaw(m0, P, log=lambda t: status(pid, log=t))
+        s["yaw_auto"] = k; s["yaw_conf"] = conf; s["yaw"] = k
+        if conf < 1.08:
+            status(pid, log="向きの判定に自信がないので、絵の色の焼き込みはしません(向きボタンで合わせてください)")
+        save_meta(pid, m)
     mesh = model_for(pid, m, s)
-    from . import glb
-    glb.write_glb(os.path.join(d, "norm.glb"), mesh)
     if regrab or not m.get("markers"):
         m["markers"] = process.guess(mesh, s["kind"], s["wings"], s["tail"])
+    if "front" in P and s.get("kind") == "humanoid" and "skin" not in s:
+        mk = m["markers"]
+        s["skin"] = texproj.skin_colour(mesh, P["front"], mk.get("head_top", [0, 1, 0])[1], mk.get("neck", [0, 0.8, 0])[1],
+                                        log=lambda t: status(pid, log=t)) if s["yaw"] == s.get("yaw_auto") else [1.0, 0.85, 0.75]
+    from . import glb
+    glb.write_glb(os.path.join(d, "norm.glb"), with_legs(pid, mesh, m, s, m["markers"]))
     m["stage"] = "markers"; m.pop("rigged", None); m["rev"] = m.get("rev", 0) + 1
     save_meta(pid, m)
     status(pid, "markers", "関節の位置を確認してください", log="関節を配置しました")
@@ -138,9 +158,11 @@ def build_rig(pid):
         guess = process.guess(mesh, s["kind"], s["wings"], s["tail"])
         for k in need:
             mk.setdefault(k, guess[k])
+    n_orig = len(mesh.prims)
+    mesh = with_legs(pid, mesh, m, s, mk)
     out = os.path.join(d, "rigged.glb")
     skel, clips = process.build(mesh, mk, s["kind"], s["wings"], s["tail"], out, s["height"],
-                                log=lambda t: status(pid, log=t), skirt=s["skirt"])
+                                log=lambda t: status(pid, log=t), skirt=s["skirt"], n_orig=n_orig)
     m["markers"] = mk; m["rigged"] = True; m["clips"] = [c["name"] for c in clips]; m["stage"] = "done"
     save_meta(pid, m)
     status(pid, "done", "完成しました", log="完成")
@@ -354,13 +376,15 @@ class H(BaseHTTPRequestHandler):
                 m = load_meta(pid); s = settings_of(m)
                 if act == "settings":
                     regrab = False; reprep = False
-                    for k in ("kind", "wings", "tail", "skirt", "yaw", "up", "height", "paint"):
+                    for k in ("kind", "wings", "tail", "skirt", "yaw", "up", "height", "paint", "newlegs"):
                         if k in j and j[k] != s.get(k):
-                            if k == "paint":
+                            if k in ("paint", "newlegs", "skirt"):
                                 reprep = True
-                            elif k != "skirt":
+                            else:
                                 regrab = True
                             s[k] = j[k]
+                    if "yaw" in j:      # the user turned the model by hand: trust it for painting too
+                        s["yaw_auto"] = j["yaw"]; s["yaw_conf"] = 9.0; s.pop("skin", None)
                     if "name" in j:
                         m["name"] = j["name"]
                     save_meta(pid, m)

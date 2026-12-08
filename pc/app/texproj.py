@@ -126,41 +126,90 @@ def fit(P, mask):
     cs = (my1 - my0) / max(y1 - y0, 1)            # height decides scale
     cx = (mx0 + mx1) / 2; px = (x0 + x1) / 2
     lo = np.array([cx - px * cs, my1 + y0 * cs])
-    best = None
     small = 4                                      # evaluate on a reduced grid
     ms = mask[::small, ::small]
-    for ds in (0.96, 0.98, 1.0, 1.02, 1.04):
-        for dx in (-6, -3, 0, 3, 6):
-            for dy in (-6, -3, 0, 3, 6):
-                c2 = cs * ds
-                l2 = np.array([cx - (px + dx) * c2, (my1 + my0) / 2 + ((y0 + y1) / 2 + dy) * c2])
-                _, _, have = _render(P, None, l2, c2 * small, ms.shape)
-                have = ndimage.binary_closing(have, iterations=2)
-                iou = (have & ms).sum() / max((have | ms).sum(), 1)
-                if best is None or iou > best[0]:
-                    best = (iou, l2, c2)
+
+    def iou_of(ds, dx, dy):
+        c2 = cs * ds
+        l2 = np.array([cx - (px + dx) * c2, (my1 + my0) / 2 + ((y0 + y1) / 2 + dy) * c2])
+        _, _, have = _render(P, None, l2, c2 * small, ms.shape)
+        have = ndimage.binary_closing(have, iterations=2)
+        return (have & ms).sum() / max((have | ms).sum(), 1), l2, c2
+    p_ = [1.0, 0.0, 0.0]
+    for _ in range(2):                             # coordinate search: scale, then x, then y
+        p_[0] = max((0.96, 0.98, 1.0, 1.02, 1.04), key=lambda v: iou_of(v * p_[0] if _ else v, p_[1], p_[2])[0]) * (p_[0] if _ else 1)
+        p_[1] = max((p_[1] - 6, p_[1] - 3, p_[1], p_[1] + 3, p_[1] + 6), key=lambda v: iou_of(p_[0], v, p_[2])[0])
+        p_[2] = max((p_[2] - 6, p_[2] - 3, p_[2], p_[2] + 3, p_[2] + 6), key=lambda v: iou_of(p_[0], p_[1], v)[0])
+    best = iou_of(*p_)
     return best[1], best[2], best[0]
 
 
-def detect_yaw(model, pic_path, log=print):
-    rgb, mask = picture(pic_path, 512)
-    P, N, C = sample_colours(model, 150000)
-    scores = []
+def _view_err(Q, C, rgb, mask):
+    """how badly a rendered view matches a picture (blurred colour, both raw and contrast-normalised)"""
+    lo, cs, iou = fit(Q, mask)
+    _, col, have = _render(Q, C, lo, cs, mask.shape)
+    have = ndimage.binary_closing(have, iterations=2)
+    m = have & mask
+    if m.sum() < 200:
+        return 9.0, iou
+    def blur(x):
+        return np.stack([ndimage.gaussian_filter(x[..., c] * m, 2) / (ndimage.gaussian_filter(m.astype(float), 2) + 1e-6) for c in range(3)], -1)
+    a = blur(col)[m]; b = blur(rgb)[m]
+    raw = float(np.mean(np.abs(a - b)))
+    an = (a - a.mean(0)) / (a.std(0) + 1e-3); bn = (b - b.mean(0)) / (b.std(0) + 1e-3)
+    norm = float(np.mean(np.abs(an - bn)))
+    return (raw * 3 + norm * 0.5) * (1.6 - iou), iou
+
+
+def detect_yaw(model, pics, log=print):
+    """pics: {'front': path, 'back': path, 'side': path, 'side2': path}. returns yaw steps that make the model face +Z.
+    Every available picture votes (back = front + 180°, sides = ±90°), so a symmetric silhouette cannot fool it."""
+    P, N, C = sample_colours(model, 200000)
+    data = {k: picture(v, 384) for k, v in pics.items() if v}
+    tot = np.zeros(4)
+    detail = []
     for k in range(4):
-        Q, _ = _yaw(P, k)
-        lo, cs, iou = fit(Q, mask)
-        _, col, have = _render(Q, C, lo, cs, mask.shape)
-        m = have & mask
-        if m.sum() < 100:
-            scores.append((1e9, iou)); continue
-        a = col[m]; b = rgb[m]
-        # compare after removing global brightness / contrast differences
-        a = (a - a.mean(0)) / (a.std(0) + 1e-3); b = (b - b.mean(0)) / (b.std(0) + 1e-3)
-        err = float(np.mean((a - b) ** 2)) * (1.5 - iou)
-        scores.append((err, iou))
-    k = int(np.argmin([s[0] for s in scores]))
-    log("向きの判定: " + ", ".join(f"{90 * i}°={s[0]:.2f}" for i, s in enumerate(scores)) + f" → {90 * k}°")
-    return k, scores
+        e_sum = 0.0; parts = []
+        for name, (rgb, mask) in data.items():
+            if name == "front":
+                Q, _ = _yaw(P, k); e, iou = _view_err(Q, C, rgb, mask)
+            elif name == "back":
+                Q, _ = _yaw(P, k + 2); e, iou = _view_err(Q, C, rgb, mask)
+            else:   # side pictures: either side may be shown
+                e = min(_view_err(_yaw(P, k + d)[0], C, rgb, mask)[0] for d in (1, 3)); iou = 0
+            w = 1.0 if name in ("front", "back") else 0.5
+            e_sum += w * e; parts.append(f"{name}:{e:.2f}")
+        tot[k] = e_sum; detail.append(parts)
+    order = np.argsort(tot); k = int(order[0])
+    conf = float(tot[order[1]] / max(tot[order[0]], 1e-9))
+    log("向きの判定: " + ", ".join(f"{90 * i}°={tot[i]:.2f}" for i in range(4)) + f" → {90 * k}° (確信度 {conf:.2f})")
+    return k, conf
+
+
+def skin_colour(model, pic_path, head_y, neck_y, log=print):
+    """typical skin colour of the face in the front picture (sRGB 0..1)"""
+    rgb, mask = picture(pic_path, 1024)
+    P, _, _ = sample_colours(model, 150000)
+    lo, cs, iou = fit(P, picture(pic_path, 512)[1])
+    cs = cs * 512 / max(rgb.shape[:2]) if max(rgb.shape[:2]) > 512 else cs
+    H = P[:, 1].max() - P[:, 1].min()
+    out = []
+    for y in np.linspace(neck_y + 0.15 * (head_y - neck_y), neck_y + 0.55 * (head_y - neck_y), 6):
+        j = int((lo[1] - y) / cs); i0 = int((0.0 - lo[0]) / cs); r = int(0.05 * H / cs)
+        box = rgb[max(j - r, 0):j + r, max(i0 - r, 0):i0 + r].reshape(-1, 3)
+        mb = mask[max(j - r, 0):j + r, max(i0 - r, 0):i0 + r].reshape(-1)
+        box = box[mb]
+        if len(box):
+            mx = box.max(1); mn = box.min(1); sat = (mx - mn) / (mx + 1e-6)
+            ok = (box[:, 0] >= box[:, 1] + 0.03) & (box[:, 1] >= box[:, 2] + 0.02) & (mx > 0.55) & (sat > 0.06) & (sat < 0.55)
+            out.append(box[ok])
+    cands = np.concatenate(out) if out else np.zeros((0, 3))
+    if len(cands) < 30:
+        log("肌の色が見つからないので標準の肌色を使います")
+        return [1.0, 0.85, 0.75]
+    c = np.median(cands, 0)
+    log(f"肌の色 RGB({int(c[0] * 255)}, {int(c[1] * 255)}, {int(c[2] * 255)})")
+    return [float(x) for x in c]
 
 
 # ---------------------------------------------------------------- texel positions
