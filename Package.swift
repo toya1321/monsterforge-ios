@@ -10,7 +10,7 @@ let package = Package(
     name: "MonsterForge",
     platforms: [.macOS(.v13)],
     targets: [
-        .target(name: "COrt", path: "Vendor/ort", sources: ["shim.c"], publicHeadersDir: "include",
+        .target(name: "COrt", path: "Vendor/ort", sources: ["shim.c"], publicHeadersPath: "include",
                 linkerSettings: [.unsafeFlags(["-L\(root)/Vendor/ort/macos"]), .linkedLibrary("onnxruntime"),
                                  .linkedLibrary("c++"), .linkedFramework("CoreML"), .linkedFramework("Foundation")]),
         .executableTarget(name: "mfcli", dependencies: ["COrt"], path: "Sources", sources: ["MonsterCore", "CLI"],
