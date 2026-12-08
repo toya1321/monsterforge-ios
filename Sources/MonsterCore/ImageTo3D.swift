@@ -1369,10 +1369,12 @@ struct RimFill {
     let w: Int, h: Int
     let sdist: [Float]
     let inBand: [Bool]
+    let lm: [Float]
     init(mask: Mask, sdist: [Float]) {
         w = mask.w; h = mask.h; self.sdist = sdist
         let R = max(4, min(w, h) / 20)
         let lm = localMax(sdist, w, h, R)
+        self.lm = lm
         var band = [Bool](repeating: false, count: w * h)
         for i in 0..<(w * h) {
             if mask.m[i] {
@@ -2551,6 +2553,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     let inkLabel = palette.map { 0.3 * $0.x + 0.59 * $0.y + 0.11 * $0.z < 0.28 }
     // without a back picture the back is inferred from the front picture's own colours
     let rim = RimFill(mask: front.mask, sdist: front.sdist)
+    var frontRaw: [V3]? = rawColors ? rim.fill((0..<(w * fh)).map { front.img.rgb($0 % w, $0 / w) }) : nil
     var backRaw: [V3]? = nil
     if rawColors {
         if let bv = back {
@@ -2564,11 +2567,22 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                 c[y * w + x] = bv.img.rgb(bx, byy)
             } }
             backRaw = rim.fill(c)
+            // each picture carries its own lighting, so where the front and the back meet (the
+            // side) they disagree: towards the outline both fade to their common average
+            if var f = frontRaw, var b = backRaw {
+                for i in 0..<(w * fh) where front.mask.m[i] || rim.inBand[i] {
+                    let wd = max(0.35 * rim.lm[i], 3)
+                    let a = 1 - min(max(front.sdist[i] / wd, 0), 1)
+                    guard a > 0 else { continue }
+                    let m = (f[i] + b[i]) / 2
+                    f[i] = f[i] * (1 - a) + m * a; b[i] = b[i] * (1 - a) + m * a
+                }
+                frontRaw = f; backRaw = b
+            }
         } else {
             backRaw = rim.fill(synthBackColours(front.img, front.mask, sdist: front.sdist, front: frontLab, back: backLabFront))
         }
     }
-    let frontRaw: [V3]? = rawColors ? rim.fill((0..<(w * fh)).map { front.img.rgb($0 % w, $0 / w) }) : nil
     let atlasFrontLab = rim.fill(frontLab, k: palette.count)
     let atlasBackLab = back == nil ? rim.fill(backLabFront, k: palette.count) : backLabFront
     for (half, lab) in [(0, atlasFrontLab), (1, atlasBackLab)] {
