@@ -1214,19 +1214,16 @@ func synthBackColours(_ img: RGBAImage, _ mask: Mask, sdist: [Float], front lab:
     // low frequencies: normalised blur of the known colours, finest scale that reaches
     let known: [Float] = (0..<n).map { mask.m[$0] && !feat[$0] ? 1 : 0 }
     var lf = col, done = feat.map { !$0 }
-    for r in [2, 4, 8, 16, 32, 64] {
+    for r in [2, 4, 8, 16] {
         let wb = boxBlur(known, w, h, radius: r)
         let cb = (0..<3).map { c in boxBlur((0..<n).map { known[$0] * col[$0][c] }, w, h, radius: r) }
-        for i in 0..<n where !done[i] && wb[i] > (r >= 32 ? 1e-4 : 0.15) {
+        for i in 0..<n where !done[i] && wb[i] > 0.15 {
             lf[i] = V3(cb[0][i], cb[1][i], cb[2][i]) / wb[i]; done[i] = true
         }
         if !done.contains(false) { break }
     }
-    do {  // anything still unreached: the mean known colour
-        var m = V3.zero, c: Float = 0
-        for i in 0..<n where known[i] > 0 { m += col[i]; c += 1 }
-        if c > 0 { for i in 0..<n where !done[i] { lf[i] = m / c } }
-    }
+    let farFill = done.map { !$0 }  // deep inside a big part: filled from the nearest edge colour, then diffused
+
     // high frequencies of the known area
     let k3 = boxBlur(known, w, h, radius: 3)
     let c3 = (0..<3).map { c in boxBlur((0..<n).map { known[$0] * col[$0][c] }, w, h, radius: 3) }
@@ -1251,6 +1248,23 @@ func synthBackColours(_ img: RGBAImage, _ mask: Mask, sdist: [Float], front lab:
             guard nx >= 0, ny >= 0, nx < w, ny < h else { continue }
             let q = ny * w + nx
             if feat[q] && src[q] < 0 { src[q] = src[p]; queue.append(q) }
+        }
+    }
+    do {
+        let k4 = boxBlur(known, w, h, radius: 4)
+        let c4 = (0..<3).map { c in boxBlur((0..<n).map { known[$0] * col[$0][c] }, w, h, radius: 4) }
+        var mean = V3.zero, cnt: Float = 0
+        for i in 0..<n where known[i] > 0 { mean += col[i]; cnt += 1 }
+        mean = cnt > 0 ? mean / cnt : V3(repeating: 0.5)
+        for i in 0..<n where farFill[i] {
+            let j = src[i]
+            lf[i] = j >= 0 && k4[j] > 0 ? V3(c4[0][j], c4[1][j], c4[2][j]) / k4[j] : mean
+        }
+        let fm: [Float] = farFill.map { $0 ? 1 : 0 }
+        for _ in 0..<4 {
+            let cb = (0..<3).map { c in boxBlur((0..<n).map { lf[$0][c] }, w, h, radius: 6) }
+            let fb = boxBlur(fm, w, h, radius: 1)
+            for i in 0..<n where fb[i] > 0 && feat[i] { lf[i] = V3(cb[0][i], cb[1][i], cb[2][i]) }
         }
     }
     for i in 0..<n where feat[i] {
