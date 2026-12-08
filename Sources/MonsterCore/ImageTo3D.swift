@@ -1905,6 +1905,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     // drawings. Arms become limbs along shoulder -> elbow -> hand (drawn arms win), the head gets
     // a real head shape with a nose, and the rig a human skeleton.
     var personArms = 0
+    var personArmFracs: [Int: (Float, Float)] = [:]   // stroke -> (elbow, wrist) fraction along it
     let pose: [String: (p: SIMD2<Float>, c: Float)] = (P["humanoid"] ?? 1) > 0.5 ? (detectHumanPose(front.img) ?? [:]) : [:]
     func pj(_ n: String, _ minC: Float = 0.25) -> SIMD2<Float>? { pose[n].flatMap { $0.c >= minC ? $0.p : nil } }
     let shoulderL = pj("left_shoulder_1_joint"), shoulderR = pj("right_shoulder_1_joint")
@@ -1929,9 +1930,12 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             let r: [Float] = pts.indices.map { i in i < nU ? rU - (rU - rF) * Float(i) / Float(nU) : rF }
             strokes.append(("arm", pts, r, 0, false))
             personArms += 1
+            let l1 = simd_distance(root, el), l2 = simd_distance(el, wr), l3 = simd_distance(wr, tip)
+            personArmFracs[strokes.count - 1] = (l1 / (l1 + l2 + l3), (l1 + l2) / (l1 + l2 + l3))
         }
     }
-    if dbgOn0 { print("  person: \(isPerson) arms \(personArms) shoulderW \(Int(shoulderW))") }
+    let person: PersonModel? = (isPerson && (P["person"] ?? 1) > 0.5) ? PersonModel(pose: pose, img: front.img, mask: front.mask) : nil
+    if dbgOn0 { print("  person: \(isPerson) model \(person != nil) arms \(personArms) shoulderW \(Int(shoulderW))") }
     var plateRegions: [Int: [Float]] = [:]   // stroke index -> signed distance map of its wing region
     var islandOwner = [Int](repeating: -1, count: front.mask.w * front.mask.h)  // pixel -> drawn part
     var bridges: [(si: Int, k: Int, p: SIMD2<Float>, r: Float)] = []   // island -> stroke point
@@ -2141,6 +2145,11 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                 }
                 if ProcessInfo.processInfo.environment["MF_DEBUG"] != nil { print("  arms found after wings: \(found.filter { $0.kind == .arm }.count)") }
             }
+        }
+        // person: above the waist the body is built from parts; only the lower body stays outline
+        if let pm = person {
+            let cut = Int((pm.waistY - 0.05 * pm.shoulderW).rounded())
+            for y in 0..<min(max(cut, 0), mhh) { for x in 0..<mw { m2.m[y * mw + x] = false } }
         }
         // what is left: the main body plus islands cut off by the tubes (claws, toes, fingers wider
         // than the tube). Islands stay in the model and move with the nearest drawn part.
@@ -2685,7 +2694,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     // person: a head shape (the inflated outline of hair and face is flat from the side) and a nose
     var headE: (c: V3, r: V3)? = nil
     var noseE: (c: V3, r: V3)? = nil
-    if isPerson, let hj = pj("head_joint", 0.4) {
+    if isPerson, person == nil, let hj = pj("head_joint", 0.4) {
         let eL = pj("left_eye_joint", 0.3), eR = pj("right_eye_joint", 0.3)
         let earL = pj("left_ear_joint", 0.2), earR = pj("right_ear_joint", 0.2)
         let eyeMid = (eL != nil && eR != nil) ? (eL! + eR!) / 2 : hj
@@ -2756,7 +2765,32 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         }
         return (zRow - p.z - t * k * s) / max(k, 1)
     }
-    func field(_ p: V3) -> Float {
+    if let pm = person {
+        if let bv = back {   // the back picture's colours in front-picture pixels (for the long hair)
+            let bs = H / bv.heightPx
+            var c = [V3](repeating: .zero, count: w * front.mask.h)
+            for y in 0..<front.mask.h { for x in 0..<w {
+                let X = (Float(x) - cx) * s, Y = (by1 - Float(y)) * s
+                let bx = min(max(Int((X / bs + bv.centerX).rounded()), 0), bv.mask.w - 1)
+                let byy = min(max(Int((Float(bv.y1) - Y / bs).rounded()), 0), bv.mask.h - 1)
+                c[y * w + x] = bv.mask.m[byy * bv.mask.w + bx] ? bv.img.rgb(bx, byy) : V3(-9, -9, -9)
+            } }
+            pm.setBackHair(c, front.mask)
+        }
+        let torsoHalf = 0.4 * pm.shoulderW * s
+        pm.place(s: s, H: H, toW: { q in SIMD2((q.x - cx) * s, (by1 - q.y) * s) },
+                 zRow: { py in rowZ[min(max(Int(py.rounded()), 0), rowZ.count - 1)] },
+                 half: { py in
+                     let y = min(max(Int(py.rounded()), 0), front.mask.h - 1)
+                     var tmax: Float = 0
+                     for x in 0..<w { tmax = max(tmax, tMap[y * w + x]) }
+                     return max(tmax * rowK[y] * s, py < pm.waistY ? torsoHalf : 0)
+                 },
+                 sample: { m, px, py in front.bspline(m, px, py, outside: -1e3) },
+                 toPix: toPix)
+    }
+    let personK = (person?.eyeD ?? 1) * s * 0.25
+    func fieldRest(_ p: V3) -> Float {
         var f = bodyField(p)
         if !tubes.isEmpty {
             var d = Float.infinity
@@ -2767,6 +2801,11 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         for b in balls { f = min(f, simd_length(p - b.c) - b.r) }
         if let he = headE { f = smin(f, ellipsoid(p, he.c, he.r), 0.25 * he.r.x) }
         if let ne = noseE { f = smin(f, ellipsoid(p, ne.c, ne.r), 0.6 * ne.r.x) }
+        return f
+    }
+    func field(_ p: V3) -> Float {
+        var f = fieldRest(p)
+        if let pm = person { f = smin(f, pm.field(p, personK), 0.015 * H) }
         return ground ? smax(f, -p.y, 0.05 * H) : f  // flat base with a rounded edge
     }
     /// which part a surface point belongs to: -1 body, else stroke index; and where along it (0...1)
@@ -2829,6 +2868,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     for tb in tubes { maxDepth = max(maxDepth, abs(tb.lo.z), abs(tb.hi.z)) }
     for b in balls { maxDepth = max(maxDepth, abs(b.c.z) + b.r) }
     if let he = headE { maxDepth = max(maxDepth, abs(he.c.z) + he.r.z + 0.1 * H) }
+    if person != nil { maxDepth += 0.15 * H }
     for pl in plates { maxDepth = max(maxDepth, abs(pl.z) + pl.th); for v in pl.zmap { maxDepth = max(maxDepth, abs(v) + pl.th) } }
     if relief != nil { maxDepth += 0.07 * H }
     if let bt = backT {
@@ -2836,7 +2876,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         maxDepth += 0.06 * H
     }
     if dbgOn { print("  back shape: \(backT != nil ? "dome" : "-") spine \(spine != nil) \(postureNote)") }
-    let cell = max(H / Float(quality.res + 40), s * 0.6)
+    let cell = person != nil ? max(min(H / Float(quality.res + 40), 0.2 * (person!.eyeD) * s), H / 420) : max(H / Float(quality.res + 40), s * 0.6)
     let pad = 4 * cell + 4 * s  // the surface must never touch the grid border (would leave holes)
     let lo = V3((Float(front.x0) - cx) * s - pad, -pad, -maxDepth - pad)
     let hi = V3((Float(front.x1) - cx) * s + pad, H + pad, maxDepth + pad)
@@ -3005,7 +3045,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         return texture.behind(p) ? backLabFront[iy * w + ix] : frontLab[iy * w + ix]
     }
     let slotsFor: ([V3]) -> [Int] = { vs in vs.map { label($0) } }
-    let budget = quality.tris * 3 / 2  // round organic shapes need more triangles than templates
+    let budget = quality.tris * 3 / 2 * (person != nil ? 2 : 1)  // round organic shapes need more triangles; faces more still
     /// post-decimation fairing: smooth facets, then snap back onto the exact surface
     func fair(_ vs: inout [V3], _ fs: [Tri]) {
         let before = vs
@@ -3078,7 +3118,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     }
     // skeleton: limbs found in the silhouette get bone chains; otherwise the blob rig
     // (root / body / top, weights by height)
-    let rigged = (P["limbs"] ?? 1) > 0.5
+    let rigged = (P["limbs"] ?? 1) > 0.5 && person == nil
         ? buildImageRig(front, H: H, s: s, cx: cx, by1: by1, hints: RigHints(spec.imageHint ?? ""),
                         marks: strokes.indices.map { si -> (String, [SIMD2<Float>], [Float], Float) in
                             let st = strokes[si]
@@ -3093,9 +3133,101 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                             return tmax * rowK[y] * s
                         })
         : nil
-    let bones: [Bone]
+    var bones: [Bone]
     let weightsFor: ([V3], [Tri]) -> ([SIMD4<UInt16>], [SIMD4<Float>])
-    if let r = rigged {
+    var personSummary = ""
+    if let pm = person {
+        // human skeleton: body bones from the pose, arms along their tubes, wings on their plates,
+        // legs hidden in the lower body (a skirt follows them when walking)
+        bones = pm.bones
+        var armChains: [Int: (names: [String], fr: (Float, Float))] = [:]
+        for (si, fr) in personArmFracs {
+            let st = strokes[si]
+            let side: Float = st.pts[0].x >= cx ? 1 : -1
+            let sf = side > 0 ? "_L" : "_R"
+            func at(_ f: Float) -> V3 {
+                let i = min(Int(f * Float(st.pts.count - 1)), st.pts.count - 1)
+                let q = st.pts[i]
+                return V3((q.x - cx) * s, (by1 - q.y) * s, zRowAt(q.y))
+            }
+            let a = at(0), e = at(fr.0), wv = at(fr.1), t = at(1)
+            bones.append(Bone("upper_arm" + sf, a, e, "chest", "arm", side: side, meta: ["index": 0, "count": 2]))
+            bones.append(Bone("forearm" + sf, e, wv, "upper_arm" + sf, "arm", side: side, meta: ["index": 1, "count": 2]))
+            bones.append(Bone("hand" + sf, wv, t, "forearm" + sf, "hand", side: side))
+            armChains[si] = (["upper_arm" + sf, "forearm" + sf, "hand" + sf], fr)
+        }
+        var wingInfo: [Int: (root: SIMD2<Float>, lat: Float, names: [String])] = [:]
+        for pl in plates {
+            let st = strokes[pl.si]
+            let root = st.pts[0]
+            var tip = root, best: Float = 0
+            for i in 0..<pl.sd.count where pl.sd[i] > 0 {
+                let q = SIMD2(Float(i % w), Float(i / w)), d = simd_distance(q, root)
+                if d > best { best = d; tip = q }
+            }
+            let side: Float = root.x >= cx ? 1 : -1
+            let sf = side > 0 ? "_L" : "_R"
+            func W(_ q: SIMD2<Float>) -> V3 {
+                V3((q.x - cx) * s, (by1 - q.y) * s, front.bspline(pl.zmap, q.x, q.y, outside: pl.z))
+            }
+            let mid = root + (tip - root) * 0.45
+            bones.append(Bone("wing" + sf, W(root), W(mid), "chest", "wing", side: side, meta: ["index": 0, "count": 2]))
+            bones.append(Bone("wingtip" + sf, W(mid), W(tip), "wing" + sf, "wing", side: side, meta: ["index": 1, "count": 2]))
+            wingInfo[pl.si] = (root, max(abs(tip.x - root.x), 1), ["wing" + sf, "wingtip" + sf])
+        }
+        personSummary = "人型 腕\(armChains.count) 翼\(wingInfo.count)"
+        let names = bones.map(\.name)
+        let idx = Dictionary(uniqueKeysWithValues: names.enumerated().map { ($1, $0) })
+        let hipBone = pm.bones[0]
+        let waistYw = hipBone.tail.y, hipX = hipBone.head.x
+        let sig = 0.3 * pm.eyeD * s
+        weightsFor = { vs, _ in
+            var jj = [SIMD4<UInt16>](), ww = [SIMD4<Float>]()
+            for v in vs {
+                var wts: [Int: Float] = [:]
+                let dp = pm.parts.map { ($0.bone, $0.f(v)) }
+                let dPerson = dp.map { $0.1 }.min() ?? .infinity
+                let dRest = fieldRest(v)
+                if dPerson < dRest {
+                    for (b, d) in dp where d < dPerson + 4 * sig { wts[idx[b]!, default: 0] += expf(-(d - dPerson) / sig) }
+                    // back hair below the shoulders follows the upper body, its top the head
+                } else {
+                    let (si, u) = partAt(v)
+                    if si >= 0, let ch = armChains[si] {
+                        let f = [Float(0), ch.fr.0, ch.fr.1, 1]
+                        var k = 0
+                        while k < 2 && u > f[k + 1] { k += 1 }
+                        let tt = (u - f[k]) / max(f[k + 1] - f[k], 1e-4)
+                        wts[idx[ch.names[k]]!, default: 0] += 1
+                        if tt < 0.15 && k > 0 { wts[idx[ch.names[k - 1]]!, default: 0] += 1 - tt / 0.15 }
+                        if u < 0.08 { wts[idx["chest"]!, default: 0] += 1 - u / 0.08 }
+                    } else if si >= 0, let wi = wingInfo[si] {
+                        let (px, _) = toPix(v)
+                        let lat = min(abs(px - wi.root.x) / wi.lat, 1)
+                        let a = min(max((lat - 0.35) / 0.2, 0), 1)
+                        wts[idx[wi.names[0]]!, default: 0] += 1 - a
+                        wts[idx[wi.names[1]]!, default: 0] += a
+                        if lat < 0.08 { wts[idx["chest"]!, default: 0] += 1 - lat / 0.08 }
+                    } else if v.y < waistYw {
+                        // lower body: the hips near the waist, the legs further down (skirt sways)
+                        let t = min(max((waistYw - v.y) / max(waistYw, 1e-4), 0), 1)
+                        let sideL = v.x >= hipX
+                        wts[idx["hips"]!, default: 0] += 1 - 0.75 * t
+                        wts[idx[sideL ? "thigh_L" : "thigh_R"]!, default: 0] += 0.6 * t
+                        wts[idx[sideL ? "thigh_R" : "thigh_L"]!, default: 0] += 0.15 * t
+                    } else {
+                        wts[idx["chest"]!, default: 0] += 1
+                    }
+                }
+                let top = wts.sorted { $0.value > $1.value }.prefix(4)
+                let sum = max(top.reduce(0) { $0 + $1.value }, 1e-6)
+                var J = SIMD4<UInt16>(0, 0, 0, 0), Wt = SIMD4<Float>(0, 0, 0, 0)
+                for (q, e) in top.enumerated() { J[q] = UInt16(e.key); Wt[q] = e.value / sum }
+                jj.append(J); ww.append(Wt)
+            }
+            return (jj, ww)
+        }
+    } else if let r = rigged {
         bones = r.bones
         let names = r.bones.map(\.name), prims = r.prims
         let chains = r.chains
@@ -3163,7 +3295,10 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                     material: MATERIAL_PRESETS[spec.material] ?? MATERIAL_PRESETS["skin"]!, lods: lodList, sigma: 0,
                     seconds: Date().timeIntervalSince(t0), slotsFor: slotsFor, weightsFor: weightsFor)
     m.texture = texture
-    if let r = rigged {
+    if person != nil {
+        m.animKind = .biped
+        m.rigSummary = personSummary
+    } else if let r = rigged {
         m.animKind = r.animKind
         m.rigSummary = r.summary
     }
