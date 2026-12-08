@@ -1155,16 +1155,38 @@ func backFallback(_ lab: [Int], _ mask: Mask) -> [Int] {
 /// details (eyes, mouth, belly marks — the regions `backFallback` paints over) are filled from
 /// the colours around them, and the fine texture (scales, cracks, brush work) is continued into
 /// the hole by mirroring it across the hole's edge. The back is a touch darker, like most animals.
-func synthBackColours(_ img: RGBAImage, _ mask: Mask, front lab: [Int], back blab: [Int]) -> [V3] {
+func synthBackColours(_ img: RGBAImage, _ mask: Mask, sdist: [Float], front lab: [Int], back blab: [Int]) -> [V3] {
     let w = mask.w, h = mask.h, n = w * h
+    // what a body looks like from behind is best told by its sides: only the band along the
+    // outline is trusted (the face, eyes and belly sit inside every part, never on its rim).
+    // "inside" is relative to the local thickness (max of the distance field nearby)
+    let R = max(4, min(w, h) / 20)
+    var lm = sdist
+    for pass in 0..<2 {
+        var o = lm
+        for y in 0..<h {
+            for x in 0..<w {
+                var m: Float = -1e9
+                for d in -R...R {
+                    let xx = pass == 0 ? min(max(x + d, 0), w - 1) : x, yy = pass == 1 ? min(max(y + d, 0), h - 1) : y
+                    m = max(m, lm[yy * w + xx])
+                }
+                o[y * w + x] = m
+            }
+        }
+        lm = o
+    }
     // features: label changed by the fallback; opened so thin cracks stay, then grown a little
     var feat = [Bool](repeating: false, count: n)
     for i in 0..<n where mask.m[i] && lab[i] != blab[i] { feat[i] = true }
+    var core = [Bool](repeating: false, count: n)
+    for i in 0..<n where mask.m[i] && (sdist[i] < 1.5 || sdist[i] > 0.4 * lm[i]) { core[i] = true }
     func morph(_ a: [Bool], _ r: Int, grow: Bool) -> [Bool] {
         let f = boxBlur(a.map { $0 ? 1 : 0 }, w, h, radius: r)
         return f.map { grow ? $0 > 0.01 : $0 > 0.99 }
     }
     feat = morph(morph(feat, 1, grow: false), 3, grow: true)
+    for i in 0..<n where core[i] { feat[i] = true }
     for i in 0..<n where !mask.m[i] { feat[i] = false }
     var col = (0..<n).map { img.rgb($0 % w, $0 / w) }
     guard feat.contains(true) else { return col.map { $0 * 0.93 } }
@@ -1212,7 +1234,7 @@ func synthBackColours(_ img: RGBAImage, _ mask: Mask, front lab: [Int], back bla
             let rx = 2 * bx - i % w, ry = 2 * by - i / w
             if rx >= 0, ry >= 0, rx < w, ry < h, known[ry * w + rx] > 0 { d = hf[ry * w + rx] }
         }
-        col[i] = lf[i] + d * 0.85
+        col[i] = lf[i] + d * 0.6
     }
     return col.map { simd_clamp($0 * 0.93, V3(repeating: 0), V3(repeating: 1)) }
 }
@@ -2093,7 +2115,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     let rawColors = (P["raw"] ?? 0) > 0.5
     let inkLabel = palette.map { 0.3 * $0.x + 0.59 * $0.y + 0.11 * $0.z < 0.28 }
     // without a back picture the back is inferred from the front picture's own colours
-    let backRaw: [V3]? = (rawColors && back == nil) ? synthBackColours(front.img, front.mask, front: frontLab, back: backLabFront) : nil
+    let backRaw: [V3]? = (rawColors && back == nil) ? synthBackColours(front.img, front.mask, sdist: front.sdist, front: frontLab, back: backLabFront) : nil
     for (half, lab) in [(0, frontLab), (1, backLabFront)] {
         for Y in 0..<AH {
             let sy = (Float(Y) + 0.5) / Float(up) - 0.5
