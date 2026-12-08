@@ -1193,18 +1193,23 @@ func synthBackColours(_ img: RGBAImage, _ mask: Mask, sdist: [Float], front lab:
     // features that reach the outline (an eye on the side of the head): compact blobs whose
     // colour stands far from the body colour around them
     do {
+        // hue against the body's typical hue (brightness ignored: shading is not a feature);
+        // only on the thick parts (head, body) so thin horns and claws keep their colour
+        func chroma(_ c: V3) -> V3 { c - V3(repeating: (c.x + c.y + c.z) / 3) }
+        var band: [V3] = []
+        for i in stride(from: 0, to: n, by: 2) where mask.m[i] && !feat[i] { band.append(chroma(col[i])) }
+        guard !band.isEmpty else { return col.map { $0 * 0.93 } }
+        let med = V3(band.map { $0.x }.sorted()[band.count / 2], band.map { $0.y }.sorted()[band.count / 2],
+                     band.map { $0.z }.sorted()[band.count / 2])
+        let maxLm = (0..<n).filter { mask.m[$0] }.map { lm[$0] }.max() ?? 1
         var odd = [Bool](repeating: false, count: n)
-        let r = max(6, R)
-        for _ in 0..<3 {  // re-estimate the body colour without the outliers found so far
-            let k0: [Float] = (0..<n).map { mask.m[$0] && !feat[$0] && !odd[$0] ? 1 : 0 }
-            let wb = boxBlur(k0, w, h, radius: r)
-            let cb = (0..<3).map { c in boxBlur((0..<n).map { k0[$0] * col[$0][c] }, w, h, radius: r) }
-            for i in 0..<n where mask.m[i] && !feat[i] && wb[i] > 0.05 {
-                if simd_length(col[i] - V3(cb[0][i], cb[1][i], cb[2][i]) / wb[i]) > 0.2 { odd[i] = true }
-            }
+        for i in 0..<n where mask.m[i] && !feat[i] && lm[i] > 0.5 * maxLm {
+            if simd_length(chroma(col[i]) - med) > 0.13 { odd[i] = true }
         }
         odd = morph(morph(odd, 1, grow: false), 4, grow: true)
-        for i in 0..<n where odd[i] && mask.m[i] { feat[i] = true }
+        let free = (0..<n).filter { mask.m[$0] && !feat[$0] }.count
+        let hit = (0..<n).filter { mask.m[$0] && !feat[$0] && odd[$0] }.count
+        if hit * 2 < free { for i in 0..<n where odd[i] && mask.m[i] { feat[i] = true } }  // never most of the body
     }
     // low frequencies: normalised blur of the known colours, finest scale that reaches
     let known: [Float] = (0..<n).map { mask.m[$0] && !feat[$0] ? 1 : 0 }
