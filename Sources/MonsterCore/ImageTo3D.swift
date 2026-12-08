@@ -1819,6 +1819,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     // nothing drawn: tentacles found in the silhouette are treated like drawn ones (round,
     // separate tubes instead of one inflated mass)
     let autoMarks = markPx.isEmpty
+    let dbgOn0 = ProcessInfo.processInfo.environment["MF_DEBUG"] != nil
     if ProcessInfo.processInfo.environment["MF_DEBUG"] != nil {   // probe: does Vision see a person / a face?
         if let pose = detectHumanPose(front.img) {
             print("  pose: " + pose.sorted { $0.key < $1.key }.map { "\($0.key)=(\(Int($0.value.p.x)),\(Int($0.value.p.y)) \(String(format: "%.2f", $0.value.c)))" }.joined(separator: " "))
@@ -1900,6 +1901,37 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         for i in r.indices.reversed() where i > r.count * 3 / 4 { r[i] = min(r[i], r[r.count * 3 / 4]) }
         strokes.append((k, pts, r, 0, k == "wing"))
     }
+    // ---- person: Apple's body pose finds shoulders, elbows, hands, head and eyes even on many
+    // drawings. Arms become limbs along shoulder -> elbow -> hand (drawn arms win), the head gets
+    // a real head shape with a nose, and the rig a human skeleton.
+    var personArms = 0
+    let pose: [String: (p: SIMD2<Float>, c: Float)] = (P["humanoid"] ?? 1) > 0.5 ? (detectHumanPose(front.img) ?? [:]) : [:]
+    func pj(_ n: String, _ minC: Float = 0.25) -> SIMD2<Float>? { pose[n].flatMap { $0.c >= minC ? $0.p : nil } }
+    let shoulderL = pj("left_shoulder_1_joint"), shoulderR = pj("right_shoulder_1_joint")
+    let isPerson = pj("head_joint", 0.4) != nil && shoulderL != nil && shoulderR != nil
+    let shoulderW: Float = (shoulderL != nil && shoulderR != nil) ? simd_distance(shoulderL!, shoulderR!) : 0
+    if isPerson && !markPx.contains(where: { $0.kind == "arm" }) && (P["limbs"] ?? 1) > 0.5 {
+        for side in ["left", "right"] {
+            guard let sh = pj("\(side)_shoulder_1_joint"), let el = pj("\(side)_forearm_joint", 0.2),
+                  let wr = pj("\(side)_hand_joint", 0.15) else { continue }
+            // the hand goes on past the wrist (about a third of the forearm)
+            let tip = wr + (wr - el) * 0.35
+            // start a little inside the shoulder so the arm grows out of the body
+            let root = sh + (sh - el) * 0.15
+            var pts: [SIMD2<Float>] = []
+            for (a, b) in [(root, el), (el, wr), (wr, tip)] {
+                let n = max(Int(simd_distance(a, b) / 1.5), 1)
+                for i in 0..<n { pts.append(a + (b - a) * (Float(i) / Float(n))) }
+            }
+            pts.append(tip)
+            let rU = max(1.8, 0.17 * shoulderW), rF = max(1.5, 0.13 * shoulderW)
+            let nU = max(Int(simd_distance(root, el) / 1.5), 1)
+            let r: [Float] = pts.indices.map { i in i < nU ? rU - (rU - rF) * Float(i) / Float(nU) : rF }
+            strokes.append(("arm", pts, r, 0, false))
+            personArms += 1
+        }
+    }
+    if dbgOn0 { print("  person: \(isPerson) arms \(personArms) shoulderW \(Int(shoulderW))") }
     var plateRegions: [Int: [Float]] = [:]   // stroke index -> signed distance map of its wing region
     var islandOwner = [Int](repeating: -1, count: front.mask.w * front.mask.h)  // pixel -> drawn part
     var bridges: [(si: Int, k: Int, p: SIMD2<Float>, r: Float)] = []   // island -> stroke point
@@ -1924,7 +1956,8 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         let core = front.sdist.max() ?? 1
         var m2 = front.mask
         // tubes: take their pixels out of the body silhouette
-        for st in strokes where !st.plate {
+        for (sti, st) in strokes.enumerated() where !st.plate {
+            let fromPose = sti >= strokes.count - personArms   // pose arms sit inside a merged outline
             for (i, p) in st.pts.enumerated() {
                 // a wide band along the limb (no flaps of silhouette left beside the tube), but
                 // tight at the tip so claws/toes beyond it stay attached to the tube's end
@@ -1938,7 +1971,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                         let d = simd_distance(SIMD2(Float(x), Float(y)), p)
                         // only pixels of something about as thick as this limb: the body next to
                         // the limb's root is thicker and stays
-                        if d <= rr && front.sdist[y * mw + x] <= st.r[i] * 1.25 + 1 { m2.m[y * mw + x] = false }
+                        if d <= rr && (fromPose ? d <= st.r[i] * 1.3 + 1 : front.sdist[y * mw + x] <= st.r[i] * 1.25 + 1) { m2.m[y * mw + x] = false }
                     }
                 }
             }
@@ -2085,7 +2118,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             }
             // nothing drawn: arms in front of the wings were hidden in the big silhouette. With the
             // wings taken out they stick out of the body: find them there and make them limbs
-            if autoMarks && (P["limbs"] ?? 1) > 0.5 {
+            if autoMarks && personArms == 0 && (P["limbs"] ?? 1) > 0.5 {
                 let bodyView = PreparedView(img: front.img, mask: largestBlob(m2))
                 let found = detectLimbs(bodyView, hints: RigHints(spec.imageHint ?? "")).limbs
                 for l in found where l.kind == .arm && l.path.count >= 6 {
@@ -2649,6 +2682,31 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         }
         return (V3((m.x - cx) * s, (by1 - m.y) * s, zc), rp * s)
     }
+    // person: a head shape (the inflated outline of hair and face is flat from the side) and a nose
+    var headE: (c: V3, r: V3)? = nil
+    var noseE: (c: V3, r: V3)? = nil
+    if isPerson, let hj = pj("head_joint", 0.4) {
+        let eL = pj("left_eye_joint", 0.3), eR = pj("right_eye_joint", 0.3)
+        let earL = pj("left_ear_joint", 0.2), earR = pj("right_ear_joint", 0.2)
+        let eyeMid = (eL != nil && eR != nil) ? (eL! + eR!) / 2 : hj
+        let eyeD = (eL != nil && eR != nil) ? simd_distance(eL!, eR!) : 0.35 * shoulderW
+        let headW = (earL != nil && earR != nil) ? max(simd_distance(earL!, earR!) * 1.15, 2.6 * eyeD) : 3.2 * eyeD
+        let rx = headW / 2, ry = rx * 1.12, rz = rx * 1.05
+        let c2 = SIMD2(eyeMid.x, eyeMid.y - 0.15 * ry)
+        let ry0 = min(max(Int(c2.y.rounded()), 0), front.mask.h - 1), cx0 = min(max(Int(c2.x.rounded()), 0), w - 1)
+        let frontZ = rowZ[ry0] + max(tMap[ry0 * w + cx0], 0) * rowK[ry0] * s
+        let cz = max(frontZ - rz * s, rowZ[ry0] - 0.3 * rz * s)
+        headE = (V3((c2.x - cx) * s, (by1 - c2.y) * s, cz), V3(rx, ry, rz) * s)
+        // nose: just below the eyes, on the front of the head
+        let np = SIMD2(eyeMid.x, eyeMid.y + 0.55 * eyeD)
+        let nr = 0.16 * eyeD * s
+        let headFrontZ = cz + rz * s * sqrt(max(0, 1 - pow((np.y - c2.y) / ry, 2)))
+        noseE = (V3((np.x - cx) * s, (by1 - np.y) * s, headFrontZ - 0.2 * nr), V3(nr, 1.6 * nr, 1.3 * nr))
+    }
+    func ellipsoid(_ p: V3, _ c: V3, _ r: V3) -> Float {
+        let q = (p - c) / r
+        return (simd_length(q) - 1) * min(r.x, min(r.y, r.z))
+    }
     func plateDist(_ pl: Plate, _ p: V3) -> Float {
         let (px, py) = toPix(p)
         let o = simd_max(simd_max(pl.lo - SIMD2(px, py), SIMD2(px, py) - pl.hi), SIMD2(0, 0))
@@ -2707,6 +2765,8 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         }
         for pl in plates { f = smin(f, plateDist(pl, p), pl.th) }
         for b in balls { f = min(f, simd_length(p - b.c) - b.r) }
+        if let he = headE { f = smin(f, ellipsoid(p, he.c, he.r), 0.25 * he.r.x) }
+        if let ne = noseE { f = smin(f, ellipsoid(p, ne.c, ne.r), 0.6 * ne.r.x) }
         return ground ? smax(f, -p.y, 0.05 * H) : f  // flat base with a rounded edge
     }
     /// which part a surface point belongs to: -1 body, else stroke index; and where along it (0...1)
@@ -2768,6 +2828,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     for y in 0..<front.mask.h { for x in 0..<w { maxDepth = max(maxDepth, tMap[y * w + x] * rowK[y] * s + abs(rowZ[y])) } }
     for tb in tubes { maxDepth = max(maxDepth, abs(tb.lo.z), abs(tb.hi.z)) }
     for b in balls { maxDepth = max(maxDepth, abs(b.c.z) + b.r) }
+    if let he = headE { maxDepth = max(maxDepth, abs(he.c.z) + he.r.z + 0.1 * H) }
     for pl in plates { maxDepth = max(maxDepth, abs(pl.z) + pl.th); for v in pl.zmap { maxDepth = max(maxDepth, abs(v) + pl.th) } }
     if relief != nil { maxDepth += 0.07 * H }
     if let bt = backT {
