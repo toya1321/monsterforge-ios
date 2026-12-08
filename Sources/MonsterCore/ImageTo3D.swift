@@ -598,8 +598,12 @@ func shadingRemap(_ views: [PreparedView], _ pal: [V3]) -> [Int] {
         let total = members.reduce(0) { $0 + count[$1] }
         var main = members.filter { count[$0] * 50 >= total }
         if main.isEmpty { main = members }
+        // median by painted area, not by number of palette entries: a glossy picture splits its
+        // light tones into many entries, which must not pull the body colour towards the highlight
         let sorted = main.sorted { hsv[$0].v < hsv[$1].v }
-        let rep = sorted[(sorted.count - 1) / 2 + (sorted.count % 2 == 0 ? 1 : 0)]
+        let mainTotal = sorted.reduce(0) { $0 + count[$1] }
+        var acc = 0, rep = sorted[sorted.count / 2]
+        for m in sorted { acc += count[m]; if acc * 2 >= mainTotal { rep = m; break } }
         for m in members { remap[m] = rep }
     }
     return remap
@@ -692,7 +696,9 @@ func mergeShading(_ lab: [Int], _ mask: Mask, _ pal: [V3], insideDist: [Float], 
         var main = area.keys.filter { area[$0]! * 50 >= total }
         if main.isEmpty { main = Array(area.keys) }
         let sorted = main.sorted { hsv[$0].v < hsv[$1].v }
-        let rep = sorted[sorted.count / 2]
+        let mainTotal = sorted.reduce(0) { $0 + area[$1]! }
+        var acc = 0, rep = sorted[sorted.count / 2]
+        for l in sorted { acc += area[l]!; if acc * 2 >= mainTotal { rep = l; break } }
         for m in members { for p in pixels[m] { out[p] = rep } }
     }
     return out
@@ -2499,7 +2505,11 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     let delightOn = (P["delight"] ?? 1) > 0.5
     let frontPaint = delightOn ? smoothPaint(front.img, front.mask) : front.img
     for i in 0..<(front.mask.w * front.mask.h) where front.mask.m[i] { samples.append(frontPaint.rgb(i % w, i / w)) }
-    if let bv = back { for i in 0..<(bv.mask.w * bv.mask.h) where bv.mask.m[i] { samples.append(bv.img.rgb(i % bv.mask.w, i / bv.mask.w)) } }
+    if let bv = back {  // same treatment as the front, and half the weight: the front decides the colours
+        let bp = delightOn ? smoothPaint(bv.img, bv.mask) : bv.img
+        var c = 0
+        for i in 0..<(bv.mask.w * bv.mask.h) where bv.mask.m[i] { if c % 2 == 0 { samples.append(bp.rgb(i % bv.mask.w, i / bv.mask.w)) }; c += 1 }
+    }
     var palette = quantize(samples, k: min(max(ncol, 2), 16))
     // drop tiny clusters (anti-aliasing colours) by merging them into their nearest neighbour
     do {
