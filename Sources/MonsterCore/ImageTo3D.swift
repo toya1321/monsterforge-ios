@@ -1987,72 +1987,60 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                     if x >= 0, y >= 0, x < mw, y < mhh { owner[y * mw + x] = -2; seed(y * mw + x, wi) }
                 }
             }
-            // with the depth model: a wing lies behind the body, so the wing cannot take what sits
-            // at the body's depth (torso, arms, hair in front) and the body cannot take what lies
-            // clearly behind it. Body depth per row = median depth of the body seed in that row.
-            var refD = [Float](repeating: -1, count: mhh)
-            if let D = depthN, (P["wingDepth"] ?? 1) > 0.5 {
-                var rows = [[Float]](repeating: [], count: mhh)
-                for i in 0..<(mw * mhh) where owner[i] == -1 { rows[i / mw].append(D[i]) }
-                for y in 0..<mhh where rows[y].count >= 3 { let r = rows[y].sorted(); refD[y] = r[r.count / 2] }
-                // fill rows without seed from the nearest row that has one
-                var last: Float = -1
-                for y in 0..<mhh { if refD[y] >= 0 { last = refD[y] } else { refD[y] = last } }
-                last = -1
-                for y in stride(from: mhh - 1, through: 0, by: -1) { if refD[y] >= 0 { last = refD[y] } else { refD[y] = last } }
-            }
-            // the wing is held back only near the body (where torso, hair and arms are); further
-            // out the depth model is unreliable (wing tips often read as near)
-            let seedM = owner.map { $0 == -1 }
-            let distB = edt(seedM.map { !$0 }, mw, mhh)
-            let near = 0.22 * front.heightPx
-            // wings hang at most a little below their root (about 0.8 of how far they rise above it)
+            // Competing growth (Dijkstra) from the body and the wing seeds. With the depth model a
+            // step in depth is expensive to cross: the body does not spill down onto a wing lying
+            // behind it, and a wing does not climb up onto the torso, arms or hair in front of it.
+            // Wings also hang at most a little below their root.
             var wingMaxY = [Int: Float]()
             for wi in wingIdx {
                 let pts = strokes[wi].pts
                 let rootY = pts[0].y, topY = pts.map { $0.y }.min() ?? rootY
                 wingMaxY[wi] = rootY + 0.8 * max(rootY - topY, 0.15 * front.heightPx)
             }
-            func allowed(_ i: Int, _ who: Int) -> Bool {
-                if who >= 0, let my = wingMaxY[who], Float(i / mw) > my { return false }
-                guard let D = depthN, refD[i / mw] >= 0 else { return true }
-                let r = refD[i / mw]
-                if who >= 0 { return distB[i] > near || D[i] < r - 0.05 }
-                return D[i] > r - 0.07
+            let K: Float = (depthN != nil && (P["wingDepth"] ?? 1) > 0.5) ? 1.2 * front.heightPx : 0
+            var cost = [Float](repeating: .infinity, count: mw * mhh)
+            for i in q { cost[i] = 0 }
+            var final = [Bool](repeating: false, count: mw * mhh)
+            // binary heap of (cost, pixel)
+            var heap: [(Float, Int)] = q.map { (0, $0) }
+            func push(_ e: (Float, Int)) {
+                heap.append(e); var i = heap.count - 1
+                while i > 0 { let p = (i - 1) / 2; if heap[p].0 <= heap[i].0 { break }; heap.swapAt(p, i); i = p }
             }
-            var head = 0
-            var deferred: [Int] = []
-            while head < q.count || !deferred.isEmpty {
-                if head >= q.count {   // what neither side may take by depth goes to the nearest anyway
-                    for p in deferred where owner[p] == -2 { owner[p] = -3 }
-                    deferred.removeAll()
-                    if head >= q.count { break }
+            func pop() -> (Float, Int) {
+                let top = heap[0]; let last = heap.removeLast()
+                if !heap.isEmpty {
+                    heap[0] = last; var i = 0
+                    while true {
+                        let l = 2 * i + 1, r = l + 1; var m = i
+                        if l < heap.count && heap[l].0 < heap[m].0 { m = l }
+                        if r < heap.count && heap[r].0 < heap[m].0 { m = r }
+                        if m == i { break }; heap.swapAt(m, i); i = m
+                    }
                 }
-                let p = q[head]; head += 1
-                let x = p % mw, y = p / mw
+                return top
+            }
+            while !heap.isEmpty {
+                let (c, p) = pop()
+                if final[p] || c > cost[p] { continue }
+                final[p] = true
+                let who = owner[p], x = p % mw, y = p / mw
                 for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                     let nx = x + dx, ny = y + dy
                     if nx < 0 || ny < 0 || nx >= mw || ny >= mhh { continue }
                     let j = ny * mw + nx
-                    if owner[j] == -2 && m2.m[j] && !allowed(j, owner[p]) { deferred.append(j); continue }
-                    seed(j, owner[p])
-                }
-            }
-            // pixels blocked for everybody: plain nearest-owner fill
-            do {
-                var q2: [Int] = (0..<(mw * mhh)).filter { owner[$0] >= -1 }
-                var h2 = 0
-                while h2 < q2.count {
-                    let p = q2[h2]; h2 += 1
-                    let x = p % mw, y = p / mw
-                    for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                        let nx = x + dx, ny = y + dy
-                        if nx < 0 || ny < 0 || nx >= mw || ny >= mhh { continue }
-                        let j = ny * mw + nx
-                        if m2.m[j] && owner[j] < -1 { owner[j] = owner[p]; q2.append(j) }
+                    guard m2.m[j], !final[j] else { continue }
+                    if who >= 0, let my = wingMaxY[who], Float(ny) > my { continue }
+                    var step: Float = 1
+                    if K > 0, let D = depthN {
+                        let dd = D[j] - D[p]
+                        step += who >= 0 ? K * max(dd, 0) : K * max(-dd, 0)
                     }
+                    if c + step < cost[j] { cost[j] = c + step; owner[j] = who; push((c + step, j)) }
                 }
             }
+            // anything left unreached (below every wing, cut off) is body
+            for i in 0..<(mw * mhh) where m2.m[i] && owner[i] == -2 { owner[i] = -1 }
             if let D = depthN { debugPGM("depth_\(spec.name)", D, mw, mhh) }
             debugPGM("owner_\(spec.name)", owner.map { $0 == -1 ? 1 : $0 >= 0 ? 0.5 : 0 }, mw, mhh)
             for wi in wingIdx {
