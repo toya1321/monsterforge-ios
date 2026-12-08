@@ -1193,15 +1193,17 @@ func synthBackColours(_ img: RGBAImage, _ mask: Mask, sdist: [Float], front lab:
     // features that reach the outline (an eye on the side of the head): compact blobs whose
     // colour stands far from the body colour around them
     do {
-        let k0: [Float] = (0..<n).map { mask.m[$0] && !feat[$0] ? 1 : 0 }
-        let r = max(6, R)
-        let wb = boxBlur(k0, w, h, radius: r)
-        let cb = (0..<3).map { c in boxBlur((0..<n).map { k0[$0] * col[$0][c] }, w, h, radius: r) }
         var odd = [Bool](repeating: false, count: n)
-        for i in 0..<n where k0[i] > 0 && wb[i] > 0.05 {
-            if simd_length(col[i] - V3(cb[0][i], cb[1][i], cb[2][i]) / wb[i]) > 0.22 { odd[i] = true }
+        let r = max(6, R)
+        for _ in 0..<3 {  // re-estimate the body colour without the outliers found so far
+            let k0: [Float] = (0..<n).map { mask.m[$0] && !feat[$0] && !odd[$0] ? 1 : 0 }
+            let wb = boxBlur(k0, w, h, radius: r)
+            let cb = (0..<3).map { c in boxBlur((0..<n).map { k0[$0] * col[$0][c] }, w, h, radius: r) }
+            for i in 0..<n where mask.m[i] && !feat[i] && wb[i] > 0.05 {
+                if simd_length(col[i] - V3(cb[0][i], cb[1][i], cb[2][i]) / wb[i]) > 0.2 { odd[i] = true }
+            }
         }
-        odd = morph(morph(odd, 2, grow: false), 4, grow: true)
+        odd = morph(morph(odd, 1, grow: false), 4, grow: true)
         for i in 0..<n where odd[i] && mask.m[i] { feat[i] = true }
     }
     // low frequencies: normalised blur of the known colours, finest scale that reaches
@@ -1249,6 +1251,14 @@ func synthBackColours(_ img: RGBAImage, _ mask: Mask, sdist: [Float], front lab:
             if rx >= 0, ry >= 0, rx < w, ry < h, known[ry * w + rx] > 0 { d = hf[ry * w + rx] }
         }
         col[i] = lf[i] + d * 0.6
+    }
+    // soften the filled area so the scale steps of the fill do not show as patches
+    let fm: [Float] = feat.map { $0 ? 1 : 0 }
+    let sm = (0..<3).map { c in boxBlur((0..<n).map { col[$0][c] }, w, h, radius: 2) }
+    let fb = boxBlur(fm, w, h, radius: 2)
+    for i in 0..<n where fb[i] > 0 {
+        let a = min(fb[i] * 1.5, 1)
+        col[i] = col[i] * (1 - a) + V3(sm[0][i], sm[1][i], sm[2][i]) * a
     }
     return col.map { simd_clamp($0 * 0.93, V3(repeating: 0), V3(repeating: 1)) }
 }
