@@ -1263,7 +1263,9 @@ func synthBackColours(_ img: RGBAImage, _ mask: Mask, sdist: [Float], front lab:
     // 5. the picture's own fine texture (scales, cracks, brush work) copied in whole patches: each
     //    filled region takes it from one offset where the body has plain texture, so it stays
     //    coherent instead of smeared; falls back to the mirrored outline texture
-    let tsrc: [Float] = (0..<n).map { mask.m[$0] && !detail[$0] && sdist[$0] >= 2 ? 1 : 0 }
+    // never from around the drawn details: a face is more than its eyes (brows, teeth, wrinkles)
+    let nearDetail = morph(detail, max(3, R * 3 / 2), grow: true)
+    let tsrc: [Float] = (0..<n).map { mask.m[$0] && !nearDetail[$0] && sdist[$0] >= 2 ? 1 : 0 }
     let t2 = boxBlur(tsrc, w, h, radius: 2)
     let tc2 = (0..<3).map { c in boxBlur((0..<n).map { tsrc[$0] * col[$0][c] }, w, h, radius: 2) }
     var fine = [V3](repeating: .zero, count: n)
