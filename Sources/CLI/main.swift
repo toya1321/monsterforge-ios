@@ -109,6 +109,11 @@ specs.append(imageSpec(name: "img_mochi_noground", front: "mochibun_front.png", 
 specs.append(imageSpec(name: "img_shaded_raw", front: "emberpup_front.png", params: ["delight": 0]))
 
 var failures = 0
+// MF_ONLY=prefix1,prefix2 generates only the matching specs (quick iterations in CI)
+if let only = ProcessInfo.processInfo.environment["MF_ONLY"], !only.isEmpty {
+    let ps = only.split(separator: ",").map(String.init)
+    specs = specs.filter { s in ps.contains { s.name.hasPrefix($0) } }
+}
 for spec in specs {
     let t0 = Date()
     print("> \(spec.name)")

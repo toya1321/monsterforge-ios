@@ -1,6 +1,11 @@
 name: Core (macOS CLI) - build, generate, validate
 on:
   workflow_dispatch:
+    inputs:
+      only:
+        description: "generate only specs whose name starts with these (comma separated)"
+        required: false
+        default: ""
   push:
     branches: [main]
     paths: ["Sources/**", "Package.swift", "tests/**", ".github/workflows/core.yml", "tools/fetch-depth-model.sh", "tools/fetch-ort.sh", "Vendor/**"]
@@ -33,7 +38,7 @@ jobs:
       - name: Generate test monsters
         run: |
           set -o pipefail
-          mkdir -p cli_out/dbg && MF_DEBUG=1 MF_SHAPE_MODEL_DIR=.shape MF_DEPTH_MODEL=.depth/DepthAnythingV2SmallF16.mlmodelc MF_DEBUG_DIR=cli_out/dbg .build/release/mfcli cli_out medium tests/images 2>&1 | tee generate.log
+          mkdir -p cli_out/dbg && MF_ONLY='${{ github.event.inputs.only }}' MF_DEBUG=1 MF_SHAPE_MODEL_DIR=.shape MF_DEPTH_MODEL=.depth/DepthAnythingV2SmallF16.mlmodelc MF_DEBUG_DIR=cli_out/dbg .build/release/mfcli cli_out medium tests/images 2>&1 | tee generate.log
       - name: Validate GLBs (independent validator)
         run: |
           set -o pipefail
