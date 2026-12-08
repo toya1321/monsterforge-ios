@@ -1779,7 +1779,11 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             case "wing": ringZ[si] = min(max(v, -0.35 * H), 0.35 * H)
             case "tail": ringZ[si] = min(max(v, -0.3 * H), 0)
             case "top": ringZ[si] = 0
-            default: ringZ[si] = min(max(v, -0.08 * H), 0.08 * H)
+            default:
+                // legs/arms: only the difference between the left and right one (which is in front)
+                let same = strokes.indices.filter { strokes[$0].kind == st.kind }
+                let m = same.map { rel[$0] }.reduce(0, +) / Float(max(same.count, 1))
+                ringZ[si] = min(max(0.6 * H * (rel[si] - m), -0.06 * H), 0.06 * H)
             }
         }
         if ProcessInfo.processInfo.environment["MF_DEBUG"] != nil {
