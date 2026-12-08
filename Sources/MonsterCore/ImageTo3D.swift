@@ -1819,6 +1819,14 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     // nothing drawn: tentacles found in the silhouette are treated like drawn ones (round,
     // separate tubes instead of one inflated mass)
     let autoMarks = markPx.isEmpty
+    if ProcessInfo.processInfo.environment["MF_DEBUG"] != nil {   // probe: does Vision see a person / a face?
+        if let pose = detectHumanPose(front.img) {
+            print("  pose: " + pose.sorted { $0.key < $1.key }.map { "\($0.key)=(\(Int($0.value.p.x)),\(Int($0.value.p.y)) \(String(format: "%.2f", $0.value.c)))" }.joined(separator: " "))
+        } else { print("  pose: none") }
+        if let face = detectFaceLandmarks(front.img) {
+            print("  face: box \(face["box"] ?? []) eyes \(face["leftEye"]?.count ?? 0)/\(face["rightEye"]?.count ?? 0) nose \(face["nose"]?.count ?? 0)")
+        } else { print("  face: none") }
+    }
     if markPx.isEmpty && (P["limbs"] ?? 1) > 0.5 {
         let hints = RigHints(spec.imageHint ?? "")
         let found = detectLimbs(front, hints: hints).limbs
