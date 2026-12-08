@@ -1842,6 +1842,94 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             rowK = k2; rowZ = z2
         }
     }
+    // ---- shape of the unseen side (no side/back picture) ----
+    // posture: rows the depth model sees nearer than the rest (a head pushed forward, a hunched
+    // back) move the whole cross-section forward, so the profile bends like the creature
+    var postureNote = ""
+    if side == nil, let D = depthN {
+        let hh = front.mask.h
+        var rowD = [Float](repeating: 0, count: hh), rowW = [Float](repeating: 0, count: hh)
+        var gD: Float = 0, gW: Float = 0
+        for y in 0..<hh {
+            var tmax: Float = 0
+            for x in 0..<w { tmax = max(tmax, tMap[y * w + x]) }
+            guard tmax > 0 else { continue }
+            for x in 0..<w where tMap[y * w + x] > 0.5 * tmax {
+                let wt = tMap[y * w + x]
+                rowD[y] += D[y * w + x] * wt; rowW[y] += wt
+            }
+            gD += rowD[y]; gW += rowW[y]
+        }
+        if gW > 0 {
+            let g = gD / gW
+            var off = (0..<hh).map { rowW[$0] > 0 ? rowD[$0] / rowW[$0] - g : 0 }
+            let rad = max(2, hh / 25)
+            for _ in 0..<2 {  // smooth along height (only over rows that have a body)
+                var o2 = off
+                for y in 0..<hh where rowW[y] > 0 {
+                    var a: Float = 0, c: Float = 0
+                    for yy in max(0, y - rad)...min(hh - 1, y + rad) where rowW[yy] > 0 { a += off[yy]; c += 1 }
+                    o2[y] = a / max(c, 1)
+                }
+                off = o2
+            }
+            var mx: Float = 0
+            for y in 0..<hh where rowW[y] > 0 {
+                let dz = min(max(0.35 * H * off[y], -0.08 * H), 0.08 * H)
+                rowZ[y] += dz; mx = max(mx, abs(dz))
+            }
+            postureNote = String(format: "posture ±%.3fH", mx / H)
+        }
+    }
+    // the back is rounder and fuller than the inflated front (a dome, not a lens), and creatures
+    // with limbs get a low ridge along the spine
+    var backT: [Float]? = nil
+    var spine: [Float]? = nil
+    if back == nil && side == nil {
+        let hh = front.mask.h
+        var lmT = tMap
+        let rr = max(3, hh / 30)
+        for pass in 0..<2 {
+            var o = lmT
+            for y in 0..<hh {
+                for x in 0..<w where tMap[y * w + x] > 0 {
+                    var m: Float = 0
+                    for d in -rr...rr {
+                        let xx = pass == 0 ? min(max(x + d, 0), w - 1) : x, yy = pass == 1 ? min(max(y + d, 0), hh - 1) : y
+                        m = max(m, lmT[yy * w + xx])
+                    }
+                    o[y * w + x] = m
+                }
+            }
+            lmT = o
+        }
+        backT = (0..<tMap.count).map { i in
+            let t = tMap[i]
+            guard t > 0, lmT[i] > 0 else { return t }
+            return min(lmT[i] * powf(t / lmT[i], 0.75), lmT[i])
+        }
+        let creature = strokes.contains { ["leg", "arm", "wing", "tail"].contains($0.kind) }
+        if creature {
+            let tg = tMap.max() ?? 0
+            var sp = [Float](repeating: 0, count: tMap.count)
+            for y in 0..<hh {
+                var a: Float = 0, c: Float = 0, l = w, r = 0
+                for x in 0..<w where tMap[y * w + x] > 0.55 * tg {
+                    let wt = tMap[y * w + x] * tMap[y * w + x]
+                    a += Float(x) * wt; c += wt; l = min(l, x); r = max(r, x)
+                }
+                guard c > 0, r > l else { continue }
+                let mid = a / c, sig = max(2, 0.12 * Float(r - l))
+                for x in l...r {
+                    let t = tMap[y * w + x]
+                    guard t > 0.4 * tg else { continue }
+                    let d = (Float(x) - mid) / sig
+                    sp[y * w + x] = 0.022 * H * expf(-d * d) * min(1, (t - 0.4 * tg) / (0.3 * tg))
+                }
+            }
+            spine = boxBlur(sp, w, hh, radius: 2)
+        }
+    }
     let cx = front.centerX, by1 = Float(front.y1)
     func toPix(_ p: V3) -> (Float, Float) { (p.x / s + cx, by1 - p.y / s) }
     // with ground contact everything below baseH is an extrusion of the cross-section at baseH:
@@ -2023,11 +2111,19 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             zRow += sh[min(max(Int(py.rounded()), 0), front.mask.h - 1) * w + min(max(Int(px.rounded()), 0), w - 1)]
         }
         let k = t > 0 ? kRow : 1
-        if let rl = relief, p.z > zRow, t > 0 {
-            let bump = front.bspline(rl, px, py, outside: 0)
-            return (p.z - zRow - (t * k * s + bump)) / max(k, 1)
+        if p.z > zRow {
+            if let rl = relief, t > 0 {
+                let bump = front.bspline(rl, px, py, outside: 0)
+                return (p.z - zRow - (t * k * s + bump)) / max(k, 1)
+            }
+            return (p.z - zRow - t * k * s) / max(k, 1)
         }
-        return (abs(p.z - zRow) - t * k * s) / max(k, 1)
+        if let bt = backT, t > 0 {
+            var tb = front.bspline(bt, px, py, outside: -1e3)
+            if let sp = spine { tb += front.bspline(sp, px, py, outside: 0) / max(k * s, 1e-6) }
+            return (zRow - p.z - tb * k * s) / max(k, 1)
+        }
+        return (zRow - p.z - t * k * s) / max(k, 1)
     }
     func field(_ p: V3) -> Float {
         var f = bodyField(p)
@@ -2099,6 +2195,8 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     for tb in tubes { maxDepth = max(maxDepth, abs(tb.lo.z), abs(tb.hi.z)) }
     for pl in plates { maxDepth = max(maxDepth, abs(pl.z) + pl.th) }
     if relief != nil { maxDepth += 0.07 * H }
+    if backT != nil { maxDepth += 0.06 * H }
+    if dbgOn { print("  back shape: \(backT != nil ? "dome" : "-") spine \(spine != nil) \(postureNote)") }
     let cell = max(H / Float(quality.res + 40), s * 0.6)
     let pad = 4 * cell + 4 * s  // the surface must never touch the grid border (would leave holes)
     let lo = V3((Float(front.x0) - cx) * s - pad, -pad, -maxDepth - pad)
