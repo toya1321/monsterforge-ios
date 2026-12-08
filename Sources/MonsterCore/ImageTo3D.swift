@@ -1817,11 +1817,20 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             return min(max((r1[i] - r2[i]) * 0.5 * H, -0.06 * H), 0.06 * H) * fade
         }
     }
+    // a part's front/back offset grows from its joint outwards, so the root stays in the body
+    func ramp(_ u: Float) -> Float { let x = min(max(u / 0.45, 0), 1); return x * x * (3 - 2 * x) }
+    // cut-off islands (claws, tail tips) move with the part they belong to
+    var islandShift: [Float]? = nil
+    if ringZ.contains(where: { $0 != 0 }) {
+        var sh = [Float](repeating: 0, count: islandOwner.count)
+        for i in 0..<sh.count where islandOwner[i] >= 0 && !strokes[islandOwner[i]].plate { sh[i] = ringZ[islandOwner[i]] }
+        islandShift = sh
+    }
     let tubeIdx0 = strokes.indices.filter { !strokes[$0].plate }
     var tubes: [Tube] = tubeIdx0.map { si in
-        let st = strokes[si], zr = ringZ[si]
-        return Tube(pts: st.pts.enumerated().filter { $0.offset % 2 == 0 || $0.offset == st.pts.count - 1 }.map { _, p in
-                 V3((p.x - cx) * s, (by1 - p.y) * s, zRowAt(p.y) + Float(st.layer) * zStep + zr) },
+        let st = strokes[si], zr = ringZ[si], nP = Float(max(st.pts.count - 1, 1))
+        return Tube(pts: st.pts.enumerated().filter { $0.offset % 2 == 0 || $0.offset == st.pts.count - 1 }.map { k, p in
+                 V3((p.x - cx) * s, (by1 - p.y) * s, zRowAt(p.y) + Float(st.layer) * zStep + zr * ramp(Float(k) / nP)) },
              r: st.r.enumerated().filter { $0.offset % 2 == 0 || $0.offset == st.r.count - 1 }.map { $0.element * s })
     }
     var tubeIdx = tubeIdx0
@@ -1829,8 +1838,9 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     // short bridges from each cut-off island (claw, toe) to the part it belongs to
     for b in bridges where !strokes[b.si].plate {
         let st = strokes[b.si], a = st.pts[b.k]
-        let za = zRowAt(a.y) + Float(st.layer) * zStep + ringZ[b.si]
-        let pa = V3((a.x - cx) * s, (by1 - a.y) * s, za), pb = V3((b.p.x - cx) * s, (by1 - b.p.y) * s, za)
+        let za = zRowAt(a.y) + Float(st.layer) * zStep + ringZ[b.si] * ramp(Float(b.k) / Float(max(st.pts.count - 1, 1)))
+        let pa = V3((a.x - cx) * s, (by1 - a.y) * s, za)
+        let pb = V3((b.p.x - cx) * s, (by1 - b.p.y) * s, zRowAt(b.p.y) + ringZ[b.si])
         let ra = min(st.r[b.k], b.r) * s
         tubes.append(Tube(pts: [pa, pb], r: [ra, b.r * s]))
         tubeIdx.append(b.si)
@@ -1876,7 +1886,11 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         // per-row depth scale/centre, interpolated between rows (nearest-row lookup made ridges)
         let yc = min(max(py, 0), Float(front.mask.h - 1))
         let r0 = min(Int(yc), front.mask.h - 1), r1 = min(r0 + 1, front.mask.h - 1), fr = yc - Float(r0)
-        let kRow = rowK[r0] * (1 - fr) + rowK[r1] * fr, zRow = rowZ[r0] * (1 - fr) + rowZ[r1] * fr
+        var zRow = rowZ[r0] * (1 - fr) + rowZ[r1] * fr
+        let kRow = rowK[r0] * (1 - fr) + rowK[r1] * fr
+        if let sh = islandShift {
+            zRow += sh[min(max(Int(py.rounded()), 0), front.mask.h - 1) * w + min(max(Int(px.rounded()), 0), w - 1)]
+        }
         let k = t > 0 ? kRow : 1
         if let rl = relief, p.z > zRow, t > 0 {
             let bump = front.bspline(rl, px, py, outside: 0)
@@ -2148,7 +2162,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         ? buildImageRig(front, H: H, s: s, cx: cx, by1: by1, hints: RigHints(spec.imageHint ?? ""),
                         marks: strokes.indices.map { si -> (String, [SIMD2<Float>], [Float], Float) in
                             let st = strokes[si]
-                            let z = plates.first { $0.si == si }.map { $0.z - zRowAt(st.pts[0].y) } ?? Float(st.layer) * zStep + ringZ[si]
+                            let z = plates.first { $0.si == si }.map { $0.z - zRowAt(st.pts[0].y) } ?? Float(st.layer) * zStep + ringZ[si] * 0.7
                             return (st.kind, st.pts, st.r, z)
                         },
                         zAt: { py in rowZ[min(max(Int(py.rounded()), 0), rowZ.count - 1)] },
