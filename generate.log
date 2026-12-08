@@ -1,0 +1,137 @@
+text -> 体型:ドラゴン / 属性:炎 / 色:赤 / 長い尻尾 / 尻尾 / 凶暴
+> user_angel
+  pose: head_joint=(150,90 0.86) left_ear_joint=(161,85 0.47) left_eye_joint=(155,84 0.88) left_forearm_joint=(178,136 0.78) left_hand_joint=(201,141 0.74) left_shoulder_1_joint=(163,112 0.66) left_upLeg_joint=(166,161 0.21) neck_1_joint=(146,112 0.58) right_ear_joint=(132,89 0.62) right_eye_joint=(143,86 0.87) right_forearm_joint=(132,139 0.43) right_hand_joint=(128,122 0.27) right_shoulder_1_joint=(130,113 0.51) right_upLeg_joint=(142,162 0.19) root=(154,162 0.20)
+2026-12-08 19:14:35.230 mfcli[5936:19991] FBBA: creating VNFaceBBoxAligner from VNFaceDetectorRevision2: VNFaceDetectorRevision2
+  face: none
+  limbs C=SIMD2<Float>(150.0, 219.0) Rb=50.6957 floor=271.0 H=239.0 cands=3
+    wing root=SIMD2<Float>(172.0, 122.0) tip=SIMD2<Float>(243.0, 44.0) len=87.0
+    wing root=SIMD2<Float>(120.0, 119.0) tip=SIMD2<Float>(64.0, 56.0) len=73.0
+    wing root=SIMD2<Float>(181.0, 121.0) tip=SIMD2<Float>(212.0, 143.0) len=32.0
+  person: true arms 2 shoulderW 32
+  strokes 4 layers [0, 0, 0, 0] body 15094/28179 groundBody true
+  tmap ok
+  depth body 0.6576587 parts ["wing:-0.06238189", "wing:-0.19348978", "arm:0.049465552", "arm:-0.049465552"]
+  back shape: - spine false 
+  t prep: 0.00s
+  t mesh 26204v: 2.44s
+  colours: painterly true raw true
+  t texture: 0.96s
+  t decimate: 0.82s
+  t fair: 0.10s
+  t normals: 0.02s
+  limbs C=SIMD2<Float>(150.0, 219.0) Rb=50.6957 floor=271.0 H=239.0 cands=3
+    wing root=SIMD2<Float>(172.0, 122.0) tip=SIMD2<Float>(243.0, 44.0) len=87.0
+    wing root=SIMD2<Float>(120.0, 119.0) tip=SIMD2<Float>(64.0, 56.0) len=73.0
+    wing root=SIMD2<Float>(181.0, 121.0) tip=SIMD2<Float>(212.0, 143.0) len=32.0
+  rig user_angel [image]: 腕2 翼2 bones=root,body,top,wing_R,wingtip_R,wing_L,wingtip_L,upper_arm_L,forearm_L,hand_L,upper_arm_R,forearm_R,hand_R
+user_angel medium: 5174 verts 9000 tris 13 bones 19 clips 23.1s
+> user_angel_marked
+  pose: head_joint=(150,90 0.86) left_ear_joint=(161,85 0.47) left_eye_joint=(155,84 0.88) left_forearm_joint=(178,136 0.78) left_hand_joint=(201,141 0.74) left_shoulder_1_joint=(163,112 0.66) left_upLeg_joint=(166,161 0.21) neck_1_joint=(146,112 0.58) right_ear_joint=(132,89 0.62) right_eye_joint=(143,86 0.87) right_forearm_joint=(132,139 0.43) right_hand_joint=(128,122 0.27) right_shoulder_1_joint=(130,113 0.51) right_upLeg_joint=(142,162 0.19) root=(154,162 0.20)
+  face: none
+  person: true arms 0 shoulderW 32
+  strokes 4 layers [0, 0, 0, 0] body 18513/28179 groundBody true
+  tmap ok
+  depth body 0.59522367 parts ["wing:-0.056817666", "wing:-0.13122344", "arm:0.06", "arm:-0.06"]
+  back shape: - spine false 
+  t prep: 0.00s
+  t mesh 26739v: 2.26s
+  colours: painterly true raw true
+  t texture: 0.89s
+  t decimate: 0.77s
+  t fair: 0.09s
+  t normals: 0.01s
+  limbs C=SIMD2<Float>(150.0, 219.0) Rb=50.6957 floor=271.0 H=239.0 cands=3
+    wing root=SIMD2<Float>(172.0, 122.0) tip=SIMD2<Float>(243.0, 44.0) len=87.0
+    wing root=SIMD2<Float>(120.0, 119.0) tip=SIMD2<Float>(64.0, 56.0) len=73.0
+    wing root=SIMD2<Float>(181.0, 121.0) tip=SIMD2<Float>(212.0, 143.0) len=32.0
+  rig user_angel_marked [image]: 腕2 翼2 bones=root,body,top,wing_R,wingtip_R,wing_L,wingtip_L,upper_arm_L,forearm_L,hand_L,upper_arm_R,forearm_R,hand_R
+user_angel_marked medium: 5051 verts 9000 tris 13 bones 19 clips 10.7s
+> user_angel_front_only
+  pose: head_joint=(150,90 0.86) left_ear_joint=(161,85 0.47) left_eye_joint=(155,84 0.88) left_forearm_joint=(178,136 0.78) left_hand_joint=(201,141 0.74) left_shoulder_1_joint=(163,112 0.66) left_upLeg_joint=(166,161 0.21) neck_1_joint=(146,112 0.58) right_ear_joint=(132,89 0.62) right_eye_joint=(143,86 0.87) right_forearm_joint=(132,139 0.43) right_hand_joint=(128,122 0.27) right_shoulder_1_joint=(130,113 0.51) right_upLeg_joint=(142,162 0.19) root=(154,162 0.20)
+  face: none
+  limbs C=SIMD2<Float>(150.0, 219.0) Rb=50.6957 floor=271.0 H=239.0 cands=3
+    wing root=SIMD2<Float>(172.0, 122.0) tip=SIMD2<Float>(243.0, 44.0) len=87.0
+    wing root=SIMD2<Float>(120.0, 119.0) tip=SIMD2<Float>(64.0, 56.0) len=73.0
+    wing root=SIMD2<Float>(181.0, 121.0) tip=SIMD2<Float>(212.0, 143.0) len=32.0
+  person: true arms 2 shoulderW 32
+  strokes 4 layers [0, 0, 0, 0] body 15094/28179 groundBody true
+  tmap ok
+  depth body 0.6576587 parts ["wing:-0.06238189", "wing:-0.19348978", "arm:0.049465552", "arm:-0.049465552"]
+  back shape: dome spine true shapeAI 62.2s thick-ratio 0.89 weight 1.00 lean ±0.046H
+  t prep: 0.00s
+  t mesh 28657v: 2.65s
+  colours: painterly true raw true
+  t texture: 0.66s
+  t decimate: 0.84s
+  t fair: 0.13s
+  t normals: 0.02s
+  limbs C=SIMD2<Float>(150.0, 219.0) Rb=50.6957 floor=271.0 H=239.0 cands=3
+    wing root=SIMD2<Float>(172.0, 122.0) tip=SIMD2<Float>(243.0, 44.0) len=87.0
+    wing root=SIMD2<Float>(120.0, 119.0) tip=SIMD2<Float>(64.0, 56.0) len=73.0
+    wing root=SIMD2<Float>(181.0, 121.0) tip=SIMD2<Float>(212.0, 143.0) len=32.0
+  rig user_angel_front_only [image]: 腕2 翼2 bones=root,body,top,wing_R,wingtip_R,wing_L,wingtip_L,upper_arm_L,forearm_L,hand_L,upper_arm_R,forearm_R,hand_R
+user_angel_front_only medium: 5103 verts 9000 tris 13 bones 19 clips 73.1s
+> user_demon
+  pose: head_joint=(144,118 0.30) left_ear_joint=(149,113 0.18) left_eye_joint=(148,115 0.25) left_foot_joint=(185,227 0.57) left_forearm_joint=(178,139 0.44) left_hand_joint=(191,151 0.36) left_leg_joint=(179,198 0.81) left_shoulder_1_joint=(165,129 0.54) left_upLeg_joint=(161,166 0.71) neck_1_joint=(146,131 0.63) right_ear_joint=(135,115 0.28) right_eye_joint=(141,115 0.30) right_foot_joint=(132,206 0.41) right_forearm_joint=(109,150 0.81) right_hand_joint=(91,160 0.65) right_leg_joint=(119,196 0.80) right_shoulder_1_joint=(128,132 0.72) right_upLeg_joint=(145,168 0.68) root=(153,167 0.70)
+  face: none
+  person: false arms 0 shoulderW 37
+  strokes 9 layers [0, 0, 0, 0, 0, 0, 0, 0, 1] body 3521/15758 groundBody true
+  tmap ok
+  depth body 0.6967456 parts ["wing:-0.10102959", "wing:-0.09835217", "top:0.0", "top:0.0", "arm:-0.006473199", "arm:0.006473199", "leg:-0.01351677", "leg:0.01351677", "tail:-0.17402562"]
+  back shape: dome spine true shapeAI 42.8s thick-ratio 1.09 weight 1.00 lean ±0.060H
+  t prep: 0.00s
+  t mesh 16935v: 1.92s
+  colours: painterly true raw true
+  t texture: 0.47s
+  t decimate: 0.28s
+  t fair: 0.09s
+  t normals: 0.02s
+  limbs C=SIMD2<Float>(153.0, 123.0) Rb=30.54835 floor=251.0 H=201.0 cands=9
+    leg root=SIMD2<Float>(154.0, 155.0) tip=SIMD2<Float>(111.0, 239.0) len=100.0
+    leg root=SIMD2<Float>(155.0, 173.0) tip=SIMD2<Float>(202.0, 246.0) len=82.0
+    tentacle root=SIMD2<Float>(181.0, 202.0) tip=SIMD2<Float>(208.0, 212.0) len=28.0
+    tentacle root=SIMD2<Float>(126.0, 139.0) tip=SIMD2<Float>(79.0, 175.0) len=50.0
+    tentacle root=SIMD2<Float>(178.0, 141.0) tip=SIMD2<Float>(215.0, 168.0) len=42.0
+    top root=SIMD2<Float>(206.0, 86.0) tip=SIMD2<Float>(188.0, 55.0) len=33.0
+    top root=SIMD2<Float>(92.0, 85.0) tip=SIMD2<Float>(111.0, 54.0) len=33.0
+    wing root=SIMD2<Float>(75.0, 100.0) tip=SIMD2<Float>(50.0, 116.0) len=28.0
+    wing root=SIMD2<Float>(223.0, 100.0) tip=SIMD2<Float>(247.0, 114.0) len=26.0
+  rig user_demon [biped]: 脚2 腕2 翼2 尻尾1 頭の突起2 bones=hips,spine,chest,head,wing_R,wingtip_R,wing_L,wingtip_L,antenna0_0,antenna0_1,antenna0_2,antenna1_0,antenna1_1,antenna1_2,upper_arm_R,forearm_R,hand_R,upper_arm_L,forearm_L,hand_L,thigh_R,shin_R,foot_R,thigh_L,shin_L,foot_L,tail0_0,tail0_1,tail0_2,tail0_3,tail0_4,tail0_5
+user_demon medium: 5438 verts 9000 tris 32 bones 19 clips 51.6s
+> user_demon_auto
+  pose: head_joint=(144,118 0.30) left_ear_joint=(149,113 0.18) left_eye_joint=(148,115 0.25) left_foot_joint=(185,227 0.57) left_forearm_joint=(178,139 0.44) left_hand_joint=(191,151 0.36) left_leg_joint=(179,198 0.81) left_shoulder_1_joint=(165,129 0.54) left_upLeg_joint=(161,166 0.71) neck_1_joint=(146,131 0.63) right_ear_joint=(135,115 0.28) right_eye_joint=(141,115 0.30) right_foot_joint=(132,206 0.41) right_forearm_joint=(109,150 0.81) right_hand_joint=(91,160 0.65) right_leg_joint=(119,196 0.80) right_shoulder_1_joint=(128,132 0.72) right_upLeg_joint=(145,168 0.68) root=(153,167 0.70)
+  face: none
+  limbs C=SIMD2<Float>(153.0, 123.0) Rb=30.54835 floor=251.0 H=201.0 cands=9
+    leg root=SIMD2<Float>(154.0, 155.0) tip=SIMD2<Float>(111.0, 239.0) len=100.0
+    leg root=SIMD2<Float>(155.0, 173.0) tip=SIMD2<Float>(202.0, 246.0) len=82.0
+    tentacle root=SIMD2<Float>(181.0, 202.0) tip=SIMD2<Float>(208.0, 212.0) len=28.0
+    tentacle root=SIMD2<Float>(126.0, 139.0) tip=SIMD2<Float>(79.0, 175.0) len=50.0
+    tentacle root=SIMD2<Float>(178.0, 141.0) tip=SIMD2<Float>(215.0, 168.0) len=42.0
+    top root=SIMD2<Float>(206.0, 86.0) tip=SIMD2<Float>(188.0, 55.0) len=33.0
+    top root=SIMD2<Float>(92.0, 85.0) tip=SIMD2<Float>(111.0, 54.0) len=33.0
+    arm root=SIMD2<Float>(75.0, 100.0) tip=SIMD2<Float>(50.0, 116.0) len=28.0
+    arm root=SIMD2<Float>(223.0, 100.0) tip=SIMD2<Float>(247.0, 114.0) len=26.0
+  person: false arms 0 shoulderW 37
+  strokes 5 layers [0, 1, 0, 0, 0] body 10060/15758 groundBody true
+  tmap ok
+  depth body 0.6250292 parts ["tentacle:-0.106240466", "tentacle:-0.013553834", "tentacle:0.08522434", "tentacle:-0.02020877", "tentacle:0.054778744"]
+  back shape: dome spine false posture ±0.060H
+  t prep: 0.00s
+  t mesh 26565v: 1.67s
+  colours: painterly true raw true
+  t texture: 0.47s
+  t decimate: 0.48s
+  t fair: 0.11s
+  t normals: 0.02s
+  limbs C=SIMD2<Float>(153.0, 123.0) Rb=30.54835 floor=251.0 H=201.0 cands=9
+    leg root=SIMD2<Float>(154.0, 155.0) tip=SIMD2<Float>(111.0, 239.0) len=100.0
+    leg root=SIMD2<Float>(155.0, 173.0) tip=SIMD2<Float>(202.0, 246.0) len=82.0
+    tentacle root=SIMD2<Float>(181.0, 202.0) tip=SIMD2<Float>(208.0, 212.0) len=28.0
+    tentacle root=SIMD2<Float>(126.0, 139.0) tip=SIMD2<Float>(79.0, 175.0) len=50.0
+    tentacle root=SIMD2<Float>(178.0, 141.0) tip=SIMD2<Float>(215.0, 168.0) len=42.0
+    top root=SIMD2<Float>(206.0, 86.0) tip=SIMD2<Float>(188.0, 55.0) len=33.0
+    top root=SIMD2<Float>(92.0, 85.0) tip=SIMD2<Float>(111.0, 54.0) len=33.0
+    arm root=SIMD2<Float>(75.0, 100.0) tip=SIMD2<Float>(50.0, 116.0) len=28.0
+    arm root=SIMD2<Float>(223.0, 100.0) tip=SIMD2<Float>(247.0, 114.0) len=26.0
+  rig user_demon_auto [image]: 腕2 頭の突起2 触手5 bones=root,body,top,antenna0_0,antenna0_1,antenna1_0,antenna1_1,upper_arm_R,forearm_R,hand_R,upper_arm_L,forearm_L,hand_L,tentacle0_0,tentacle0_1,tentacle0_2,tentacle0_3,tentacle0_4,tentacle0_5,tentacle1_0,tentacle1_1,tentacle1_2,tentacle1_3,tentacle2_0,tentacle2_1,tentacle2_2,tentacle3_0,tentacle3_1,tentacle3_2,tentacle3_3,tentacle4_0,tentacle4_1,tentacle4_2
+user_demon_auto medium: 5310 verts 9000 tris 33 bones 19 clips 26.0s

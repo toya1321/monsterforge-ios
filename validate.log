@@ -1,0 +1,15 @@
+{"file": "user_angel_front_only_lod1.glb", "verts": 2351, "tris": 4050, "joints": 13, "materials": 1, "animations": 19, "keyframes": 2964, "has_spec": true, "errors": []}
+{"file": "user_angel_front_only_lod2.glb", "verts": 981, "tris": 1620, "joints": 13, "materials": 1, "animations": 19, "keyframes": 2964, "has_spec": true, "errors": []}
+{"file": "user_angel_front_only.glb", "verts": 5103, "tris": 9000, "joints": 13, "materials": 1, "animations": 19, "keyframes": 2964, "has_spec": true, "errors": []}
+{"file": "user_angel_lod1.glb", "verts": 2385, "tris": 4050, "joints": 13, "materials": 1, "animations": 19, "keyframes": 2964, "has_spec": true, "errors": []}
+{"file": "user_angel_lod2.glb", "verts": 996, "tris": 1620, "joints": 13, "materials": 1, "animations": 19, "keyframes": 2964, "has_spec": true, "errors": []}
+{"file": "user_angel_marked_lod1.glb", "verts": 2322, "tris": 4050, "joints": 13, "materials": 1, "animations": 19, "keyframes": 2964, "has_spec": true, "errors": []}
+{"file": "user_angel_marked_lod2.glb", "verts": 983, "tris": 1620, "joints": 13, "materials": 1, "animations": 19, "keyframes": 2964, "has_spec": true, "errors": []}
+{"file": "user_angel_marked.glb", "verts": 5051, "tris": 9000, "joints": 13, "materials": 1, "animations": 19, "keyframes": 2964, "has_spec": true, "errors": []}
+{"file": "user_angel.glb", "verts": 5174, "tris": 9000, "joints": 13, "materials": 1, "animations": 19, "keyframes": 2964, "has_spec": true, "errors": []}
+{"file": "user_demon_auto_lod1.glb", "verts": 2466, "tris": 4050, "joints": 33, "materials": 1, "animations": 19, "keyframes": 9516, "has_spec": true, "errors": []}
+{"file": "user_demon_auto_lod2.glb", "verts": 1040, "tris": 1620, "joints": 33, "materials": 1, "animations": 19, "keyframes": 9516, "has_spec": true, "errors": []}
+{"file": "user_demon_auto.glb", "verts": 5310, "tris": 9000, "joints": 33, "materials": 1, "animations": 19, "keyframes": 9516, "has_spec": true, "errors": []}
+{"file": "user_demon_lod1.glb", "verts": 2579, "tris": 4050, "joints": 32, "materials": 1, "animations": 19, "keyframes": 7582, "has_spec": true, "errors": []}
+{"file": "user_demon_lod2.glb", "verts": 1107, "tris": 1620, "joints": 32, "materials": 1, "animations": 19, "keyframes": 7582, "has_spec": true, "errors": []}
+{"file": "user_demon.glb", "verts": 5438, "tris": 9000, "joints": 32, "materials": 1, "animations": 19, "keyframes": 7582, "has_spec": true, "errors": []}
