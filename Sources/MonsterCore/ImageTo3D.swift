@@ -2570,7 +2570,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         for i in 0..<sd.count where sd[i] > -3 {
             let px = Float(i % w), py = i / w
             let u = min(abs(px - root.x) / maxLat, 1)
-            var tipZ = z - 0.4 * maxLat * s
+            var tipZ = z - 0.15 * maxLat * s
             let sy = sideRow(py)
             if sy >= 0, sideBack[sy] >= 0, let run = sideBody[sy] {
                 let back = (Float(sideBack[sy]) - sideCX) * sideScale
