@@ -28,6 +28,10 @@ specs.append(imageSpec(name: "img_front_only", front: "mossbun_front.png"))
 specs.append(imageSpec(name: "img_front_side_back", front: "mossbun_front.png", side: "mossbun_side.png",
                        back: "mossbun_back.png"))
 // glossy three views (big highlight on every view): the body colour must stay the mid tone
+// user's angel (three views, big feathered wings, long dress)
+specs.append(imageSpec(name: "user_angel", front: "user_angel_front.png", side: "user_angel_side.png",
+                       back: "user_angel_back.png", params: ["raw": 1], hint: "翼 二足"))
+specs.append(imageSpec(name: "user_angel_front_only", front: "user_angel_front.png", params: ["raw": 1], hint: "翼 二足"))
 specs.append(imageSpec(name: "img_gloss3", front: "glossblob_front.png", side: "glossblob_side.png",
                        back: "glossblob_back.png"))
 specs.append(imageSpec(name: "img_gloss3_raw", front: "glossblob_front.png", side: "glossblob_side.png",
