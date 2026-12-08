@@ -31,6 +31,13 @@ specs.append(imageSpec(name: "img_front_side_back", front: "mossbun_front.png", 
 // user's angel (three views, big feathered wings, long dress)
 specs.append(imageSpec(name: "user_angel", front: "user_angel_front.png", side: "user_angel_side.png",
                        back: "user_angel_back.png", params: ["raw": 1], hint: "翼 二足"))
+specs.append(imageSpec(name: "user_angel_marked", front: "user_angel_front.png", side: "user_angel_side.png",
+                       back: "user_angel_back.png", params: ["raw": 1], hint: "翼", marks: [
+    ImageMark(kind: "wing", points: [[0.42, 0.40], [0.35, 0.27], [0.25, 0.15], [0.14, 0.08], [0.07, 0.11], [0.06, 0.20]]),
+    ImageMark(kind: "wing", points: [[0.58, 0.40], [0.65, 0.27], [0.75, 0.15], [0.86, 0.07], [0.93, 0.10], [0.94, 0.20]]),
+    ImageMark(kind: "arm", points: [[0.585, 0.37], [0.62, 0.45], [0.68, 0.50], [0.78, 0.47]]),
+    ImageMark(kind: "arm", points: [[0.44, 0.37], [0.445, 0.45], [0.40, 0.42], [0.365, 0.375]]),
+    ImageMark(kind: "ball", points: [[0.32, 0.315], [0.42, 0.315]])]))
 specs.append(imageSpec(name: "user_angel_front_only", front: "user_angel_front.png", params: ["raw": 1], hint: "翼 二足"))
 specs.append(imageSpec(name: "img_gloss3", front: "glossblob_front.png", side: "glossblob_side.png",
                        back: "glossblob_back.png"))

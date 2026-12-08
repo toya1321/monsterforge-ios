@@ -12,6 +12,7 @@ struct MarkEditor: View {
     static let kinds: [(id: String, label: String, color: Color)] = [
         ("wing", "翼", .purple), ("tail", "尻尾", .orange), ("arm", "腕", .blue),
         ("leg", "脚", .green), ("tentacle", "触手", .pink), ("top", "耳・角", .teal),
+        ("ball", "玉(直径をなぞる)", .cyan),
     ]
     static func color(_ k: String) -> Color { kinds.first { $0.id == k }?.color ?? .gray }
     static func label(_ k: String) -> String { kinds.first { $0.id == k }?.label ?? k }

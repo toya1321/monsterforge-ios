@@ -2049,20 +2049,66 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     // per-row depth from the side view (scale + centre), else plain inflation
     var rowK = [Float](repeating: thick, count: front.mask.h)
     var rowZ = [Float](repeating: 0, count: front.mask.h)
+    // side picture rows matched to front rows, the body's run in each side row (wings, a held
+    // ball or an outstretched hand also show in the side view: they are not the body's depth),
+    // and the furthest-back point of the row (wings sweep back there)
+    var sideRow: (Int) -> Int = { _ in -1 }
+    var sideBody: [(l: Int, r: Int)?] = []
+    var sideBack: [Int] = []
+    var sideScale: Float = 1, sideCX: Float = 0
     if let sv = side {
         let ss = H / sv.heightPx
-        let scx = sv.centerX
-        for y in 0..<front.mask.h {
-            var tmax: Float = 0
-            for x in 0..<w { tmax = max(tmax, tMap[y * w + x]) }
-            let wy = Float(front.y1 - y) * s                    // world height of this row
-            let sy = Int((Float(sv.y1) - wy / ss).rounded())    // row in the side image
-            guard tmax > 0, sy >= 0, sy < sv.mask.h else { continue }
-            var zmin = Float.infinity, zmax = -Float.infinity
-            for x in 0..<sv.mask.w where sv.mask.m[sy * sv.mask.w + x] {
-                let z = (Float(x) - scx) * ss
-                zmin = min(zmin, z); zmax = max(zmax, z)
+        sideScale = ss
+        let sw = sv.mask.w, sh = sv.mask.h
+        sideRow = { y in
+            let wy = Float(front.y1 - y) * s
+            let sy = Int((Float(sv.y1) - wy / ss).rounded())
+            return sy >= 0 && sy < sh ? sy : -1
+        }
+        func runs(_ sy: Int) -> [(Int, Int)] {
+            var out: [(Int, Int)] = [], st = -1
+            for x in 0...sw {
+                let on = x < sw && sv.mask.m[sy * sw + x]
+                if on && st < 0 { st = x } else if !on && st >= 0 { if x - st >= 2 { out.append((st, x - 1)) }; st = -1 }
             }
+            return out
+        }
+        sideBody = [(l: Int, r: Int)?](repeating: nil, count: sh)
+        sideBack = [Int](repeating: -1, count: sh)
+        // from the bottom (body only, usually) upwards: keep the run that overlaps the one below
+        var prev: (Int, Int)? = nil
+        for sy in stride(from: sh - 1, through: 0, by: -1) {
+            let rs = runs(sy)
+            guard !rs.isEmpty else { continue }
+            sideBack[sy] = rs.map { $0.0 }.min()!
+            var pick = rs.max { ($0.1 - $0.0) < ($1.1 - $1.0) }!
+            if let p = prev {
+                var bestO = -1
+                for r in rs {
+                    let o = min(r.1, p.1) - max(r.0, p.0)
+                    if o > bestO { bestO = o; pick = r }
+                }
+                if bestO < 0 {
+                    let pc = (p.0 + p.1) / 2
+                    pick = rs.min { abs(($0.0 + $0.1) / 2 - pc) < abs(($1.0 + $1.1) / 2 - pc) }!
+                }
+            }
+            sideBody[sy] = (pick.0, pick.1); prev = pick
+        }
+        // depth reference: the body's middle (median over the rows), not the whole picture's
+        let cs = sideBody.compactMap { $0 }.map { Float($0.l + $0.r) / 2 }.sorted()
+        sideCX = cs.isEmpty ? sv.centerX : cs[cs.count / 2]
+        for y in 0..<front.mask.h {
+            var tmax: Float = 0, l = w, r = -1
+            for x in 0..<w where tMap[y * w + x] > 0 { tmax = max(tmax, tMap[y * w + x]); l = min(l, x); r = max(r, x) }
+            let sy = sideRow(y)
+            guard tmax > 0, sy >= 0, let run = sideBody[sy] else { continue }
+            // the front edge is the body's front; the body is never much deeper than it is wide
+            // (an arm or wing merged into the run behind it is cut off)
+            let halfW = Float(r - l + 1) / 2 * s
+            let zmax = (Float(run.r) + 0.5 - sideCX) * ss
+            var zmin = (Float(run.l) - 0.5 - sideCX) * ss
+            zmin = max(zmin, zmax - 2 * 1.3 * halfW)
             if zmax > zmin {
                 rowK[y] = min(max((zmax - zmin) / 2 / (tmax * s), 0.15), 6) * thick
                 rowZ[y] = (zmax + zmin) / 2
@@ -2417,8 +2463,10 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     }
     let tubeBlend = medR * 0.8 * s
     // wings: thin plates over their regions, set back behind the body where they attach
-    struct Plate { let si: Int; let sd: [Float]; let z: Float; let th: Float; let lo: SIMD2<Float>; let hi: SIMD2<Float> }
+    struct Plate { let si: Int; let sd: [Float]; let z: Float; let th: Float; let lo: SIMD2<Float>; let hi: SIMD2<Float>
+                   let zmap: [Float] }
     let cellEst = max(H / Float(quality.res + 40), s * 0.6)
+    let plateTh = max(0.016 * H, 1.3 * cellEst)
     let plates: [Plate] = strokes.indices.compactMap { si in
         guard let sd = plateRegions[si] else { return nil }
         let root = strokes[si].pts[0]
@@ -2430,14 +2478,51 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         }
         // with AI depth: where the picture puts the wing (never in front of the body's middle)
         let z = depthN != nil ? rowZ[ry] + min(max(ringZ[si], -1.2 * bodyHalf), -0.15 * bodyHalf) : rowZ[ry] - 0.45 * bodyHalf
-        return Plate(si: si, sd: sd, z: z, th: max(0.016 * H, 1.3 * cellEst), lo: lo, hi: hi)
+        // wings sweep back as they spread out: from the side picture (how far behind the body
+        // the side view reaches at that height), else a gentle ~22° sweep
+        var maxLat: Float = 1
+        for i in 0..<sd.count where sd[i] > -3 { maxLat = max(maxLat, abs(Float(i % w) - root.x)) }
+        var zm = [Float](repeating: z, count: sd.count)
+        for i in 0..<sd.count where sd[i] > -3 {
+            let px = Float(i % w), py = i / w
+            let u = min(abs(px - root.x) / maxLat, 1)
+            var tipZ = z - 0.4 * maxLat * s
+            let sy = sideRow(py)
+            if sy >= 0, sideBack[sy] >= 0, let run = sideBody[sy] {
+                let back = (Float(sideBack[sy]) - sideCX) * sideScale
+                let bodyBack = (Float(run.l) - sideCX) * sideScale
+                if back < bodyBack - 2 * s { tipZ = min(back + plateTh, z) }
+            }
+            zm[i] = z + (tipZ - z) * u
+        }
+        let zs = boxBlur(zm, w, front.mask.h, radius: 3)
+        return Plate(si: si, sd: sd, z: z, th: plateTh, lo: lo, hi: hi, zmap: zs)
+    }
+    // balls (an orb held in a hand, a gem): spheres across the drawn diameter, in front of the body
+    let balls: [(c: V3, r: Float)] = markPx.filter { $0.kind == "ball" && $0.pts.count >= 2 }.map { mk in
+        let a = mk.pts.first!, b = mk.pts.last!
+        let m = (a + b) / 2, rp = max(simd_distance(a, b) / 2, 2)
+        let ry = min(max(Int(m.y.rounded()), 0), front.mask.h - 1)
+        var half: Float = 0
+        for x in 0..<w { half = max(half, tMap[ry * w + x] * rowK[ry] * s) }
+        var zc = rowZ[ry] + 0.7 * half + 0.3 * rp * s
+        let sy = sideRow(ry)
+        if sy >= 0, let run = sideBody[sy], let sv = side {
+            // the side picture shows it: the run in front of the body at that height
+            var x = sv.mask.w - 1
+            while x > run.r && !sv.mask.m[sy * sv.mask.w + x] { x -= 1 }
+            if x > run.r + 2 { zc = (Float(x) + 0.5 - sideCX) * sideScale - rp * s }
+            else { zc = (Float(run.r) - sideCX) * sideScale + 0.3 * rp * s }
+        }
+        return (V3((m.x - cx) * s, (by1 - m.y) * s, zc), rp * s)
     }
     func plateDist(_ pl: Plate, _ p: V3) -> Float {
         let (px, py) = toPix(p)
         let o = simd_max(simd_max(pl.lo - SIMD2(px, py), SIMD2(px, py) - pl.hi), SIMD2(0, 0))
         if simd_length(o) > 4 { return simd_length(o) * s }
         let sdv = front.bspline(pl.sd, px, py, outside: -1e3)
-        return smax(abs(p.z - pl.z) - pl.th, -sdv * s, pl.th * 0.8)
+        let zc = front.bspline(pl.zmap, px, py, outside: pl.z)
+        return smax(abs(p.z - zc) - pl.th, -sdv * s, pl.th * 0.8)
     }
     func bodyField(_ p: V3) -> Float {
         let dy = p.y - baseH, kk = 0.05 * H  // smooth clamp: no crease where the extrusion meets the body
@@ -2488,6 +2573,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             f = smin(f, d, tubeBlend)
         }
         for pl in plates { f = smin(f, plateDist(pl, p), pl.th) }
+        for b in balls { f = min(f, simd_length(p - b.c) - b.r) }
         return ground ? smax(f, -p.y, 0.05 * H) : f  // flat base with a rounded edge
     }
     /// which part a surface point belongs to: -1 body, else stroke index; and where along it (0...1)
@@ -2548,7 +2634,8 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     var maxDepth: Float = 0
     for y in 0..<front.mask.h { for x in 0..<w { maxDepth = max(maxDepth, tMap[y * w + x] * rowK[y] * s + abs(rowZ[y])) } }
     for tb in tubes { maxDepth = max(maxDepth, abs(tb.lo.z), abs(tb.hi.z)) }
-    for pl in plates { maxDepth = max(maxDepth, abs(pl.z) + pl.th) }
+    for b in balls { maxDepth = max(maxDepth, abs(b.c.z) + b.r) }
+    for pl in plates { maxDepth = max(maxDepth, abs(pl.z) + pl.th); for v in pl.zmap { maxDepth = max(maxDepth, abs(v) + pl.th) } }
     if relief != nil { maxDepth += 0.07 * H }
     if let bt = backT {
         for y in 0..<front.mask.h { for x in 0..<w { maxDepth = max(maxDepth, bt[y * w + x] * rowK[y] * s + abs(rowZ[y])) } }
