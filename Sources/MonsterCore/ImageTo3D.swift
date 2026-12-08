@@ -1993,9 +1993,10 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         let cxp = min(max(px, 0.5), Float(w) - 0.5), cyp = min(max(py, 0.5), Float(fh) - 0.5)
         return SIMD2((cxp + (back ? Float(w) : 0)) / Float(2 * w), cyp / Float(fh))
     }, behind: { p in
-        let (_, py) = toPix(p)
-        let ry = min(max(Int(py.rounded()), 0), fh - 1)
-        return p.z < rowZ[ry]
+        // facing away from the viewer of the front picture (by the surface normal, so a limb or
+        // wing set back in depth still shows the picture on its front)
+        let e = cell * 0.5
+        return field(p + V3(0, 0, e)) < field(p - V3(0, 0, e))
     })
     func label(_ p: V3) -> Int {
         let (px, py) = toPix(p)
