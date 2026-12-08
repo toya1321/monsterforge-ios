@@ -1,0 +1,394 @@
+"""MonsterForge PC: local web app (http://127.0.0.1:8791) that drives ComfyUI and the rigger."""
+import base64, io, json, os, re, shutil, subprocess, sys, threading, time, traceback, uuid, webbrowser
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from . import comfy, process, rig
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WEB = os.path.join(ROOT, "web")
+PROJ = os.path.join(ROOT, "projects")
+CFG_PATH = os.path.join(ROOT, "config.json")
+DEFAULT_CFG = {"port": 8791, "comfy_url": "http://127.0.0.1:8188",
+               "comfy_dir": os.path.join(ROOT, "ComfyUI_windows_portable"), "comfy_args": "", "start_comfy": True}
+
+
+def load_cfg():
+    cfg = dict(DEFAULT_CFG)
+    if os.path.exists(CFG_PATH):
+        try:
+            cfg.update(json.load(open(CFG_PATH, encoding="utf-8")))
+        except Exception:
+            pass
+    return cfg
+
+
+CFG = load_cfg()
+COMFY = comfy.Comfy(CFG["comfy_url"], os.path.join(CFG["comfy_dir"], "ComfyUI"))
+GEN_LOCK = threading.Lock()
+STATE = {}          # project id -> live status
+STATE_LOCK = threading.Lock()
+COMFY_PROC = None
+
+
+def pdir(pid):
+    if not re.fullmatch(r"[0-9a-f]{12}", pid or ""):
+        raise ValueError("bad id")
+    return os.path.join(PROJ, pid)
+
+
+def meta_path(pid): return os.path.join(pdir(pid), "project.json")
+
+
+def load_meta(pid):
+    with open(meta_path(pid), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_meta(pid, m):
+    tmp = meta_path(pid) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(m, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, meta_path(pid))
+
+
+def status(pid, stage=None, msg=None, log=None, error=None):
+    with STATE_LOCK:
+        s = STATE.setdefault(pid, {"stage": "idle", "msg": "", "log": [], "error": None})
+        if stage is not None:
+            s["stage"] = stage
+        if msg is not None:
+            s["msg"] = msg
+        if log is not None:
+            s["log"].append(time.strftime("%H:%M:%S ") + log); s["log"] = s["log"][-200:]
+            print(f"[{pid[:6]}] {log}", flush=True)
+        if error is not None:
+            s["error"] = error
+        return dict(s)
+
+
+def models_status():
+    base = os.path.join(CFG["comfy_dir"], "ComfyUI", "models")
+    out = {}
+    for group, lst in (("common", comfy.MODELS_COMMON), ("single", comfy.MODELS_SINGLE), ("multi", comfy.MODELS_MULTI),
+                       ("trellis", comfy.MODELS_TRELLIS)):
+        out[group] = all(os.path.exists(os.path.join(base, d, f)) for d, f, _ in lst)
+    return out
+
+
+# ------------------------------------------------------------------ pipeline steps
+def settings_of(m):
+    s = m.setdefault("settings", {})
+    s.setdefault("kind", "humanoid"); s.setdefault("wings", False); s.setdefault("tail", False); s.setdefault("skirt", False)
+    s.setdefault("yaw", 0); s.setdefault("up", "y"); s.setdefault("height", 1.7)
+    return s
+
+
+def prepare(pid, regrab=True):
+    m = load_meta(pid); s = settings_of(m); d = pdir(pid)
+    status(pid, "prepare", "形を整えています", log="向きと大きさを整え、関節を自動配置")
+    mesh = process.load_normalised(os.path.join(d, "raw.glb"), s["yaw"], s["up"], s["height"])
+    from . import glb
+    glb.write_glb(os.path.join(d, "norm.glb"), mesh)
+    if regrab or not m.get("markers"):
+        m["markers"] = process.guess(mesh, s["kind"], s["wings"], s["tail"])
+    m["stage"] = "markers"; m.pop("rigged", None); m["rev"] = m.get("rev", 0) + 1
+    save_meta(pid, m)
+    status(pid, "markers", "関節の位置を確認してください", log="関節を配置しました")
+
+
+def build_rig(pid):
+    m = load_meta(pid); s = settings_of(m); d = pdir(pid)
+    status(pid, "rigging", "ボーンとモーションを作成中", log="ボーン・ウェイト・モーションを作成")
+    mesh = process.load_normalised(os.path.join(d, "raw.glb"), s["yaw"], s["up"], s["height"])
+    need = rig.all_markers(s["kind"], s["wings"], s["tail"])
+    mk = {k: v for k, v in (m.get("markers") or {}).items()}
+    if any(k not in mk for k in need):
+        guess = process.guess(mesh, s["kind"], s["wings"], s["tail"])
+        for k in need:
+            mk.setdefault(k, guess[k])
+    out = os.path.join(d, "rigged.glb")
+    skel, clips = process.build(mesh, mk, s["kind"], s["wings"], s["tail"], out, s["height"],
+                                log=lambda t: status(pid, log=t), skirt=s["skirt"])
+    m["markers"] = mk; m["rigged"] = True; m["clips"] = [c["name"] for c in clips]; m["stage"] = "done"
+    save_meta(pid, m)
+    status(pid, "done", "完成しました", log="完成")
+
+
+def generate(pid):
+    m = load_meta(pid); d = pdir(pid); g = m["gen"]
+    try:
+        with GEN_LOCK:
+            status(pid, "generate", "ComfyUIに接続中", log="3D生成を開始")
+            if not COMFY.alive():
+                raise comfy.ComfyError("ComfyUIに接続できません。ComfyUIが起動しているか確認してください")
+            from PIL import Image, ImageOps
+            names = {}
+            views = {k: os.path.join(d, k + ".png") for k in ("front", "side", "back", "side2") if os.path.exists(os.path.join(d, k + ".png"))}
+            for k, p in views.items():
+                names[k] = COMFY.upload(open(p, "rb").read(), f"mf_{pid}_{k}.png")
+
+            def mirrored(path, tag):
+                im = ImageOps.mirror(Image.open(path)); b = io.BytesIO(); im.save(b, "PNG")
+                return COMFY.upload(b.getvalue(), f"mf_{pid}_{tag}_mirror.png")
+            if "side" in names or "back" in names or "side2" in names:
+                # Pixal3D multi-view slots: left = creature facing right, right = creature facing left
+                facing_right = g.get("side_facing", "right") == "right"
+                v = {"front": names["front"]}
+                if "back" in names:
+                    v["back"] = names["back"]
+                a = names.get("side"); b = names.get("side2")
+                if a:
+                    if facing_right:
+                        v["left"] = a; v["right"] = b or mirrored(views["side"], "side")
+                    else:
+                        v["right"] = a; v["left"] = b or mirrored(views["side"], "side")
+                elif b:
+                    v["left" if not facing_right else "right"] = b
+                api = COMFY.graph_multi(v, g["faces"], g["texres"], g.get("seed"))
+                status(pid, log=f"多視点モード({', '.join(sorted(v))})")
+            else:
+                api = COMFY.graph_single(names["front"], g.get("engine", "pixal3d"), g["faces"], g["texres"], g.get("seed"))
+                status(pid, log=f"1枚モード({g.get('engine', 'pixal3d')})")
+            try:
+                miss = COMFY.missing_nodes(api)
+            except Exception:
+                miss = []
+            if miss:
+                raise comfy.ComfyError("ComfyUIにノードがありません: " + ", ".join(miss) +
+                                       "\nComfyUIを最新版に更新してください(update_comfyui.bat をダブルクリック)")
+            t0 = time.time()
+            data = COMFY.run(api, on_status=lambda t: status(pid, msg="3Dモデル " + t))
+            with open(os.path.join(d, "raw.glb"), "wb") as f:
+                f.write(data)
+            status(pid, log=f"3Dモデル完成 ({len(data) // 1024} KB, {int(time.time() - t0)} 秒)")
+        prepare(pid)
+    except Exception as e:
+        traceback.print_exc()
+        msg = str(e)
+        if "out of memory" in msg.lower() or "allocation" in msg.lower():
+            msg += "\n→ VRAM不足です。詳細設定でテクスチャを1024、ポリゴン数を5万〜10万にして再実行するか、config.json の comfy_args に --lowvram を入れてください"
+        status(pid, "error", "失敗しました", log=f"エラー: {msg}", error=msg)
+
+
+def run_bg(pid, fn, *a):
+    def w():
+        try:
+            fn(pid, *a)
+        except Exception as e:
+            traceback.print_exc()
+            status(pid, "error", "失敗しました", log=f"エラー: {e}", error=str(e))
+    status(pid, error="")
+    threading.Thread(target=w, daemon=True).start()
+
+
+def new_project(name):
+    pid = uuid.uuid4().hex[:12]
+    os.makedirs(pdir(pid), exist_ok=True)
+    m = {"id": pid, "name": name or "monster", "created": time.time(), "stage": "new"}
+    save_meta(pid, m)
+    return pid, m
+
+
+def decode_image(data_url):
+    from PIL import Image
+    raw = base64.b64decode(data_url.split(",", 1)[1] if "," in data_url else data_url)
+    im = Image.open(io.BytesIO(raw))
+    im = im.convert("RGBA") if im.mode in ("RGBA", "LA", "P") else im.convert("RGB")
+    if max(im.size) > 2048:
+        im.thumbnail((2048, 2048))
+    b = io.BytesIO(); im.save(b, "PNG"); return b.getvalue()
+
+
+# ------------------------------------------------------------------ http
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def send(self, code, body, ctype="application/json; charset=utf-8", extra=None):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body, ensure_ascii=False).encode()
+        elif isinstance(body, str):
+            body = body.encode()
+        self.send_response(code); self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers(); self.wfile.write(body)
+
+    def body(self):
+        n = int(self.headers.get("Content-Length", "0") or 0)
+        return self.rfile.read(n) if n else b""
+
+    def do_GET(self):
+        try:
+            u = urllib.parse.urlparse(self.path); p = u.path
+            if p == "/" or p == "/index.html":
+                return self.send(200, open(os.path.join(WEB, "index.html"), "rb").read(), "text/html; charset=utf-8")
+            if p.startswith("/vendor/") or p.startswith("/utils/"):
+                fp = os.path.normpath(os.path.join(WEB, p.lstrip("/")))
+                if fp.startswith(WEB) and os.path.isfile(fp):
+                    return self.send(200, open(fp, "rb").read(), "text/javascript; charset=utf-8")
+                return self.send(404, {"error": "not found"})
+            if p == "/api/status":
+                gpu = None
+                alive = COMFY.alive()
+                if alive:
+                    try:
+                        st = COMFY.stats(); dv = (st.get("devices") or [{}])[0]
+                        gpu = {"name": dv.get("name"), "vram": dv.get("vram_total")}
+                    except Exception:
+                        pass
+                return self.send(200, {"comfy": alive, "gpu": gpu, "models": models_status(), "comfy_dir": CFG["comfy_dir"],
+                                       "templates": {k: {"label": v["label"]} for k, v in rig.TEMPLATES.items()}})
+            if p == "/api/projects":
+                out = []
+                if os.path.isdir(PROJ):
+                    for pid in os.listdir(PROJ):
+                        try:
+                            m = load_meta(pid)
+                            out.append({"id": pid, "name": m.get("name"), "created": m.get("created"), "stage": m.get("stage"),
+                                        "thumb": os.path.exists(os.path.join(pdir(pid), "front.png"))})
+                        except Exception:
+                            pass
+                out.sort(key=lambda x: -(x["created"] or 0))
+                return self.send(200, out)
+            m_ = re.fullmatch(r"/api/project/([0-9a-f]{12})(?:/(.*))?", p)
+            if m_:
+                pid, rest = m_.group(1), m_.group(2) or ""
+                if rest == "":
+                    m = load_meta(pid); s = settings_of(m)
+                    st = status(pid)
+                    if st["stage"] == "idle":
+                        st["stage"] = m.get("stage", "new")
+                    files = {f: os.path.exists(os.path.join(pdir(pid), f)) for f in
+                             ("front.png", "side.png", "back.png", "side2.png", "raw.glb", "norm.glb", "rigged.glb")}
+                    bones = [(h, t) for _, _, h, t in rig.bone_defs(s["kind"], s["wings"], s["tail"])]
+                    labels = {k: rig.LABELS.get(re.sub(r"_[LR]$", "", k), k) + ("(左)" if k.endswith("_L") else "(右)" if k.endswith("_R") else "")
+                              for k in rig.all_markers(s["kind"], s["wings"], s["tail"])}
+                    return self.send(200, {"meta": m, "status": st, "files": files, "bones": bones, "labels": labels,
+                                           "marker_names": rig.all_markers(s["kind"], s["wings"], s["tail"])})
+                if rest.startswith("file/"):
+                    fn = os.path.basename(rest[5:])
+                    fp = os.path.join(pdir(pid), fn)
+                    if not os.path.exists(fp):
+                        return self.send(404, {"error": "not found"})
+                    ct = "model/gltf-binary" if fn.endswith(".glb") else "image/png"
+                    extra = {}
+                    if "download" in urllib.parse.parse_qs(u.query):
+                        m = load_meta(pid)
+                        nice = re.sub(r"[^0-9A-Za-z_\-]+", "_", m.get("name") or "monster") or "monster"
+                        extra["Content-Disposition"] = f"attachment; filename=\"{nice}_rigged.glb\"; filename*=UTF-8''{urllib.parse.quote((m.get('name') or 'monster') + '_rigged.glb')}"
+                    return self.send(200, open(fp, "rb").read(), ct, extra)
+            self.send(404, {"error": "not found"})
+        except Exception as e:
+            traceback.print_exc(); self.send(500, {"error": str(e)})
+
+    def do_POST(self):
+        try:
+            p = urllib.parse.urlparse(self.path).path
+            if p == "/api/generate":
+                j = json.loads(self.body())
+                if not j.get("front"):
+                    return self.send(400, {"error": "正面の画像が必要です"})
+                pid, m = new_project(j.get("name"))
+                for k in ("front", "side", "back", "side2"):
+                    if j.get(k):
+                        open(os.path.join(pdir(pid), k + ".png"), "wb").write(decode_image(j[k]))
+                m["gen"] = {"engine": j.get("engine", "pixal3d"), "faces": int(j.get("faces", 150000)), "texres": int(j.get("texres", 2048)),
+                            "side_facing": j.get("side_facing", "right"), "seed": j.get("seed")}
+                m["settings"] = {"kind": j.get("kind", "humanoid"), "wings": bool(j.get("wings")), "tail": bool(j.get("tail")),
+                                 "skirt": bool(j.get("skirt")), "yaw": 0, "up": "y", "height": float(j.get("height", 1.7))}
+                m["stage"] = "generate"; save_meta(pid, m)
+                status(pid, "generate", "順番待ち")
+                threading.Thread(target=generate, args=(pid,), daemon=True).start()
+                return self.send(200, {"id": pid})
+            if p == "/api/import":
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                data = self.body()
+                if data[:4] != b"glTF":
+                    return self.send(400, {"error": "GLB(.glb)ファイルを選んでください"})
+                pid, m = new_project(q.get("name", ["imported"])[0])
+                open(os.path.join(pdir(pid), "raw.glb"), "wb").write(data)
+                m["settings"] = {"kind": q.get("kind", ["humanoid"])[0], "wings": False, "tail": False, "skirt": False, "yaw": 0, "up": "y",
+                                 "height": 1.7}
+                save_meta(pid, m)
+                run_bg(pid, prepare)
+                return self.send(200, {"id": pid})
+            m_ = re.fullmatch(r"/api/project/([0-9a-f]{12})/(\w+)", p)
+            if m_:
+                pid, act = m_.groups(); j = json.loads(self.body() or b"{}")
+                m = load_meta(pid); s = settings_of(m)
+                if act == "settings":
+                    regrab = False
+                    for k in ("kind", "wings", "tail", "skirt", "yaw", "up", "height"):
+                        if k in j and j[k] != s.get(k):
+                            if k != "skirt":
+                                regrab = True
+                            s[k] = j[k]
+                    if "name" in j:
+                        m["name"] = j["name"]
+                    save_meta(pid, m)
+                    if regrab and os.path.exists(os.path.join(pdir(pid), "raw.glb")):
+                        run_bg(pid, prepare, True)
+                    return self.send(200, {"ok": True, "regrab": regrab})
+                if act == "markers":
+                    m["markers"] = j["markers"]; save_meta(pid, m); return self.send(200, {"ok": True})
+                if act == "autoplace":
+                    run_bg(pid, prepare, True); return self.send(200, {"ok": True})
+                if act == "rig":
+                    if "markers" in j:
+                        m["markers"] = j["markers"]; save_meta(pid, m)
+                    run_bg(pid, build_rig); return self.send(200, {"ok": True})
+                if act == "regenerate":
+                    m["gen"]["seed"] = int(time.time()) % 100000; m["stage"] = "generate"; save_meta(pid, m)
+                    status(pid, "generate", "順番待ち")
+                    threading.Thread(target=generate, args=(pid,), daemon=True).start()
+                    return self.send(200, {"ok": True})
+                if act == "delete":
+                    shutil.rmtree(pdir(pid), ignore_errors=True); return self.send(200, {"ok": True})
+            self.send(404, {"error": "not found"})
+        except Exception as e:
+            traceback.print_exc(); self.send(500, {"error": str(e)})
+
+
+# ------------------------------------------------------------------ comfy process
+def start_comfy():
+    global COMFY_PROC
+    if COMFY.alive() or not CFG.get("start_comfy", True):
+        return
+    cd = CFG["comfy_dir"]; py = os.path.join(cd, "python_embeded", "python.exe"); main = os.path.join(cd, "ComfyUI", "main.py")
+    if not os.path.exists(main):
+        print("!! ComfyUI が見つかりません:", cd, "(install.bat を実行してください)")
+        return
+    if not os.path.exists(py):
+        py = sys.executable
+    port = urllib.parse.urlparse(CFG["comfy_url"]).port or 8188
+    args = [py, "-s", main, "--windows-standalone-build", "--disable-auto-launch", "--port", str(port)] + CFG.get("comfy_args", "").split()
+    log = open(os.path.join(ROOT, "comfyui.log"), "ab")
+    flags = 0x08000000 if os.name == "nt" else 0   # CREATE_NO_WINDOW
+    COMFY_PROC = subprocess.Popen(args, cwd=cd, stdout=log, stderr=subprocess.STDOUT, creationflags=flags)
+    print("ComfyUI を起動しています(ログ: comfyui.log)...")
+
+
+def main():
+    os.makedirs(PROJ, exist_ok=True)
+    start_comfy()
+    port = int(CFG["port"])
+    srv = ThreadingHTTPServer(("127.0.0.1", port), H)
+    url = f"http://127.0.0.1:{port}/"
+    print("MonsterForge PC:", url, "(このウィンドウを閉じると終了します)")
+    threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if COMFY_PROC:
+            COMFY_PROC.terminate()
+
+
+if __name__ == "__main__":
+    main()

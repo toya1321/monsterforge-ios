@@ -1,0 +1,221 @@
+"""ComfyUI client: builds the official Pixal3D / TRELLIS.2 graphs in API format and runs them."""
+import json, os, time, uuid, urllib.request, urllib.parse, urllib.error
+
+# models each workflow needs: (folder, file, url)
+HF = "https://huggingface.co/Comfy-Org"
+MODELS_COMMON = [
+    ("vae", "trellis_2_texture_vae_bf16.safetensors", f"{HF}/Pixal3D/resolve/main/vae/trellis_2_texture_vae_bf16.safetensors"),
+    ("vae", "trellis_2_shape_vae_bf16.safetensors", f"{HF}/Pixal3D/resolve/main/vae/trellis_2_shape_vae_bf16.safetensors"),
+    ("clip_vision", "dino_v3_L_naf_fp32.safetensors", f"{HF}/Pixal3D/resolve/main/clip_vision/dino_v3_L_naf_fp32.safetensors"),
+    ("background_removal", "birefnet.safetensors", f"{HF}/BiRefNet/resolve/main/background_removal/birefnet.safetensors"),
+]
+MODELS_SINGLE = [
+    ("geometry_estimation", "moge_2_vitl_normal_fp16.safetensors", f"{HF}/MoGe/resolve/main/geometry_estimation/moge_2_vitl_normal_fp16.safetensors"),
+    ("diffusion_models", "pixal3d_int8_convrot.safetensors", f"{HF}/Pixal3D/resolve/main/diffusion_models/pixal3d_int8_convrot.safetensors"),
+]
+MODELS_TRELLIS = [
+    ("diffusion_models", "trellis_2_int8_convrot.safetensors", f"{HF}/TRELLIS.2/resolve/main/diffusion_models/trellis_2_int8_convrot.safetensors"),
+]
+MODELS_MULTI = [
+    ("diffusion_models", "pixal3d_multiview_int8_convrot.safetensors", f"{HF}/Pixal3D/resolve/main/diffusion_models/pixal3d_multiview_int8_convrot.safetensors"),
+]
+
+
+class ComfyError(RuntimeError):
+    pass
+
+
+class Comfy:
+    def __init__(self, base="http://127.0.0.1:8188", root=None):
+        self.base = base.rstrip("/"); self.root = root; self._info = None
+
+    def _req(self, path, data=None, ctype="application/json", timeout=60):
+        req = urllib.request.Request(self.base + path, data=data, headers={"Content-Type": ctype} if data else {})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")
+            raise ComfyError(f"ComfyUI {e.code}: {body[:1500]}")
+
+    def alive(self):
+        try:
+            self._req("/system_stats", timeout=3); return True
+        except Exception:
+            return False
+
+    def stats(self):
+        return json.loads(self._req("/system_stats", timeout=5))
+
+    def missing_nodes(self, api):
+        info = json.loads(self._req("/object_info", timeout=120))
+        return sorted({n["class_type"] for n in api.values() if n["class_type"] not in info})
+
+    def upload(self, png_bytes, name):
+        b = "----mf" + uuid.uuid4().hex
+        body = (f"--{b}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{name}\"\r\n"
+                f"Content-Type: image/png\r\n\r\n").encode() + png_bytes + \
+            f"\r\n--{b}\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\ntrue\r\n--{b}--\r\n".encode()
+        r = json.loads(self._req("/upload/image", body, f"multipart/form-data; boundary={b}"))
+        return (r["subfolder"] + "/" + r["name"]) if r.get("subfolder") else r["name"]
+
+    # ------------------------------------------------------------ graphs (API format of the official templates
+    #   "Pixal3D & TRELLIS.2: Image to Model" and "Pixal3D: Multi Views to 3D", Comfy-Org/workflow_templates, MIT)
+    @staticmethod
+    def _shared(cond_pos, cond_neg, model_for_tex, faces, texres, seed):
+        def L(n, s=0):
+            return [str(n), s]
+        sd = int(seed or 0)
+        g = {
+            "3": ("KSampler", dict(cfg=7.5, denoise=1, latent_image=L(87), model=L(108), negative=cond_neg, positive=cond_pos,
+                                   sampler_name="euler", scheduler="normal", seed=56 + sd, steps=12)),
+            "12": ("KSampler", dict(cfg=1, denoise=1, latent_image=L(98, 2), model=model_for_tex, negative=L(98, 1), positive=L(98, 0),
+                                    sampler_name="euler", scheduler="normal", seed=43 + sd, steps=12)),
+            "15": ("CLIPVisionLoader", dict(clip_name="dino_v3_L_naf_fp32.safetensors")),
+            "18": ("KSampler", dict(cfg=7.5, denoise=1, latent_image=L(91, 2), model=L(126), negative=L(91, 1), positive=L(91, 0),
+                                    sampler_name="euler", scheduler="normal", seed=42 + sd, steps=20)),
+            "23": ("KSampler", dict(cfg=7.5, denoise=1, latent_image=L(94, 2), model=L(126), negative=L(94, 1), positive=L(94, 0),
+                                    sampler_name="euler", scheduler="simple", seed=42 + sd, steps=12)),
+            "87": ("EmptyTrellis2LatentStructure", dict(batch_size=1)),
+            "91": ("Trellis2ShapeStage", dict(negative=cond_neg, positive=cond_pos, voxel=L(119))),
+            "92": ("VaeDecodeShapeTrellis", dict(samples=L(23), vae=L(117))),
+            "93": ("VaeDecodeTextureTrellis", dict(samples=L(12), shape_subdivides=L(92, 1), vae=L(118))),
+            "94": ("Trellis2UpsampleStage", dict(negative=L(91, 1), positive=L(91, 0), shape_latent=L(18), target_resolution=1536, vae=L(117))),
+            "98": ("Trellis2TextureStage", dict(negative=L(94, 1), positive=L(94, 0), shape_latent=L(23))),
+            "108": ("ModelSamplingSD3", dict(model=L(125), shift=5)),
+            "117": ("VAELoader", dict(vae_name="trellis_2_shape_vae_bf16.safetensors")),
+            "118": ("VAELoader", dict(vae_name="trellis_2_texture_vae_bf16.safetensors")),
+            "119": ("VaeDecodeStructureTrellis2", dict(resolution="32", samples=L(3), vae=L(117))),
+            "125": ("RescaleCFG", dict(model=L(199), multiplier=0.7)),
+            "126": ("RescaleCFG", dict(model=L(279), multiplier=0.5)),
+            "147": ("BakeTextureFromVoxel", dict(mesh=L(196), reference_mesh=L(92), texture_size=L(288), voxel_colors=L(93))),
+            "164": ("PreviewImage", dict(images=L(147, 0))),
+            "186": ("DecimateMesh", dict(mesh=L(241), placement_mode="midpoint", target_face_count=int(faces))),
+            "193": ("LoadBackgroundRemovalModel", dict(bg_removal_name="birefnet.safetensors")),
+            "196": ("UnwrapMesh", dict(mesh=L(238), padding=1, resolution=L(288), segmenter="pec", weld_distance=0.0002)),
+            "199": ("CFGOverride", dict(cfg=1, end_percent=1, model=model_for_tex, start_percent=0.667)),
+            "202": ("GetMeshInfo", dict(mesh=L(92))),
+            "207": ("PreviewImage", dict(images=L(147, 1))),
+            "208": ("PreviewImage", dict(images=L(147, 2))),
+            "210": ("ApplyTextureToMesh", dict(base_color=L(164), mesh=L(196), metallic=L(207), normal_map=L(226), occlusion=L(235), roughness=L(208))),
+            "224": ("BakeNormalMapFromMesh", dict(cage_distance=0.05, high_poly=L(241), ignore_backfaces=True, low_poly=L(196), resolution=min(2048, int(texres)))),
+            "226": ("PreviewImage", dict(images=L(224))),
+            "233": ("BakeAmbientOcclusion", dict(bias=0.01, high_poly=L(241), low_poly=L(196), max_distance=0.71, resolution=1024, samples=64, strength=1)),
+            "235": ("PreviewImage", dict(images=L(233))),
+            "238": ("MeshSmoothNormals", dict(crease_angle=180, mesh=L(186))),
+            "241": ("RemeshMesh", {"band": 1, "drop_small_components": 0.01, "fix_poles": False, "mesh": L(202), "precluster_max_verts": 20000000,
+                                   "project_back": 0, "resolution": 768, "sign_mode": "solid", "sign_mode.fill": 20, "sign_mode.qef": False,
+                                   "smooth_iters": 20}),
+            "260": ("MeshSmoothNormals", dict(crease_angle=180, mesh=L(210))),
+            "279": ("CFGOverride", dict(cfg=1, end_percent=1, model=model_for_tex, start_percent=0.769)),
+            "285": ("MeshToFile3D", dict(mesh=L(260))),
+            "288": ("PrimitiveInt", dict(value=int(texres))),
+            "322": ("Save3DAdvanced", dict(filename_prefix="3d/MonsterForge", height=1024, model_3d=L(285), viewport_state="", width=1024)),
+        }
+        return g
+
+    @staticmethod
+    def _api(g):
+        return {k: {"class_type": c, "inputs": ins, "_meta": {"title": c}} for k, (c, ins) in g.items()}
+
+    def graph_single(self, image_name, engine="pixal3d", faces=150000, texres=2048, seed=None):
+        L = lambda n, s=0: [str(n), s]
+        g = self._shared(L(314), L(315), L(318), faces, texres, seed)
+        g.update({
+            "40": ("UNETLoader", dict(unet_name="trellis_2_int8_convrot.safetensors", weight_dtype="default")),
+            "55": ("LoadMoGeModel", dict(model_name="moge_2_vitl_normal_fp16.safetensors")),
+            "56": ("MoGeInference", dict(apply_mask=True, batch_size=4, force_projection=True, fov_x_degrees=0, image=L(302), moge_model=L(55),
+                                         refine_steps=3, resolution_level=9)),
+            "122": ("LoadImage", dict(image=image_name)),
+            "192": ("RemoveBackground", dict(bg_removal_model=L(193), image=L(122))),
+            "242": ("MoGeGeometryToFOV", dict(axis="horizontal", moge_geometry=L(56), unit="degrees")),
+            "248": ("ComfySwitchNode", dict(on_false=L(122, 1), on_true=L(192), switch=True)),
+            "298": ("Pixal3DConditioning", dict(camera_angle_x=L(242), clip_vision_model=L(15), image=L(302))),
+            "299": ("Trellis2Conditioning", dict(clip_vision_model=L(15), image=L(302))),
+            "302": ("PreviewImage", dict(images=L(312))),
+            "303": ("MaskPreview", dict(mask=L(248))),
+            "312": ("ImageCropToMask", dict(background="#000000", grow_mask=0, height=1024, images=L(122), masks=L(303), pad_factor=1.1, width=1024)),
+            "314": ("ComfySwitchNode", dict(on_false=L(298, 0), on_true=L(299, 0), switch=L(316))),
+            "315": ("ComfySwitchNode", dict(on_false=L(298, 1), on_true=L(299, 1), switch=L(316))),
+            "316": ("PrimitiveBoolean", dict(value=(engine == "trellis2"))),
+            "318": ("ComfySwitchNode", dict(on_false=L(319), on_true=L(40), switch=L(316))),
+            "319": ("UNETLoader", dict(unet_name="pixal3d_int8_convrot.safetensors", weight_dtype="default")),
+        })
+        return self._api(g)
+
+    def graph_multi(self, views, faces=150000, texres=2048, seed=None):
+        """views: {'front','left','back','right'} -> uploaded image names. left = the side where the creature faces right."""
+        L = lambda n, s=0: [str(n), s]
+        g = self._shared(L(324, 0), L(324, 1), L(319), faces, texres, seed)
+        g["319"] = ("UNETLoader", dict(unet_name="pixal3d_multiview_int8_convrot.safetensors", weight_dtype="default"))
+        cond = {"clip_vision_model": L(15), "fov": 20}
+        nid = 400
+        for v in ("front", "left", "back", "right"):
+            if not views.get(v):
+                continue
+            ld, rb, cm = str(nid), str(nid + 1), str(nid + 2); nid += 3
+            g[ld] = ("LoadImage", dict(image=views[v]))
+            g[rb] = ("RemoveBackground", dict(bg_removal_model=L(193), image=L(ld)))
+            g[cm] = ("ImageCropToMask", dict(background="#000000", grow_mask=0, height=1024, images=L(ld), masks=L(rb), pad_factor=1.1, width=1024))
+            cond[v] = L(cm)
+        g["324"] = ("Pixal3DMultiViewConditioning", cond)
+        return self._api(g)
+
+    # ------------------------------------------------------------ run
+    def run(self, api, on_status=print, timeout=3600):
+        t0 = time.time()
+        cid = uuid.uuid4().hex
+        r = json.loads(self._req("/prompt", json.dumps({"prompt": api, "client_id": cid}).encode()))
+        if r.get("node_errors"):
+            raise ComfyError("ワークフローのエラー: " + json.dumps(r["node_errors"], ensure_ascii=False)[:1500])
+        pid = r["prompt_id"]
+        while time.time() - t0 < timeout:
+            time.sleep(2)
+            q = json.loads(self._req("/queue"))
+            running = any(x[1] == pid for x in q.get("queue_running", []))
+            on_status(f"{'生成中' if running else '順番待ち'} {int(time.time() - t0)} 秒")
+            h = json.loads(self._req(f"/history/{pid}"))
+            if pid not in h:
+                continue
+            h = h[pid]; st = h.get("status", {})
+            if st.get("status_str") == "error":
+                msg = [m for m in st.get("messages", []) if m[0] == "execution_error"]
+                d = msg[-1][1] if msg else {}
+                raise ComfyError(f"ComfyUIで失敗: {d.get('node_type', '')} {d.get('exception_message', '')}".strip())
+            if not st.get("completed", True) and "outputs" not in h:
+                continue
+            files = []
+
+            def scan(x):
+                if isinstance(x, dict):
+                    fn = x.get("filename") or x.get("file") or ""
+                    if isinstance(fn, str) and fn.lower().endswith(".glb"):
+                        files.append(x)
+                    for v in x.values():
+                        scan(v)
+                elif isinstance(x, list):
+                    for v in x:
+                        scan(v)
+                elif isinstance(x, str) and x.lower().endswith(".glb"):
+                    files.append({"filename": os.path.basename(x.replace("\\", "/")), "subfolder": os.path.dirname(x.replace("\\", "/")), "type": "output"})
+            scan(h.get("outputs", {}))
+            for it in files[::-1]:
+                try:
+                    qs = urllib.parse.urlencode({"filename": it.get("filename") or it.get("file"), "subfolder": it.get("subfolder", ""),
+                                                 "type": it.get("type", "output")})
+                    return self._req("/view?" + qs, timeout=300)
+                except Exception:
+                    pass
+            # fall back to the newest .glb in ComfyUI/output
+            if self.root:
+                best = None
+                for dp, _, fs in os.walk(os.path.join(self.root, "output")):
+                    for f in fs:
+                        if f.lower().endswith(".glb"):
+                            p = os.path.join(dp, f); mt = os.path.getmtime(p)
+                            if mt >= t0 - 5 and (best is None or mt > best[0]):
+                                best = (mt, p)
+                if best:
+                    return open(best[1], "rb").read()
+            raise ComfyError("生成は終わりましたが .glb が見つかりません")
+        raise ComfyError("時間切れ")

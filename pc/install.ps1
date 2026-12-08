@@ -1,0 +1,66 @@
+﻿# MonsterForge PC installer: ComfyUI portable (NVIDIA, CUDA 13) + Pixal3D / TRELLIS.2 models
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $MyInvocation.MyCommand.Path
+Set-Location $root
+$cu = Join-Path $root "ComfyUI_windows_portable"
+$tmp = Join-Path $root "_download"
+New-Item -ItemType Directory -Force $tmp | Out-Null
+
+function Get-File($url, $out) {
+    if (Test-Path $out) { Write-Host "  済み: $(Split-Path -Leaf $out)"; return }
+    Write-Host "  ダウンロード: $(Split-Path -Leaf $out)"
+    $part = "$out.part"
+    & curl.exe -L --fail --retry 5 --retry-delay 5 -C - -o $part $url
+    if ($LASTEXITCODE -ne 0) { throw "ダウンロードに失敗しました: $url" }
+    Move-Item -Force $part $out
+}
+
+Write-Host "=== MonsterForge PC セットアップ ===" -ForegroundColor Cyan
+try { $gpu = (& nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader) 2>$null } catch { $gpu = $null }
+if ($gpu) { Write-Host "GPU: $gpu" } else { Write-Host "!! NVIDIAのGPUが見つかりません(ドライバを最新にしてください)" -ForegroundColor Yellow }
+$free = (Get-PSDrive (Split-Path -Qualifier $root).TrimEnd(':')).Free / 1GB
+Write-Host ("空き容量: {0:N0} GB (必要: 約30GB)" -f $free)
+if ($free -lt 25) { Write-Host "!! 空き容量が足りない可能性があります" -ForegroundColor Yellow }
+
+# 1. ComfyUI portable
+if (-not (Test-Path (Join-Path $cu "ComfyUI\main.py"))) {
+    Write-Host "`n[1/3] ComfyUI (ポータブル版) を入れます" -ForegroundColor Cyan
+    Get-File "https://www.7-zip.org/a/7zr.exe" (Join-Path $tmp "7zr.exe")
+    Get-File "https://github.com/Comfy-Org/ComfyUI/releases/latest/download/ComfyUI_windows_portable_nvidia.7z" (Join-Path $tmp "ComfyUI_windows_portable_nvidia.7z")
+    Write-Host "  展開中(数分かかります)..."
+    & (Join-Path $tmp "7zr.exe") x -y "-o$root" (Join-Path $tmp "ComfyUI_windows_portable_nvidia.7z") | Out-Null
+    if (-not (Test-Path (Join-Path $cu "ComfyUI\main.py"))) { throw "ComfyUIの展開に失敗しました" }
+} else {
+    Write-Host "`n[1/3] ComfyUI は入っています" -ForegroundColor Cyan
+}
+$py = Join-Path $cu "python_embeded\python.exe"
+
+# 2. python packages the rigger needs (normally already included)
+Write-Host "`n[2/3] 部品の確認" -ForegroundColor Cyan
+& $py -s -c "import numpy, scipy, PIL" 2>$null
+if ($LASTEXITCODE -ne 0) { & $py -s -m pip install numpy scipy pillow }
+
+# 3. models
+Write-Host "`n[3/3] AIモデルのダウンロード(合計 約15GB。途中で止まっても再実行で続きから)" -ForegroundColor Cyan
+$hf = "https://huggingface.co/Comfy-Org"
+$models = @(
+    @("vae", "trellis_2_texture_vae_bf16.safetensors", "$hf/Pixal3D/resolve/main/vae/trellis_2_texture_vae_bf16.safetensors"),
+    @("vae", "trellis_2_shape_vae_bf16.safetensors", "$hf/Pixal3D/resolve/main/vae/trellis_2_shape_vae_bf16.safetensors"),
+    @("clip_vision", "dino_v3_L_naf_fp32.safetensors", "$hf/Pixal3D/resolve/main/clip_vision/dino_v3_L_naf_fp32.safetensors"),
+    @("background_removal", "birefnet.safetensors", "$hf/BiRefNet/resolve/main/background_removal/birefnet.safetensors"),
+    @("geometry_estimation", "moge_2_vitl_normal_fp16.safetensors", "$hf/MoGe/resolve/main/geometry_estimation/moge_2_vitl_normal_fp16.safetensors"),
+    @("diffusion_models", "pixal3d_int8_convrot.safetensors", "$hf/Pixal3D/resolve/main/diffusion_models/pixal3d_int8_convrot.safetensors"),
+    @("diffusion_models", "pixal3d_multiview_int8_convrot.safetensors", "$hf/Pixal3D/resolve/main/diffusion_models/pixal3d_multiview_int8_convrot.safetensors")
+)
+$ans = Read-Host "TRELLIS.2 (1枚用のもう一つのAI, +4.9GB) も入れますか? [y/N]"
+if ($ans -match '^[yY]') {
+    $models += ,@("diffusion_models", "trellis_2_int8_convrot.safetensors", "$hf/TRELLIS.2/resolve/main/diffusion_models/trellis_2_int8_convrot.safetensors")
+}
+foreach ($m in $models) {
+    $dir = Join-Path $cu ("ComfyUI\models\" + $m[0])
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    Get-File $m[2] (Join-Path $dir $m[1])
+}
+
+Remove-Item -Recurse -Force (Join-Path $tmp "ComfyUI_windows_portable_nvidia.7z") -ErrorAction SilentlyContinue
+Write-Host "`n完了! start.bat をダブルクリックすると起動します。" -ForegroundColor Green

@@ -1,0 +1,6 @@
+projects/
+ComfyUI_windows_portable/
+_download/
+config.json
+comfyui.log
+__pycache__/

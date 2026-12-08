@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>MonsterForge PC</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{--bg:#14161c;--panel:#1d2029;--panel2:#252935;--line:#323747;--text:#e8eaf0;--sub:#9aa1b2;--acc:#ff8a3d;--acc2:#4fb3ff;--ok:#4fd18b;--bad:#ff5c6c}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font-family:"Segoe UI","Yu Gothic UI","Meiryo",system-ui,sans-serif;font-size:14px}
+#app{display:grid;grid-template-columns:400px 1fr;height:100vh}
+#side{background:var(--panel);border-right:1px solid var(--line);overflow-y:auto;padding:14px 16px 40px}
+h1{font-size:18px;margin:0 0 4px;letter-spacing:.5px}h1 b{color:var(--acc)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 12px}
+.chip{font-size:12px;padding:3px 8px;border-radius:99px;background:var(--panel2);color:var(--sub)}
+.chip.ok{color:var(--ok)}.chip.bad{color:var(--bad)}
+.card{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:12px;margin:10px 0}
+.card h2{font-size:14px;margin:0 0 10px;display:flex;align-items:center;gap:8px}
+.card h2 .n{background:var(--acc);color:#111;border-radius:50%;width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;font-size:12px}
+.slots{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+.slot{aspect-ratio:1;border:1.5px dashed var(--line);border-radius:8px;display:flex;align-items:center;justify-content:center;text-align:center;font-size:11px;color:var(--sub);cursor:pointer;position:relative;overflow:hidden;background:#181b23}
+.slot img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#101217}
+.slot.req{border-color:var(--acc)}
+.slot .x{position:absolute;top:2px;right:4px;z-index:2;color:#fff;font-size:14px;display:none}
+.slot.has .x{display:block}
+.slot.drag{border-color:var(--acc2);background:#1a2533}
+label.row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:7px 0;color:var(--sub)}
+label.row>span{flex:1;white-space:nowrap}
+select,input[type=text],input[type=number]{background:#11131a;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:5px 7px;font-size:13px}
+input[type=number]{width:80px}
+.checks{display:flex;gap:14px;flex-wrap:wrap;margin:6px 0}
+.checks label{display:flex;align-items:center;gap:5px;cursor:pointer}
+button{background:#2d3242;color:var(--text);border:1px solid var(--line);border-radius:7px;padding:7px 11px;font-size:13px;cursor:pointer}
+button:hover{border-color:#4a5168}
+button.main{background:var(--acc);color:#16120d;border:none;font-weight:600;width:100%;padding:10px;margin-top:8px;font-size:14px}
+button.main:disabled{opacity:.45;cursor:default}
+.btns{display:flex;gap:6px;flex-wrap:wrap}
+.hint{font-size:12px;color:var(--sub);line-height:1.55;margin:6px 0}
+.log{font-family:Consolas,monospace;font-size:11.5px;background:#0f1116;border-radius:6px;padding:8px;max-height:150px;overflow:auto;color:#b6bccb;white-space:pre-wrap}
+.prog{height:6px;background:#0f1116;border-radius:3px;overflow:hidden;margin:8px 0}
+.prog i{display:block;height:100%;width:30%;background:linear-gradient(90deg,var(--acc),var(--acc2));animation:slide 1.4s infinite ease-in-out}
+@keyframes slide{0%{margin-left:-30%}100%{margin-left:100%}}
+#view{position:relative}
+#view canvas{display:block;width:100%;height:100%}
+#topbar{position:absolute;top:10px;left:10px;right:10px;display:flex;gap:6px;align-items:center;pointer-events:none}
+#topbar>*{pointer-events:auto}
+#topbar .sp{flex:1}
+#tip{position:absolute;pointer-events:none;background:#000c;color:#fff;font-size:12px;padding:3px 7px;border-radius:5px;display:none}
+#empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--sub);font-size:15px;text-align:center;line-height:1.8;pointer-events:none}
+#legend{position:absolute;left:10px;bottom:10px;font-size:12px;color:var(--sub);background:#0009;padding:6px 9px;border-radius:6px;display:none;line-height:1.6}
+.hidden{display:none!important}
+#projsel{width:100%}
+.err{color:var(--bad);font-size:12.5px;white-space:pre-wrap;margin-top:6px}
+a.dl{display:block;text-align:center;text-decoration:none}
+</style>
+</head>
+<body>
+<div id="app">
+<div id="side">
+  <h1>Monster<b>Forge</b> PC</h1>
+  <div class="chips" id="chips"><span class="chip">接続確認中…</span></div>
+
+  <div class="card">
+    <label class="row"><span>作品</span>
+      <select id="projsel"><option value="">+ 新しく作る</option></select></label>
+  </div>
+
+  <!-- 1. new -->
+  <div class="card" id="newcard">
+    <h2><span class="n">1</span>画像から3Dモデルを作る</h2>
+    <div class="slots" id="slots"></div>
+    <div class="hint">正面は必須。横・背面があると後ろ側まで正確になります(多視点モード)。背景はあってもOK(自動で切り抜き)。</div>
+    <label class="row"><span>横画像の向き</span>
+      <select id="facing"><option value="right">右を向いている</option><option value="left">左を向いている</option></select></label>
+    <label class="row"><span>名前</span><input type="text" id="name" value="monster" style="width:180px"></label>
+    <label class="row"><span>体のタイプ</span><select id="kind"></select></label>
+    <div class="checks"><label><input type="checkbox" id="wings">翼</label><label><input type="checkbox" id="tail">尻尾</label>
+      <label><input type="checkbox" id="skirt">スカート・ローブ</label></div>
+    <details><summary class="hint" style="cursor:pointer">詳細設定</summary>
+      <label class="row"><span>ポリゴン数</span><select id="faces"><option value="50000">5万(軽い)</option><option value="100000">10万</option>
+        <option value="150000" selected>15万(標準)</option><option value="300000">30万(精細)</option></select></label>
+      <label class="row"><span>テクスチャ</span><select id="texres"><option value="1024">1024</option><option value="2048" selected>2048</option>
+        <option value="4096">4096(VRAM多め)</option></select></label>
+      <label class="row"><span>正面1枚のときのAI</span><select id="engine"><option value="pixal3d">Pixal3D(絵に忠実・おすすめ)</option>
+        <option value="trellis2">TRELLIS.2</option></select></label>
+      <label class="row"><span>高さ(m)</span><input type="number" id="height" value="1.7" step="0.1" min="0.1"></label>
+    </details>
+    <button class="main" id="genbtn" disabled>3Dモデルを生成</button>
+    <div class="hint" style="margin-top:10px">すでにある3Dモデル(.glb)にボーンを入れる場合:
+      <button id="impbtn" style="margin-top:4px">GLBを読み込む</button><input type="file" id="impfile" accept=".glb" class="hidden"></div>
+  </div>
+
+  <!-- 2. project -->
+  <div id="projcards" class="hidden">
+    <div class="card" id="runcard">
+      <h2><span class="n">●</span><span id="stagettl">処理中</span></h2>
+      <div class="prog" id="prog"><i></i></div>
+      <div id="stagemsg" class="hint"></div>
+      <div class="log" id="log"></div>
+      <div class="err" id="err"></div>
+      <div class="btns" style="margin-top:8px"><button id="retrybtn" class="hidden">もう一度生成</button></div>
+    </div>
+    <div class="card" id="setcard">
+      <h2><span class="n">2</span>体の設定と関節</h2>
+      <label class="row"><span>体のタイプ</span><select id="kind2"></select></label>
+      <div class="checks"><label><input type="checkbox" id="wings2">翼</label><label><input type="checkbox" id="tail2">尻尾</label>
+        <label><input type="checkbox" id="skirt2">スカート・ローブ</label></div>
+      <label class="row"><span>向き</span><span class="btns" style="flex:none"><button id="yawL">⟲ 90°</button><button id="yawR">⟳ 90°</button>
+        <button id="upfix">上下を直す</button></span></label>
+      <label class="row"><span>高さ(m)</span><input type="number" id="height2" step="0.1" min="0.1"></label>
+      <div class="hint">モデルの<b>顔が正面(青い矢印)</b>を向くように回してください。<br>
+        3D画面の点(関節)をドラッグして体に合わせます。正面・横から見ると合わせやすいです。</div>
+      <div class="checks"><label><input type="checkbox" id="sym" checked>左右対称に動かす</label><label><input type="checkbox" id="xray" checked>透かして表示</label></div>
+      <div class="btns"><button id="autobtn">関節を自動配置しなおす</button></div>
+      <button class="main" id="rigbtn">ボーンとモーションを作成</button>
+    </div>
+    <div class="card hidden" id="donecard">
+      <h2><span class="n">3</span>モーション確認と書き出し</h2>
+      <label class="row"><span>モーション</span><select id="clip"></select></label>
+      <label class="row"><span>速さ</span><input type="range" id="speed" min="0.2" max="2" step="0.1" value="1"></label>
+      <div class="checks"><label><input type="checkbox" id="showskel">ボーンを表示</label></div>
+      <div class="btns"><button id="editbtn">関節を直す</button></div>
+      <a class="dl" id="dl"><button class="main">GLBをダウンロード(ボーン+全モーション)</button></a>
+      <div class="hint">Blender・Unity・Godot などでそのまま読み込めます。人型のボーン名は Unity の Humanoid に合わせてあります。</div>
+    </div>
+    <div class="btns"><button id="delbtn">この作品を削除</button></div>
+  </div>
+</div>
+<div id="view">
+  <div id="topbar"><button id="vFront">正面</button><button id="vSide">横</button><button id="vBack">背面</button><button id="vFree">斜め</button><span class="sp"></span></div>
+  <div id="empty">左のパネルに画像を入れて「3Dモデルを生成」<br>またはGLBを読み込んでください</div>
+  <div id="legend"></div>
+  <div id="tip"></div>
+</div>
+</div>
+
+<script type="importmap">
+{"imports":{"three":"/vendor/three.module.js"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import {OrbitControls} from '/vendor/OrbitControls.js';
+import {GLTFLoader} from '/vendor/GLTFLoader.js';
+
+const $=id=>document.getElementById(id);
+const api=async(path,opt={})=>{const r=await fetch(path,opt);const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||r.statusText);return j};
+const post=(path,body)=>api(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
+
+// ---------------------------------------------------------------- three
+const view=$('view');
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(devicePixelRatio);renderer.outputColorSpace=THREE.SRGBColorSpace;
+view.prepend(renderer.domElement);
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x1a1d25);
+const camera=new THREE.PerspectiveCamera(35,1,0.01,200);camera.position.set(1.8,1.4,3.2);
+const controls=new OrbitControls(camera,renderer.domElement);controls.target.set(0,0.85,0);controls.enableDamping=true;
+scene.add(new THREE.HemisphereLight(0xffffff,0x445066,1.6));
+const dl=new THREE.DirectionalLight(0xffffff,1.6);dl.position.set(2,4,3);scene.add(dl);
+const dl2=new THREE.DirectionalLight(0xbfd4ff,0.7);dl2.position.set(-3,2,-2);scene.add(dl2);
+const grid=new THREE.GridHelper(4,20,0x3a4052,0x2a2f3c);scene.add(grid);
+const arrow=new THREE.ArrowHelper(new THREE.Vector3(0,0,1),new THREE.Vector3(0,0.002,0.15),0.5,0x4fb3ff,0.12,0.07);scene.add(arrow);
+const loader=new GLTFLoader();
+let model=null,mixer=null,actions={},skelHelper=null,H=1.7;
+const clock=new THREE.Clock();
+function resize(){const w=view.clientWidth,h=view.clientHeight;renderer.setSize(w,h,false);camera.aspect=w/h;camera.updateProjectionMatrix()}
+addEventListener('resize',resize);resize();
+renderer.setAnimationLoop(()=>{const dt=clock.getDelta();if(mixer)mixer.update(dt*parseFloat($('speed').value));controls.update();renderer.render(scene,camera)});
+
+function clearModel(){if(model){scene.remove(model);model.traverse(o=>{o.geometry?.dispose?.()})}model=null;mixer=null;actions={};if(skelHelper){scene.remove(skelHelper);skelHelper=null}}
+function loadGLB(url,{xray=false,anim=false}={}){return new Promise((res,rej)=>loader.load(url+'?t='+Date.now(),g=>{
+  clearModel();model=g.scene;scene.add(model);
+  model.traverse(o=>{if(o.isMesh){o.material=o.material.clone();o.material.transparent=xray;o.material.opacity=xray?0.45:1;o.material.depthWrite=!xray;o.frustumCulled=false}});
+  if(anim&&g.animations.length){mixer=new THREE.AnimationMixer(model);for(const a of g.animations)actions[a.name]=mixer.clipAction(a)}
+  $('empty').classList.add('hidden');res(g)},undefined,rej))}
+function setXray(on){if(!model)return;model.traverse(o=>{if(o.isMesh){o.material.transparent=on;o.material.opacity=on?0.45:1;o.material.depthWrite=!on;o.material.needsUpdate=true}})}
+function snap(dir){const t=new THREE.Vector3(0,H*0.5,0);const d=H*2.4;controls.target.copy(t);
+  const p={front:[0,0,1],side:[1,0,0],back:[0,0,-1],free:[0.55,0.3,0.95]}[dir];camera.position.set(t.x+p[0]*d,t.y+p[1]*d,t.z+p[2]*d);controls.update()}
+$('vFront').onclick=()=>snap('front');$('vSide').onclick=()=>snap('side');$('vBack').onclick=()=>snap('back');$('vFree').onclick=()=>snap('free');
+
+// ---------------------------------------------------------------- markers
+let markers={},markerObjs={},boneLines=null,bones=[],labels={},editing=false;
+const mGroup=new THREE.Group();scene.add(mGroup);
+const colorOf=n=>n.endsWith('_L')?0x4fb3ff:n.endsWith('_R')?0xff6b8a:n.startsWith('wing')?0xb98bff:n.startsWith('tail')?0x7be0a0:0xffc247;
+function buildMarkers(){mGroup.clear();markerObjs={};
+  const r=H*0.014;
+  for(const [n,p] of Object.entries(markers)){const s=new THREE.Mesh(new THREE.SphereGeometry(r,16,12),new THREE.MeshBasicMaterial({color:colorOf(n),depthTest:false}));
+    s.renderOrder=10;s.position.set(...p);s.userData.name=n;mGroup.add(s);markerObjs[n]=s}
+  const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(new Float32Array(bones.length*6),3));
+  boneLines=new THREE.LineSegments(g,new THREE.LineBasicMaterial({color:0xffffff,depthTest:false,transparent:true,opacity:0.8}));boneLines.renderOrder=9;mGroup.add(boneLines);updateLines()}
+function updateLines(){if(!boneLines)return;const a=boneLines.geometry.attributes.position;let i=0;
+  for(const [h,t] of bones){const P=markerPos(h),Q=markerPos(t);a.setXYZ(i++,...P);a.setXYZ(i++,...Q)}a.needsUpdate=true}
+function markerPos(n){if(markers[n])return markers[n];
+  if(n.startsWith('clav_')){const s=n.slice(-1),sh=markers['shoulder_'+s],nk=markers.neck,ch=markers.chest;if(sh&&nk&&ch)return[nk[0]+(sh[0]-nk[0])*.25,ch[1]+(nk[1]-ch[1])*.8,nk[2]+(sh[2]-nk[2])*.25]}
+  return [0,0,0]}
+const ray=new THREE.Raycaster(),mouse=new THREE.Vector2();let drag=null,dragPlane=new THREE.Plane(),hit=new THREE.Vector3(),saveT=null;
+function pick(e){const r=renderer.domElement.getBoundingClientRect();mouse.set((e.clientX-r.left)/r.width*2-1,-(e.clientY-r.top)/r.height*2+1);ray.setFromCamera(mouse,camera);
+  const hits=ray.intersectObjects(Object.values(markerObjs));return hits[0]?.object}
+renderer.domElement.addEventListener('pointerdown',e=>{if(!editing)return;const o=pick(e);if(!o)return;drag=o;controls.enabled=false;
+  const n=new THREE.Vector3();camera.getWorldDirection(n);dragPlane.setFromNormalAndCoplanarPoint(n,o.position);renderer.domElement.setPointerCapture(e.pointerId)});
+renderer.domElement.addEventListener('pointermove',e=>{const tip=$('tip');
+  if(drag){ray.setFromCamera(mouse,camera);const r=renderer.domElement.getBoundingClientRect();mouse.set((e.clientX-r.left)/r.width*2-1,-(e.clientY-r.top)/r.height*2+1);ray.setFromCamera(mouse,camera);
+    if(ray.ray.intersectPlane(dragPlane,hit)){const n=drag.userData.name;markers[n]=[hit.x,hit.y,hit.z];drag.position.copy(hit);
+      if($('sym').checked){const m=n.endsWith('_L')?n.slice(0,-2)+'_R':n.endsWith('_R')?n.slice(0,-2)+'_L':null;
+        if(m&&markers[m]){markers[m]=[-hit.x,hit.y,hit.z];markerObjs[m].position.set(-hit.x,hit.y,hit.z)}
+        else if(!m){markers[n][0]=Math.abs(hit.x)<H*0.03?0:hit.x}}
+      updateLines()}}
+  if(editing){const o=drag||pick(e);if(o){tip.style.display='block';tip.textContent=labels[o.userData.name]||o.userData.name;
+    const r=view.getBoundingClientRect();tip.style.left=(e.clientX-r.left+14)+'px';tip.style.top=(e.clientY-r.top+10)+'px';renderer.domElement.style.cursor='grab'}
+    else{tip.style.display='none';renderer.domElement.style.cursor=''}}});
+renderer.domElement.addEventListener('pointerup',e=>{if(drag){drag=null;controls.enabled=true;clearTimeout(saveT);saveT=setTimeout(()=>post(`/api/project/${cur}/markers`,{markers}),300)}});
+
+// ---------------------------------------------------------------- new project form
+const SLOT=[['front','正面','必須'],['side','横',''],['back','背面',''],['side2','反対の横','']];
+const imgs={};
+function slotEl([k,t,req]){const d=document.createElement('div');d.className='slot'+(req?' req':'');d.innerHTML=`<span>${t}${req?'<br>(必須)':'<br>(任意)'}</span><span class="x">✕</span>`;
+  const inp=document.createElement('input');inp.type='file';inp.accept='image/*';inp.className='hidden';d.appendChild(inp);
+  const set=f=>{if(!f)return;const fr=new FileReader();fr.onload=()=>{imgs[k]=fr.result;d.querySelector('img')?.remove();const im=new Image();im.src=fr.result;d.prepend(im);d.classList.add('has');checkGen()};fr.readAsDataURL(f)};
+  d.onclick=e=>{if(e.target.classList.contains('x')){delete imgs[k];d.querySelector('img')?.remove();d.classList.remove('has');checkGen();return}inp.click()};
+  inp.onchange=()=>set(inp.files[0]);
+  d.ondragover=e=>{e.preventDefault();d.classList.add('drag')};d.ondragleave=()=>d.classList.remove('drag');
+  d.ondrop=e=>{e.preventDefault();d.classList.remove('drag');set(e.dataTransfer.files[0])};return d}
+for(const s of SLOT)$('slots').appendChild(slotEl(s));
+let status={};
+function checkGen(){$('genbtn').disabled=!(imgs.front&&status.comfy);
+  $('genbtn').textContent=!status.comfy?'ComfyUIの起動を待っています…':(imgs.side||imgs.back||imgs.side2)?'3Dモデルを生成(多視点)':'3Dモデルを生成'}
+$('genbtn').onclick=async()=>{$('genbtn').disabled=true;
+  try{const j=await post('/api/generate',{...imgs,name:$('name').value,kind:$('kind').value,wings:$('wings').checked,tail:$('tail').checked,skirt:$('skirt').checked,
+    faces:+$('faces').value,texres:+$('texres').value,engine:$('engine').value,side_facing:$('facing').value,height:+$('height').value});
+    await refreshList();openProject(j.id)}catch(e){alert(e.message)}finally{checkGen()}};
+$('impbtn').onclick=()=>$('impfile').click();
+$('impfile').onchange=async()=>{const f=$('impfile').files[0];if(!f)return;const b=await f.arrayBuffer();
+  try{const j=await api(`/api/import?name=${encodeURIComponent(f.name.replace(/\.glb$/i,''))}&kind=${$('kind').value}`,{method:'POST',body:b});await refreshList();openProject(j.id)}catch(e){alert(e.message)}};
+
+// ---------------------------------------------------------------- status / list
+async function refreshStatus(){try{status=await api('/api/status')}catch(e){status={}}
+  const c=$('chips');c.innerHTML='';const add=(t,cls)=>{const s=document.createElement('span');s.className='chip '+(cls||'');s.textContent=t;c.appendChild(s)};
+  add(status.comfy?'ComfyUI 接続中':'ComfyUI 未接続',status.comfy?'ok':'bad');
+  if(status.gpu?.name)add(status.gpu.name.replace(/^cuda:\d+\s*/,'').replace(/ : .*/,'').slice(0,32)+(status.gpu.vram?` ${(status.gpu.vram/2**30).toFixed(0)}GB`:''));
+  const m=status.models||{};add(m.common&&m.single?'1枚用AI ✓':'1枚用AI 未導入',m.common&&m.single?'ok':'bad');add(m.common&&m.multi?'多視点AI ✓':'多視点AI 未導入',m.common&&m.multi?'ok':'bad');
+  if(status.templates&&!$('kind').options.length)for(const sel of [$('kind'),$('kind2')])for(const [k,v] of Object.entries(status.templates)){const o=document.createElement('option');o.value=k;o.textContent=v.label;sel.appendChild(o)}
+  checkGen()}
+setInterval(refreshStatus,5000);
+async function refreshList(){const list=await api('/api/projects');const sel=$('projsel');const v=sel.value;sel.innerHTML='<option value="">+ 新しく作る</option>';
+  for(const p of list){const o=document.createElement('option');o.value=p.id;o.textContent=`${p.name}  (${new Date(p.created*1000).toLocaleString('ja-JP',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})})`;sel.appendChild(o)}
+  sel.value=v}
+$('projsel').onchange=()=>openProject($('projsel').value);
+
+// ---------------------------------------------------------------- project view
+let cur=null,curData=null,poll=null,shown=null;
+const BUSY=['generate','prepare','rigging'];
+const TITLE={generate:'3Dモデルを生成中',prepare:'形を整えています',rigging:'ボーンとモーションを作成中',markers:'関節を合わせてください',done:'完成',error:'エラー',new:'準備中'};
+async function openProject(id){cur=id||null;shown=null;clearInterval(poll);clearModel();mGroup.clear();editing=false;
+  $('projsel').value=cur||'';$('newcard').classList.toggle('hidden',!!cur);$('projcards').classList.toggle('hidden',!cur);
+  $('empty').classList.toggle('hidden',!!cur);$('legend').style.display='none';
+  if(!cur)return;await tick();poll=setInterval(tick,1500)}
+async function tick(){if(!cur)return;let d;try{d=await api(`/api/project/${cur}`)}catch(e){return}
+  curData=d;const st=d.status.stage,m=d.meta,s=m.settings||{};H=s.height||1.7;
+  const busy=BUSY.includes(st);
+  $('runcard').classList.toggle('hidden',!(busy||st==='error'));$('prog').classList.toggle('hidden',!busy);
+  $('stagettl').textContent=TITLE[st]||st;$('stagemsg').textContent=d.status.msg||'';
+  $('log').textContent=d.status.log.join('\n');$('log').scrollTop=1e9;$('err').textContent=d.status.error||'';
+  $('retrybtn').classList.toggle('hidden',!(st==='error'&&m.gen));
+  const canEdit=d.files['norm.glb']&&!busy;
+  $('setcard').classList.toggle('hidden',!canEdit||(st==='done'&&!editMode));$('donecard').classList.toggle('hidden',!(st==='done'&&d.files['rigged.glb']&&!editMode));
+  if(!document.activeElement||!['kind2','height2'].includes(document.activeElement.id)){
+    $('kind2').value=s.kind||'humanoid';$('wings2').checked=!!s.wings;$('tail2').checked=!!s.tail;$('skirt2').checked=!!s.skirt;$('height2').value=s.height||1.7}
+  const want=busy?null:(st==='done'&&!editMode&&d.files['rigged.glb'])?'rigged':(canEdit?'markers':null);
+  const key=want+':'+(m.rev||0)+':'+(m.markers?JSON.stringify(Object.keys(m.markers).length):'')+':'+[s.kind,s.wings,s.tail,s.yaw,s.up,s.height].join(',')+':'+(want==='rigged'?(m.clips||[]).join():'');
+  if(want&&key!==shown){shown=key;
+    if(want==='markers'){editing=true;await loadGLB(`/api/project/${cur}/file/norm.glb`,{xray:$('xray').checked});markers=JSON.parse(JSON.stringify(m.markers||{}));bones=d.bones;labels=d.labels;buildMarkers();
+      mGroup.visible=true;$('legend').style.display='block';$('legend').innerHTML='<span style="color:#ffc247">●</span> 胴体 <span style="color:#4fb3ff">●</span> 左 <span style="color:#ff6b8a">●</span> 右 <span style="color:#b98bff">●</span> 翼 <span style="color:#7be0a0">●</span> 尻尾 ・ 点をドラッグして調整';
+      snap('front')}
+    else{editing=false;mGroup.visible=false;$('legend').style.display='none';const g=await loadGLB(`/api/project/${cur}/file/rigged.glb`,{anim:true});
+      const sel=$('clip');sel.innerHTML='';for(const a of g.animations){const o=document.createElement('option');o.value=a.name;o.textContent=CLIPJP[a.name]||a.name;sel.appendChild(o)}
+      sel.value=actions.Walk?'Walk':g.animations[0]?.name;playClip();skelToggle();snap('free');
+      $('dl').href=`/api/project/${cur}/file/rigged.glb?download=1`}}
+  if(!busy&&st!=='error'&&want)$('runcard').classList.add('hidden')}
+const CLIPJP={Idle:'待機',Walk:'歩く',Run:'走る',Jump:'ジャンプ',Attack:'攻撃',Kick:'キック',Cast:'魔法',Hit:'ダメージ',Death:'倒れる',Wave:'手を振る',
+  Victory:'勝利',Dance:'ダンス',Fly:'飛ぶ',Roar:'吠える',Sit:'おすわり',Happy:'よろこぶ'};
+let editMode=false;
+function playClip(){if(!mixer)return;mixer.stopAllAction();const a=actions[$('clip').value];if(a){a.reset().play()}}
+function skelToggle(){if(skelHelper){scene.remove(skelHelper);skelHelper=null}if($('showskel').checked&&model){skelHelper=new THREE.SkeletonHelper(model);skelHelper.material.depthTest=false;scene.add(skelHelper)}}
+$('clip').onchange=playClip;$('showskel').onchange=skelToggle;
+$('xray').onchange=()=>setXray($('xray').checked);
+async function setSetting(o){await post(`/api/project/${cur}/settings`,o);shown=null;editMode=true;tick()}
+$('kind2').onchange=()=>setSetting({kind:$('kind2').value});$('wings2').onchange=()=>setSetting({wings:$('wings2').checked});
+$('tail2').onchange=()=>setSetting({tail:$('tail2').checked});$('skirt2').onchange=()=>post(`/api/project/${cur}/settings`,{skirt:$('skirt2').checked});
+$('height2').onchange=()=>setSetting({height:+$('height2').value});
+$('yawL').onclick=()=>setSetting({yaw:((curData.meta.settings.yaw||0)+3)%4});$('yawR').onclick=()=>setSetting({yaw:((curData.meta.settings.yaw||0)+1)%4});
+const UPS=['y','z','-z','-y'];$('upfix').onclick=()=>setSetting({up:UPS[(UPS.indexOf(curData.meta.settings.up||'y')+1)%4]});
+$('autobtn').onclick=async()=>{await post(`/api/project/${cur}/autoplace`);shown=null};
+$('rigbtn').onclick=async()=>{editMode=false;await post(`/api/project/${cur}/rig`,{markers});shown=null;tick()};
+$('editbtn').onclick=()=>{editMode=true;shown=null;tick()};
+$('retrybtn').onclick=async()=>{await post(`/api/project/${cur}/regenerate`);tick()};
+$('delbtn').onclick=async()=>{if(!confirm('この作品を削除しますか?'))return;await post(`/api/project/${cur}/delete`);await refreshList();openProject('')};
+refreshStatus();refreshList();
+</script>
+</body>
+</html>
