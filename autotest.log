@@ -1,0 +1,24 @@
+9475.1 START autotest
+9507.8 DONE generate dragon (31.2s): dragon_1: 9600三角形 / ボーン29 / 30.8秒
+9507.8 monster=dragon_1 faces=9600 clips=19
+9509.3 SHOT 1 dragon fly
+9528.1 SHOT 2 wireframe+bones
+9529.9 samples front=front_1796759529902.png side=side_1796759529909.png back=back_1796759529918.png
+9577.2 DONE generate from images (47.3s): 画像_1208_1952: 9000三角形 / ボーン7 / 46.8秒 (頭の突起2)
+9577.2 monster=画像_1208_1952 faces=9000
+9578.7 SHOT 3 image monster side view
+9609.9 SHOT 4 image monster joy
+9692.8 DONE export (60.2s): 書き出し完了: 画像_1208_1952.glb (427KB) ファイルApp > MonsterForge > 未分類 > 画像_1208_1952
+9692.8 export 画像_1208_1952.glb bytes=438176
+9697.2 vision cutout: unavailable
+9733.3 DONE evolve (36.0s): 画像_1208_1952_evo2: 9000三角形 / ボーン7 / 35.9秒 (頭の突起2)
+9734.8 SHOT 5 derive tab
+9763.5 SHOT 6 library
+9771.8 library count=3
+9771.9 folder テスト_フォルダ: 2 models, folders=["テスト_フォルダ"]
+9771.9 model dir 画像_1208_1952_evo2: []
+9779.5 SHOT 7 library folders
+9802.5 delete 画像_1208_1952: 3 -> 2
+9802.5 renamed: ["テスト名前", "画像_1208_1952_evo2"]
+9802.5 after folder delete: folders=[] count=2
+9802.5 END autotest

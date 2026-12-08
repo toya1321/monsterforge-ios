@@ -1,0 +1,15 @@
+2026-12-08 19:52:09.776 Df MonsterForge[14818:b5f2] [com.apple.securityd:SecWarning] SecTaskLoadEntitlements failed error=22 cs_flags=200, pid=14818 task=MonsterForge[14818]/0#-1 LF=22
+2026-12-08 19:52:09.993 Df MonsterForge[14818:cc48] [com.apple.securityd:SecWarning] SecTaskLoadEntitlements failed error=22 cs_flags=200, pid=14818 task=MonsterForge[14818]/0#-1 LF=22
+2026-12-08 19:52:09.994 Df MonsterForge[14818:cc48] [com.apple.securityd:SecWarning] SecTaskLoadEntitlements failed error=22 cs_flags=200, pid=14818 task=MonsterForge[14818]/0#-1 LF=22
+2026-12-08 19:52:13.809 Df MonsterForge[14818:b5f2] [com.apple.UIKit:_UIVisualStyleRegistry] Note: no default visual style class registered as fallback for stylable class UIActivityIndicatorView
+2026-12-08 19:52:13.810 Df MonsterForge[14818:b5f2] [com.apple.UIKit:_UIVisualStyleRegistry] Note: no default visual style class registered as fallback for stylable class UIActivityIndicatorView
+2026-12-08 19:52:36.737 E  MonsterForge[14818:cc48] [com.apple.espresso:espresso] [Espresso::handle_ex_plan] exception=Espresso exception: "I/O error": Missing weights path cnn_human_pose.espresso.weights status=-2
+2026-12-08 19:52:36.741 Df MonsterForge[14818:cc48] [com.apple.Vision:VisionLog] Error: Error code: 9; description: Unable to setup request in VNDetectHumanBodyPoseRequest; reason: (null)
+2026-12-08 19:53:52.485 Df MonsterForge[14818:b5f2] [com.apple.UIKit:_UIVisualStyleRegistry] Note: no default visual style class registered as fallback for stylable class UIActivityIndicatorView
+2026-12-08 19:53:52.485 Df MonsterForge[14818:b5f2] [com.apple.UIKit:_UIVisualStyleRegistry] Note: no default visual style class registered as fallback for stylable class UIActivityIndicatorView
+2026-12-08 19:54:26.001 E  MonsterForge[14818:dbb7] [com.apple.espresso:espresso] [Espresso::handle_ex_plan] exception=Espresso exception: "I/O error": Missing weights path cnn_human_pose.espresso.weights status=-2
+2026-12-08 19:54:26.002 Df MonsterForge[14818:dbb7] [com.apple.Vision:VisionLog] Error: Error code: 9; description: Unable to setup request in VNDetectHumanBodyPoseRequest; reason: (null)
+2026-12-08 19:54:57.203 Df MonsterForge[14818:b5f2] [com.apple.UIKit:_UIVisualStyleRegistry] Note: no default visual style class registered as fallback for stylable class UIActivityIndicatorView
+2026-12-08 19:54:57.203 Df MonsterForge[14818:b5f2] [com.apple.UIKit:_UIVisualStyleRegistry] Note: no default visual style class registered as fallback for stylable class UIActivityIndicatorView
+2026-12-08 19:55:12.510 E  MonsterForge[14818:dbb7] [com.apple.espresso:espresso] [Espresso::handle_ex_plan] exception=Espresso exception: "I/O error": Missing weights path cnn_human_pose.espresso.weights status=-2
+2026-12-08 19:55:12.515 Df MonsterForge[14818:dbb7] [com.apple.Vision:VisionLog] Error: Error code: 9; description: Unable to setup request in VNDetectHumanBodyPoseRequest; reason: (null)
