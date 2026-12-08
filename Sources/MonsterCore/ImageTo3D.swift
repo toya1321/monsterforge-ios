@@ -1157,9 +1157,12 @@ func backFallback(_ lab: [Int], _ mask: Mask) -> [Int] {
 /// the hole by mirroring it across the hole's edge. The back is a touch darker, like most animals.
 func synthBackColours(_ img: RGBAImage, _ mask: Mask, sdist: [Float], front lab: [Int], back blab: [Int]) -> [V3] {
     let w = mask.w, h = mask.h, n = w * h
-    // what a body looks like from behind is best told by its sides: only the band along the
-    // outline is trusted (the face, eyes and belly sit inside every part, never on its rim).
-    // "inside" is relative to the local thickness (max of the distance field nearby)
+    let col = (0..<n).map { img.rgb($0 % w, $0 / w) }
+    func morph(_ a: [Bool], _ r: Int, grow: Bool) -> [Bool] {
+        let f = boxBlur(a.map { $0 ? 1 : 0 }, w, h, radius: r)
+        return f.map { grow ? $0 > 0.01 : $0 > 0.99 }
+    }
+    // local thickness: max of the distance field nearby
     let R = max(4, min(w, h) / 20)
     var lm = sdist
     for pass in 0..<2 {
@@ -1176,72 +1179,76 @@ func synthBackColours(_ img: RGBAImage, _ mask: Mask, sdist: [Float], front lab:
         }
         lm = o
     }
-    // features: label changed by the fallback; opened so thin cracks stay, then grown a little
-    var feat = [Bool](repeating: false, count: n)
-    for i in 0..<n where mask.m[i] && lab[i] != blab[i] { feat[i] = true }
-    var core = [Bool](repeating: false, count: n)
-    for i in 0..<n where mask.m[i] && (sdist[i] < 1.5 || sdist[i] > 0.4 * lm[i]) { core[i] = true }
-    func morph(_ a: [Bool], _ r: Int, grow: Bool) -> [Bool] {
-        let f = boxBlur(a.map { $0 ? 1 : 0 }, w, h, radius: r)
-        return f.map { grow ? $0 > 0.01 : $0 > 0.99 }
-    }
-    feat = morph(morph(feat, 1, grow: false), 3, grow: true)
-    var detail = feat  // drawn details only (label changes, later the hue outliers)
-    for i in 0..<n where core[i] { feat[i] = true }
-    for i in 0..<n where !mask.m[i] { feat[i] = false }
-    var col = (0..<n).map { img.rgb($0 % w, $0 / w) }
-    guard feat.contains(true) else { return col.map { $0 * 0.93 } }
-    // features that reach the outline (an eye on the side of the head): compact blobs whose
-    // colour stands far from the body colour around them
-    do {
-        // hue against the body's typical hue (brightness ignored: shading is not a feature);
-        // only on the thick parts (head, body) so thin horns and claws keep their colour
-        func chroma(_ c: V3) -> V3 { c - V3(repeating: (c.x + c.y + c.z) / 3) }
-        // compared with the body colour nearby (not a global one: wings and body differ)
-        let maxLm = (0..<n).filter { mask.m[$0] }.map { lm[$0] }.max() ?? 1
-        var odd = [Bool](repeating: false, count: n)
-        let cr = (0..<n).map { chroma(col[$0]) }
-        for _ in 0..<2 {
-            let k0: [Float] = (0..<n).map { mask.m[$0] && !core[$0] && !odd[$0] ? 1 : 0 }
-            let wb = boxBlur(k0, w, h, radius: 2 * R)
-            let cb = (0..<3).map { c in boxBlur((0..<n).map { k0[$0] * cr[$0][c] }, w, h, radius: 2 * R) }
-            for i in 0..<n where mask.m[i] && !feat[i] && lm[i] > 0.5 * maxLm && wb[i] > 0.02 {
-                if simd_length(cr[i] - V3(cb[0][i], cb[1][i], cb[2][i]) / wb[i]) > 0.13 { odd[i] = true }
+    let maxLm = (0..<n).filter { mask.m[$0] }.map { lm[$0] }.max() ?? 1
+    // 1. drawn details (eyes, mouth, gems…): colours that cover little of the picture, on the
+    //    thick parts (thin horns and claws keep theirs); whatever they enclose goes too (pupils)
+    let sel = (0..<n).map { mask.m[$0] && sdist[$0] >= 1.5 }
+    var samples: [V3] = []
+    let step = max(1, sel.filter { $0 }.count / 6000)
+    var c0 = 0
+    for i in 0..<n where sel[i] { if c0 % step == 0 { samples.append(col[i]) }; c0 += 1 }
+    var detail = [Bool](repeating: false, count: n)
+    if samples.count > 50 {
+        let pal = quantize(samples, k: 8)
+        func near(_ c: V3) -> Int {
+            var b = 0, bd = Float.infinity
+            for (j, p) in pal.enumerated() { let d = simd_length_squared(c - p); if d < bd { bd = d; b = j } }
+            return b
+        }
+        var labI = [Int](repeating: -1, count: n), cnt = [Int](repeating: 0, count: pal.count)
+        for i in 0..<n where sel[i] { labI[i] = near(col[i]); cnt[labI[i]] += 1 }
+        let total = max(cnt.reduce(0, +), 1)
+        var body = Set<Int>(), acc = 0
+        for j in pal.indices.sorted(by: { cnt[$0] > cnt[$1] }) {
+            if Float(acc) / Float(total) >= 0.8 { break }
+            body.insert(j); acc += cnt[j]
+        }
+        for i in 0..<n where sel[i] && !body.contains(labI[i]) && lm[i] > 0.4 * maxLm { detail[i] = true }
+        detail = morph(morph(detail, 1, grow: false), 3, grow: true)
+        // fill enclosed holes: non-detail not reachable from the border through non-detail
+        var reach = [Bool](repeating: false, count: n), q: [Int] = []
+        for x in 0..<w { for y in [0, h - 1] where !detail[y * w + x] && !reach[y * w + x] { reach[y * w + x] = true; q.append(y * w + x) } }
+        for y in 0..<h { for x in [0, w - 1] where !detail[y * w + x] && !reach[y * w + x] { reach[y * w + x] = true; q.append(y * w + x) } }
+        var hd = 0
+        while hd < q.count {
+            let p = q[hd]; hd += 1
+            let x = p % w, y = p / w
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let nx = x + dx, ny = y + dy
+                guard nx >= 0, ny >= 0, nx < w, ny < h else { continue }
+                let j = ny * w + nx
+                if !detail[j] && !reach[j] { reach[j] = true; q.append(j) }
             }
         }
-        odd = morph(morph(odd, 1, grow: false), 4, grow: true)
-        let free = (0..<n).filter { mask.m[$0] && !feat[$0] }.count
-        let hit = (0..<n).filter { mask.m[$0] && !feat[$0] && odd[$0] }.count
-        if hit * 2 < free { for i in 0..<n where odd[i] && mask.m[i] { feat[i] = true; detail[i] = true } }  // never most of the body
+        for i in 0..<n { detail[i] = (detail[i] || !reach[i]) && mask.m[i] }
     }
-    // low frequencies: normalised blur of the known colours, finest scale that reaches
-    let known: [Float] = (0..<n).map { mask.m[$0] && !feat[$0] ? 1 : 0 }
+    // 2. the middle of every part faces the viewer in the picture (face, belly); only the band
+    //    along the outline describes how the part looks from behind
+    var feat = [Bool](repeating: false, count: n)
+    for i in 0..<n where mask.m[i] && (detail[i] || sdist[i] < 1.5 || sdist[i] > 0.4 * lm[i]) { feat[i] = true }
+    guard feat.contains(true) else { return col.map { $0 * 0.93 } }
+    // 3. low frequencies: the part's own colour with the details removed, heavily blurred
+    let k2: [Float] = (0..<n).map { mask.m[$0] && !detail[$0] && sdist[$0] >= 2 ? 1 : 0 }
     var lf = col, done = feat.map { !$0 }
-    for r in [2, 4, 8, 16] {
-        let wb = boxBlur(known, w, h, radius: r)
-        let cb = (0..<3).map { c in boxBlur((0..<n).map { known[$0] * col[$0][c] }, w, h, radius: r) }
-        for i in 0..<n where !done[i] && wb[i] > 0.15 {
-            lf[i] = V3(cb[0][i], cb[1][i], cb[2][i]) / wb[i]; done[i] = true
-        }
+    for r in [max(6, R / 2), 12, 24, 48] {
+        let wb = boxBlur(k2, w, h, radius: r)
+        let cb = (0..<3).map { c in boxBlur((0..<n).map { k2[$0] * col[$0][c] }, w, h, radius: r) }
+        for i in 0..<n where !done[i] && wb[i] > 0.15 { lf[i] = V3(cb[0][i], cb[1][i], cb[2][i]) / wb[i]; done[i] = true }
         if !done.contains(false) { break }
     }
-    let farFill = done.map { !$0 }  // deep inside a big part: filled from the nearest edge colour, then diffused
-
-    // high frequencies of the known area
+    do {
+        var m = V3.zero, c: Float = 0
+        for i in 0..<n where k2[i] > 0 { m += col[i]; c += 1 }
+        if c > 0 { for i in 0..<n where !done[i] { lf[i] = m / c } }
+    }
+    // 4. fine texture of the outline band, mirrored across the nearest band pixel
+    let known: [Float] = (0..<n).map { mask.m[$0] && !feat[$0] ? 1 : 0 }
     let k3 = boxBlur(known, w, h, radius: 3)
     let c3 = (0..<3).map { c in boxBlur((0..<n).map { known[$0] * col[$0][c] }, w, h, radius: 3) }
     var hf = [V3](repeating: .zero, count: n)
     for i in 0..<n where known[i] > 0 && k3[i] > 0.05 { hf[i] = col[i] - V3(c3[0][i], c3[1][i], c3[2][i]) / k3[i] }
-    // nearest known pixel (BFS inside the silhouette), then mirror across it
-    var src = [Int](repeating: -1, count: n)
-    var queue: [Int] = []
-    for i in 0..<n where feat[i] {
-        let x = i % w, y = i / w
-        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-            let nx = x + dx, ny = y + dy
-            if nx >= 0, ny >= 0, nx < w, ny < h, known[ny * w + nx] > 0, src[i] < 0 { src[i] = ny * w + nx; queue.append(i) }
-        }
-    }
+    var src = [Int](repeating: -1, count: n), queue: [Int] = []
+    for i in 0..<n where known[i] > 0 { src[i] = i; queue.append(i) }
     var head = 0
     while head < queue.count {
         let p = queue[head]; head += 1
@@ -1250,64 +1257,29 @@ func synthBackColours(_ img: RGBAImage, _ mask: Mask, sdist: [Float], front lab:
             let nx = x + dx, ny = y + dy
             guard nx >= 0, ny >= 0, nx < w, ny < h else { continue }
             let q = ny * w + nx
-            if feat[q] && src[q] < 0 { src[q] = src[p]; queue.append(q) }
+            if src[q] < 0 { src[q] = src[p]; queue.append(q) }
         }
     }
-    do {
-        let k4 = boxBlur(known, w, h, radius: 4)
-        let c4 = (0..<3).map { c in boxBlur((0..<n).map { known[$0] * col[$0][c] }, w, h, radius: 4) }
-        var mean = V3.zero, cnt: Float = 0
-        for i in 0..<n where known[i] > 0 { mean += col[i]; cnt += 1 }
-        mean = cnt > 0 ? mean / cnt : V3(repeating: 0.5)
-        // body colour of the part itself (its picture, details removed, heavily blurred),
-        // falling back to the nearest edge colour
-        let k2: [Float] = (0..<n).map { mask.m[$0] && !detail[$0] && sdist[$0] >= 2 ? 1 : 0 }
-        let rb = max(8, R)
-        let kb = boxBlur(k2, w, h, radius: rb)
-        let cbb = (0..<3).map { c in boxBlur((0..<n).map { k2[$0] * col[$0][c] }, w, h, radius: rb) }
-        for i in 0..<n where farFill[i] {
-            let j = src[i]
-            if kb[i] > 0.2 { lf[i] = V3(cbb[0][i], cbb[1][i], cbb[2][i]) / kb[i] }
-            else { lf[i] = j >= 0 && k4[j] > 0 ? V3(c4[0][j], c4[1][j], c4[2][j]) / k4[j] : mean }
-        }
-        let fm: [Float] = farFill.map { $0 ? 1 : 0 }
-        for _ in 0..<4 {
-            let cb = (0..<3).map { c in boxBlur((0..<n).map { lf[$0][c] }, w, h, radius: 6) }
-            let fb = boxBlur(fm, w, h, radius: 1)
-            for i in 0..<n where fb[i] > 0 && feat[i] { lf[i] = V3(cb[0][i], cb[1][i], cb[2][i]) }
-        }
-    }
-    // painted art darkens towards the outline: lift the fill to the body's typical brightness
-    do {
-        func lum(_ c: V3) -> Float { 0.3 * c.x + 0.59 * c.y + 0.11 * c.z }
-        let ls = (0..<n).filter { mask.m[$0] && sdist[$0] >= 2 }.map { lum(col[$0]) }.sorted()
-        if !ls.isEmpty {
-            let lt = ls[ls.count / 2]
-            for i in 0..<n where feat[i] {
-                let l = max(lum(lf[i]), 1e-3)
-                let k = min(max(lt / l, 0.6), 1.8)
-                lf[i] = lf[i] * (1 + 0.8 * (k - 1))
-            }
-        }
-    }
+    var out = col
     for i in 0..<n where feat[i] {
-        var d = hf[max(src[i], 0)]
+        var d = V3.zero
         if src[i] >= 0 {
+            d = hf[src[i]]
             let bx = src[i] % w, by = src[i] / w
             let rx = 2 * bx - i % w, ry = 2 * by - i / w
             if rx >= 0, ry >= 0, rx < w, ry < h, known[ry * w + rx] > 0 { d = hf[ry * w + rx] }
         }
-        col[i] = lf[i] + d * 0.6
+        out[i] = lf[i] + d * 0.8
     }
-    // soften the filled area so the scale steps of the fill do not show as patches
+    // soften the filled area's edges
     let fm: [Float] = feat.map { $0 ? 1 : 0 }
-    let sm = (0..<3).map { c in boxBlur((0..<n).map { col[$0][c] }, w, h, radius: 2) }
+    let sm = (0..<3).map { c in boxBlur((0..<n).map { out[$0][c] }, w, h, radius: 2) }
     let fb = boxBlur(fm, w, h, radius: 2)
     for i in 0..<n where fb[i] > 0 {
         let a = min(fb[i] * 1.5, 1)
-        col[i] = col[i] * (1 - a) + V3(sm[0][i], sm[1][i], sm[2][i]) * a
+        out[i] = out[i] * (1 - a) + V3(sm[0][i], sm[1][i], sm[2][i]) * a
     }
-    return col.map { simd_clamp($0 * 0.93, V3(repeating: 0), V3(repeating: 1)) }
+    return out.map { simd_clamp($0 * 0.93, V3(repeating: 0), V3(repeating: 1)) }
 }
 
 /// Front/back projected texture: left half = front view, right half = back (in front-view pixel space).
