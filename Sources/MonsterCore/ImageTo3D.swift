@@ -1217,10 +1217,15 @@ func synthBackColours(_ img: RGBAImage, _ mask: Mask, sdist: [Float], front lab:
     for r in [2, 4, 8, 16, 32, 64] {
         let wb = boxBlur(known, w, h, radius: r)
         let cb = (0..<3).map { c in boxBlur((0..<n).map { known[$0] * col[$0][c] }, w, h, radius: r) }
-        for i in 0..<n where !done[i] && wb[i] > 0.15 {
+        for i in 0..<n where !done[i] && wb[i] > (r >= 32 ? 1e-4 : 0.15) {
             lf[i] = V3(cb[0][i], cb[1][i], cb[2][i]) / wb[i]; done[i] = true
         }
         if !done.contains(false) { break }
+    }
+    do {  // anything still unreached: the mean known colour
+        var m = V3.zero, c: Float = 0
+        for i in 0..<n where known[i] > 0 { m += col[i]; c += 1 }
+        if c > 0 { for i in 0..<n where !done[i] { lf[i] = m / c } }
     }
     // high frequencies of the known area
     let k3 = boxBlur(known, w, h, radius: 3)
