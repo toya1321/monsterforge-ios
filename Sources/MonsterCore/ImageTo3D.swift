@@ -1821,7 +1821,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     func ramp(_ u: Float) -> Float { let x = min(max(u / 0.45, 0), 1); return x * x * (3 - 2 * x) }
     // cut-off islands (claws, tail tips) move with the part they belong to
     var islandShift: [Float]? = nil
-    if ringZ.contains(where: { $0 != 0 }) {
+    if false, ringZ.contains(where: { $0 != 0 }) {  // a z jump at island edges split the surface; bridges join instead
         var sh = [Float](repeating: 0, count: islandOwner.count)
         for i in 0..<sh.count where islandOwner[i] >= 0 && !strokes[islandOwner[i]].plate { sh[i] = ringZ[islandOwner[i]] }
         islandShift = sh
@@ -1840,7 +1840,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         let st = strokes[b.si], a = st.pts[b.k]
         let za = zRowAt(a.y) + Float(st.layer) * zStep + ringZ[b.si] * ramp(Float(b.k) / Float(max(st.pts.count - 1, 1)))
         let pa = V3((a.x - cx) * s, (by1 - a.y) * s, za)
-        let pb = V3((b.p.x - cx) * s, (by1 - b.p.y) * s, zRowAt(b.p.y) + ringZ[b.si])
+        let pb = V3((b.p.x - cx) * s, (by1 - b.p.y) * s, zRowAt(b.p.y))
         let ra = min(st.r[b.k], b.r) * s
         tubes.append(Tube(pts: [pa, pb], r: [ra, b.r * s]))
         tubeIdx.append(b.si)
