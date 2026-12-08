@@ -1756,11 +1756,31 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         var acc: Float = 0, n: Float = 0
         for i in 0..<D.count where inflV.mask.m[i] { acc += D[i]; n += 1 }
         bodyD = n > 0 ? acc / n : 0.5
-        for (si, st) in strokes.enumerated() {
-            let pts = st.pts[(st.pts.count / 5)...]
+        func meanD(_ pts: ArraySlice<SIMD2<Float>>) -> Float {
             var a: Float = 0
             for p in pts { a += D[min(max(Int(p.y.rounded()), 0), front.mask.h - 1) * w + min(max(Int(p.x.rounded()), 0), w - 1)] }
-            ringZ[si] = min(max(0.6 * H * (a / Float(pts.count) - bodyD), -0.35 * H), 0.35 * H)
+            return pts.isEmpty ? bodyD : a / Float(pts.count)
+        }
+        // thin parts always read a little "farther" than the bulging torso, so each part is measured
+        // against the depth where it joins the body, and tentacles against each other
+        var rel = [Float](repeating: 0, count: strokes.count)
+        for (si, st) in strokes.enumerated() {
+            let c = st.pts.count
+            let outer = meanD(st.pts[(c / 5)...])
+            let root = meanD(st.pts[0..<max(1, c / 8)])
+            rel[si] = st.kind == "wing" ? outer - bodyD : outer - root
+        }
+        let tIdx = strokes.indices.filter { strokes[$0].kind == "tentacle" }
+        let tMean = tIdx.isEmpty ? 0 : tIdx.map { rel[$0] }.reduce(0, +) / Float(tIdx.count)
+        for (si, st) in strokes.enumerated() {
+            let v = 0.6 * H * rel[si]
+            switch st.kind {
+            case "tentacle": ringZ[si] = min(max(0.6 * H * (rel[si] - tMean) * 1.5, -0.3 * H), 0.3 * H)
+            case "wing": ringZ[si] = min(max(v, -0.35 * H), 0.35 * H)
+            case "tail": ringZ[si] = min(max(v, -0.3 * H), 0)
+            case "top": ringZ[si] = 0
+            default: ringZ[si] = min(max(v, -0.08 * H), 0.08 * H)
+            }
         }
         if ProcessInfo.processInfo.environment["MF_DEBUG"] != nil {
             print("  depth body \(bodyD) parts \(strokes.indices.map { "\(strokes[$0].kind):\(ringZ[$0] / H)" })")
