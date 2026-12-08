@@ -1075,7 +1075,8 @@ func dropShadowSlivers(_ lab: [Int], _ mask: Mask, _ pal: [V3]) -> [Int] {
                 if mask.m[n2] { nb[lab[n2], default: 0] += 1 }
             }
         }
-        guard L >= 0, L < pal.count, Float(q.count) < 1.5 * Float(max(border, 1)),
+        let len = Float(max(border, 2)) / 2, thick = Float(q.count) / len
+        guard L >= 0, L < pal.count, thick <= 6, len >= 5 * thick,   // long and thin, not a spot
               let (M, c) = nb.max(by: { $0.value < $1.value }), M >= 0, M < pal.count,
               Float(c) > 0.5 * Float(border) else { continue }
         let A = hsv[L], B = hsv[M]
