@@ -1987,11 +1987,15 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         }
         if let sp = prior {
             // TripoSR's thickness behind the pixel minus our front half = how far the back goes
+            // only on the thick parts: TripoSR's 64³ grid cannot resolve thin legs and tails
+            let tg = tMap.max() ?? 1
             for y in 0..<hh { for x in 0..<w {
                 let i = y * w + x, t = tMap[i]
                 guard t > 0, !sp.front[i].isNaN else { continue }
-                let tb = min(max((sp.front[i] - sp.back[i]) / max(rowK[y], 1e-3) - t, 0.5 * t), 2.5 * t)
-                bt[i] = bt[i] * (1 - priorWeight) + tb * priorWeight
+                let tb = min(max((sp.front[i] - sp.back[i]) / max(rowK[y], 1e-3) - t, 0.5 * t), 2.2 * t)
+                let a = min(max((t / tg - 0.25) / 0.25, 0), 1)
+                let wgt = priorWeight * a * a * (3 - 2 * a)
+                bt[i] = bt[i] * (1 - wgt) + tb * wgt
             } }
             // TripoSR is coarse (64³ triplanes): smooth inside the body only
             let m: [Float] = tMap.map { $0 > 0 ? 1 : 0 }
