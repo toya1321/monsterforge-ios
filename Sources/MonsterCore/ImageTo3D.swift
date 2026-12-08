@@ -1401,6 +1401,14 @@ func synthBackColours(_ img: RGBAImage, _ mask: Mask, sdist: [Float], front lab:
     return out.map { simd_clamp($0 * 0.93, V3(repeating: 0), V3(repeating: 1)) }
 }
 
+/// Debug picture (8-bit greyscale PGM) into MF_DEBUG_DIR.
+func debugPGM(_ name: String, _ v: [Float], _ w: Int, _ h: Int) {
+    guard let dir = ProcessInfo.processInfo.environment["MF_DEBUG_DIR"] else { return }
+    var d = Data("P5\n\(w) \(h)\n255\n".utf8)
+    d.append(contentsOf: v.map { UInt8(min(max($0, 0), 1) * 255) })
+    try? d.write(to: URL(fileURLWithPath: dir).appendingPathComponent(name + ".pgm"))
+}
+
 /// Max of `a` over a (2R+1)² square (separable).
 func localMax(_ a: [Float], _ w: Int, _ h: Int, _ R: Int) -> [Float] {
     var cur = a
@@ -1967,16 +1975,60 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                     if x >= 0, y >= 0, x < mw, y < mhh { owner[y * mw + x] = -2; seed(y * mw + x, wi) }
                 }
             }
+            // with the depth model: a wing lies behind the body, so the wing cannot take what sits
+            // at the body's depth (torso, arms, hair in front) and the body cannot take what lies
+            // clearly behind it. Body depth per row = median depth of the body seed in that row.
+            var refD = [Float](repeating: -1, count: mhh)
+            if let D = depthN, (P["wingDepth"] ?? 1) > 0.5 {
+                var rows = [[Float]](repeating: [], count: mhh)
+                for i in 0..<(mw * mhh) where owner[i] == -1 { rows[i / mw].append(D[i]) }
+                for y in 0..<mhh where rows[y].count >= 3 { let r = rows[y].sorted(); refD[y] = r[r.count / 2] }
+                // fill rows without seed from the nearest row that has one
+                var last: Float = -1
+                for y in 0..<mhh { if refD[y] >= 0 { last = refD[y] } else { refD[y] = last } }
+                last = -1
+                for y in stride(from: mhh - 1, through: 0, by: -1) { if refD[y] >= 0 { last = refD[y] } else { refD[y] = last } }
+            }
+            func allowed(_ i: Int, _ who: Int) -> Bool {
+                guard let D = depthN, refD[i / mw] >= 0 else { return true }
+                let r = refD[i / mw]
+                return who >= 0 ? D[i] < r - 0.06 : D[i] > r - 0.22
+            }
             var head = 0
-            while head < q.count {
+            var deferred: [Int] = []
+            while head < q.count || !deferred.isEmpty {
+                if head >= q.count {   // what neither side may take by depth goes to the nearest anyway
+                    for p in deferred where owner[p] == -2 { owner[p] = -3 }
+                    deferred.removeAll()
+                    if head >= q.count { break }
+                }
                 let p = q[head]; head += 1
                 let x = p % mw, y = p / mw
                 for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                     let nx = x + dx, ny = y + dy
                     if nx < 0 || ny < 0 || nx >= mw || ny >= mhh { continue }
-                    seed(ny * mw + nx, owner[p])
+                    let j = ny * mw + nx
+                    if owner[j] == -2 && m2.m[j] && !allowed(j, owner[p]) { deferred.append(j); continue }
+                    seed(j, owner[p])
                 }
             }
+            // pixels blocked for everybody: plain nearest-owner fill
+            do {
+                var q2: [Int] = (0..<(mw * mhh)).filter { owner[$0] >= -1 }
+                var h2 = 0
+                while h2 < q2.count {
+                    let p = q2[h2]; h2 += 1
+                    let x = p % mw, y = p / mw
+                    for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                        let nx = x + dx, ny = y + dy
+                        if nx < 0 || ny < 0 || nx >= mw || ny >= mhh { continue }
+                        let j = ny * mw + nx
+                        if m2.m[j] && owner[j] < -1 { owner[j] = owner[p]; q2.append(j) }
+                    }
+                }
+            }
+            if let D = depthN { debugPGM("depth_\(spec.name)", D, mw, mhh) }
+            debugPGM("owner_\(spec.name)", owner.map { $0 == -1 ? 1 : $0 >= 0 ? 0.5 : 0 }, mw, mhh)
             for wi in wingIdx {
                 var reg = Mask(w: mw, h: mhh, m: owner.map { $0 == wi })
                 guard reg.count > 20 else { continue }
