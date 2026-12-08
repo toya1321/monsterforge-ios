@@ -2463,7 +2463,12 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         let k = t > 0 ? kRow : 1
         if p.z > zRow {
             if let rl = relief, t > 0 {
-                let bump = front.bspline(rl, px, py, outside: 0)
+                // relief never more than a fraction of the local thickness: a thin tip or horn
+                // must not grow a front bulge as big as itself (and with a side picture the
+                // profile is known, so the relief only adds surface detail)
+                let half = t * k * s
+                let lim = (side != nil ? 0.12 : 0.25) * half
+                let bump = min(max(front.bspline(rl, px, py, outside: 0), -lim), lim)
                 return (p.z - zRow - (t * k * s + bump)) / max(k, 1)
             }
             return (p.z - zRow - t * k * s) / max(k, 1)
