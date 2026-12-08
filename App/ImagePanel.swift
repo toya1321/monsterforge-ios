@@ -151,8 +151,8 @@ struct ImagePanel: View {
                                                     set: { studio.imageParams["depthAI"] = $0 ? 1 : 0 }))
                 ShapeModelRow(enabled: Binding(get: { (studio.imageParams["shapeAI"] ?? 1) > 0.5 },
                                                set: { studio.imageParams["shapeAI"] = $0 ? 1 : 0 }))
-                Toggle("元の絵の色をそのまま使う(描き込みの多い絵向け)", isOn: Binding(get: { (studio.imageParams["raw"] ?? 0) > 0.5 },
-                                                    set: { studio.imageParams["raw"] = $0 ? 1 : 0 }))
+                Toggle("元の絵の色をそのまま使う(描き込みの多い絵は自動でオン)", isOn: Binding(get: { (studio.imageParams["raw"] ?? 0) > 0.5 },
+                                                    set: { studio.imageParams["raw"] = $0 ? 1 : 0; studio.imageParams["rawAuto"] = $0 ? 1 : 0 }))
                 Toggle("手足・触手にボーンを入れる", isOn: Binding(get: { (studio.imageParams["limbs"] ?? 1) > 0.5 },
                                                     set: { studio.imageParams["limbs"] = $0 ? 1 : 0 }))
                 Button {

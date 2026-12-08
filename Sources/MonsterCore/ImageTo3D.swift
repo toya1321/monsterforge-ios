@@ -1764,7 +1764,7 @@ func meshImplicit(_ f: (V3) -> Float, lo: V3, hi: V3, h: Float, smoothIters: Int
 enum ImageModelError: Error { case noFrontImage, noSubject }
 
 let IMAGE_PARAM_DEFAULTS: [String: Float] = ["size": 1, "thickness": 1, "roundness": 0.9, "colors": 12, "delight": 1,
-                                              "ground": 1, "smooth": 1, "limbs": 1, "raw": 0, "depthAI": 1, "shapeAI": 1]
+                                              "ground": 1, "smooth": 1, "limbs": 1, "raw": 0, "rawAuto": 1, "depthAI": 1, "shapeAI": 1]
 
 func imageSpec(name: String, front: String, side: String? = nil, back: String? = nil,
                params: [String: Float] = [:], hint: String? = nil, marks: [ImageMark] = []) -> Spec {
@@ -1818,6 +1818,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     }
     // nothing drawn: tentacles found in the silhouette are treated like drawn ones (round,
     // separate tubes instead of one inflated mass)
+    let autoMarks = markPx.isEmpty
     if markPx.isEmpty && (P["limbs"] ?? 1) > 0.5 {
         let hints = RigHints(spec.imageHint ?? "")
         let found = detectLimbs(front, hints: hints).limbs
@@ -2073,6 +2074,31 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                 for i in 0..<(mw * mhh) where reg.m[i] { m2.m[i] = false }
                 let din = edt(reg.m, mw, mhh), dout = edt(reg.m.map { !$0 }, mw, mhh)
                 plateRegions[wi] = (0..<(mw * mhh)).map { reg.m[$0] ? din[$0] - 0.5 : -(dout[$0] - 0.5) }
+            }
+            // nothing drawn: arms in front of the wings were hidden in the big silhouette. With the
+            // wings taken out they stick out of the body: find them there and make them limbs
+            if autoMarks && (P["limbs"] ?? 1) > 0.5 {
+                let bodyView = PreparedView(img: front.img, mask: largestBlob(m2))
+                let found = detectLimbs(bodyView, hints: RigHints(spec.imageHint ?? "")).limbs
+                for l in found where l.kind == .arm && l.path.count >= 6 {
+                    let pts = l.path
+                    var len: Float = 0
+                    for i in 1..<pts.count { len += simd_distance(pts[i], pts[i - 1]) }
+                    let r: [Float] = pts.map { p in
+                        let i = min(max(Int(p.y.rounded()), 0), mhh - 1) * mw + min(max(Int(p.x.rounded()), 0), mw - 1)
+                        return min(max(bodyView.sdist[i], 1.5), max(2.5, 0.15 * len))
+                    }
+                    strokes.append(("arm", pts, r, 0, false))
+                    for (i, p) in pts.enumerated() {
+                        let rr = r[i] * 1.5 + 1
+                        let ya = max(0, Int(p.y - rr)), yb = min(mhh - 1, Int(p.y + rr))
+                        let xa = max(0, Int(p.x - rr)), xb = min(mw - 1, Int(p.x + rr))
+                        guard ya <= yb, xa <= xb, i > pts.count / 5 else { continue }
+                        for y in ya...yb { for x in xa...xb where simd_distance(SIMD2(Float(x), Float(y)), p) <= rr
+                            && bodyView.sdist[y * mw + x] <= r[i] * 1.25 + 1 { m2.m[y * mw + x] = false } }
+                    }
+                }
+                if ProcessInfo.processInfo.environment["MF_DEBUG"] != nil { print("  arms found after wings: \(found.filter { $0.kind == .arm }.count)") }
             }
         }
         // what is left: the main body plus islands cut off by the tubes (claws, toes, fingers wider
@@ -2801,7 +2827,20 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     let k = palette.count
     var votes = [Float](repeating: 0, count: k)
     // "original colours": the front half keeps the picture's own colours (detailed / painted art)
-    let rawColors = (P["raw"] ?? 0) > 0.5
+    // painted / detailed pictures (thousands of distinct colours) keep their own colours: flat
+    // colour regions only suit cel-style art. "rawAuto" lets the picture decide unless the user
+    // chose explicitly.
+    let painterly: Bool = {
+        var seen = Set<Int>()
+        var n = 0
+        for i in stride(from: 0, to: front.mask.m.count, by: 2) where front.mask.m[i] {
+            let c: V3 = front.img.rgb(i % w, i / w)
+            seen.insert(Int(c.x * 31) << 10 | Int(c.y * 31) << 5 | Int(c.z * 31)); n += 1
+        }
+        return n > 2000 && seen.count > 450
+    }()
+    let rawColors = (P["raw"] ?? 0) > 0.5 || ((P["rawAuto"] ?? 1) > 0.5 && painterly)
+    if dbgOn { print("  colours: painterly \(painterly) raw \(rawColors)") }
     let inkLabel = palette.map { 0.3 * $0.x + 0.59 * $0.y + 0.11 * $0.z < 0.28 }
     // without a back picture the back is inferred from the front picture's own colours
     let rim = RimFill(mask: front.mask, sdist: front.sdist)

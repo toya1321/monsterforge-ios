@@ -114,6 +114,9 @@ final class Rig {
     var winged: Bool { !wingL.isEmpty || !wingR.isEmpty }
     /// slime-like rig (root/body/top): squash & stretch animation set
     var blob: Bool { kind == .slime || kind == .image }
+    /// an image body with arms but no legs (a long dress, a robe, a ghost): it stands upright
+    /// and glides instead of squashing and hopping like a slime
+    var upright: Bool { kind == .image && !arms.isEmpty }
 }
 
 final class Pose {
@@ -279,12 +282,24 @@ private func lean(_ p: Pose, _ pitch: Float = 0, _ roll: Float = 0, _ yaw: Float
 }
 
 private func squash(_ p: Pose, _ amt: Float) {
+    if p.rig.upright {   // no rubbery squash: a gentle breath and sway
+        p.r(p.rig.root, 0.15 * amt, 0, 0.1 * amt)
+        return
+    }
     let sy = 1 + amt
     let sxz = 1 / sqrt(max(sy, 0.2))
     p.sc(p.rig.root, V3(sxz, sy, sxz))
 }
 
 private func slimeHop(_ p: Pose, _ u: Float, _ height: Float, _ amt: Float, _ freq: Float = 1) {
+    if p.rig.upright {
+        // gliding step: small bob twice per cycle, hips sway side to side, slight forward lean
+        let a = TAU * u * freq
+        p.rootT.y = 0.25 * height * abs(sin(a))
+        p.rootT.x = 0.02 * p.rig.H * sin(a)
+        p.r(p.rig.root, 0.04 + 0.3 * amt * 0.1, 0.06 * sin(a), 0.05 * sin(a))
+        return
+    }
     let ph = (u * freq).truncatingRemainder(dividingBy: 1)
     let air = sin(.pi * clamp01((ph - 0.2) / 0.6))
     let land = env(ph, 0, 0.08, 0.12, 0.25) + env(ph, 0.75, 0.88, 0.95, 1)
