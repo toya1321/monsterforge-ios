@@ -1267,6 +1267,19 @@ func synthBackColours(_ img: RGBAImage, _ mask: Mask, sdist: [Float], front lab:
             for i in 0..<n where fb[i] > 0 && feat[i] { lf[i] = V3(cb[0][i], cb[1][i], cb[2][i]) }
         }
     }
+    // painted art darkens towards the outline: lift the fill to the body's typical brightness
+    do {
+        func lum(_ c: V3) -> Float { 0.3 * c.x + 0.59 * c.y + 0.11 * c.z }
+        let ls = (0..<n).filter { mask.m[$0] && sdist[$0] >= 2 }.map { lum(col[$0]) }.sorted()
+        if !ls.isEmpty {
+            let lt = ls[ls.count / 2]
+            for i in 0..<n where feat[i] {
+                let l = max(lum(lf[i]), 1e-3)
+                let k = min(max(lt / l, 0.6), 1.8)
+                lf[i] = lf[i] * (1 + 0.8 * (k - 1))
+            }
+        }
+    }
     for i in 0..<n where feat[i] {
         var d = hf[max(src[i], 0)]
         if src[i] >= 0 {
