@@ -1151,6 +1151,72 @@ func backFallback(_ lab: [Int], _ mask: Mask) -> [Int] {
     return out.map { max($0, 0) }
 }
 
+/// Back of a monster drawn only from the front, in the picture's own colours: the front-only
+/// details (eyes, mouth, belly marks — the regions `backFallback` paints over) are filled from
+/// the colours around them, and the fine texture (scales, cracks, brush work) is continued into
+/// the hole by mirroring it across the hole's edge. The back is a touch darker, like most animals.
+func synthBackColours(_ img: RGBAImage, _ mask: Mask, front lab: [Int], back blab: [Int]) -> [V3] {
+    let w = mask.w, h = mask.h, n = w * h
+    // features: label changed by the fallback; opened so thin cracks stay, then grown a little
+    var feat = [Bool](repeating: false, count: n)
+    for i in 0..<n where mask.m[i] && lab[i] != blab[i] { feat[i] = true }
+    func morph(_ a: [Bool], _ r: Int, grow: Bool) -> [Bool] {
+        let f = boxBlur(a.map { $0 ? 1 : 0 }, w, h, radius: r)
+        return f.map { grow ? $0 > 0.01 : $0 > 0.99 }
+    }
+    feat = morph(morph(feat, 1, grow: false), 3, grow: true)
+    for i in 0..<n where !mask.m[i] { feat[i] = false }
+    var col = (0..<n).map { img.rgb($0 % w, $0 / w) }
+    guard feat.contains(true) else { return col.map { $0 * 0.93 } }
+    // low frequencies: normalised blur of the known colours, finest scale that reaches
+    let known: [Float] = (0..<n).map { mask.m[$0] && !feat[$0] ? 1 : 0 }
+    var lf = col, done = feat.map { !$0 }
+    for r in [2, 4, 8, 16, 32, 64] {
+        let wb = boxBlur(known, w, h, radius: r)
+        let cb = (0..<3).map { c in boxBlur((0..<n).map { known[$0] * col[$0][c] }, w, h, radius: r) }
+        for i in 0..<n where !done[i] && wb[i] > 0.15 {
+            lf[i] = V3(cb[0][i], cb[1][i], cb[2][i]) / wb[i]; done[i] = true
+        }
+        if !done.contains(false) { break }
+    }
+    // high frequencies of the known area
+    let k3 = boxBlur(known, w, h, radius: 3)
+    let c3 = (0..<3).map { c in boxBlur((0..<n).map { known[$0] * col[$0][c] }, w, h, radius: 3) }
+    var hf = [V3](repeating: .zero, count: n)
+    for i in 0..<n where known[i] > 0 && k3[i] > 0.05 { hf[i] = col[i] - V3(c3[0][i], c3[1][i], c3[2][i]) / k3[i] }
+    // nearest known pixel (BFS inside the silhouette), then mirror across it
+    var src = [Int](repeating: -1, count: n)
+    var queue: [Int] = []
+    for i in 0..<n where feat[i] {
+        let x = i % w, y = i / w
+        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let nx = x + dx, ny = y + dy
+            if nx >= 0, ny >= 0, nx < w, ny < h, known[ny * w + nx] > 0, src[i] < 0 { src[i] = ny * w + nx; queue.append(i) }
+        }
+    }
+    var head = 0
+    while head < queue.count {
+        let p = queue[head]; head += 1
+        let x = p % w, y = p / w
+        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let nx = x + dx, ny = y + dy
+            guard nx >= 0, ny >= 0, nx < w, ny < h else { continue }
+            let q = ny * w + nx
+            if feat[q] && src[q] < 0 { src[q] = src[p]; queue.append(q) }
+        }
+    }
+    for i in 0..<n where feat[i] {
+        var d = hf[max(src[i], 0)]
+        if src[i] >= 0 {
+            let bx = src[i] % w, by = src[i] / w
+            let rx = 2 * bx - i % w, ry = 2 * by - i / w
+            if rx >= 0, ry >= 0, rx < w, ry < h, known[ry * w + rx] > 0 { d = hf[ry * w + rx] }
+        }
+        col[i] = lf[i] + d * 0.85
+    }
+    return col.map { simd_clamp($0 * 0.93, V3(repeating: 0), V3(repeating: 1)) }
+}
+
 /// Front/back projected texture: left half = front view, right half = back (in front-view pixel space).
 struct TextureAtlas {
     let w: Int
@@ -2026,6 +2092,8 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     // "original colours": the front half keeps the picture's own colours (detailed / painted art)
     let rawColors = (P["raw"] ?? 0) > 0.5
     let inkLabel = palette.map { 0.3 * $0.x + 0.59 * $0.y + 0.11 * $0.z < 0.28 }
+    // without a back picture the back is inferred from the front picture's own colours
+    let backRaw: [V3]? = (rawColors && back == nil) ? synthBackColours(front.img, front.mask, front: frontLab, back: backLabFront) : nil
     for (half, lab) in [(0, frontLab), (1, backLabFront)] {
         for Y in 0..<AH {
             let sy = (Float(Y) + 0.5) / Float(up) - 0.5
@@ -2033,15 +2101,16 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             for X in 0..<(w * up) {
                 let sx = (Float(X) + 0.5) / Float(up) - 0.5
                 let x0 = Int(floor(sx))
-                if rawColors && half == 0 {
+                if rawColors && (half == 0 || backRaw != nil) {
                     let fx = min(max(sx, 0), Float(w - 1)), fy = min(max(sy, 0), Float(fh - 1))
                     let ix = min(Int(fx), w - 2), iy = min(Int(fy), fh - 2), ax = fx - Float(ix), ay = fy - Float(iy)
-                    let c00: V3 = front.img.rgb(ix, iy), c10: V3 = front.img.rgb(ix + 1, iy)
-                    let c01: V3 = front.img.rgb(ix, iy + 1), c11: V3 = front.img.rgb(ix + 1, iy + 1)
+                    let pick: (Int, Int) -> V3 = { x, y in half == 0 ? front.img.rgb(x, y) : backRaw![y * w + x] }
+                    let c00: V3 = pick(ix, iy), c10: V3 = pick(ix + 1, iy)
+                    let c01: V3 = pick(ix, iy + 1), c11: V3 = pick(ix + 1, iy + 1)
                     let top: V3 = c00 * (1 - ax) + c10 * ax
                     let bot: V3 = c01 * (1 - ax) + c11 * ax
                     let c: V3 = top * (1 - ay) + bot * ay
-                    let o = (Y * AW + X) * 4
+                    let o = (Y * AW + X + half * w * up) * 4
                     atlas[o] = UInt8(clamp01(c.x) * 255); atlas[o + 1] = UInt8(clamp01(c.y) * 255)
                     atlas[o + 2] = UInt8(clamp01(c.z) * 255)
                     continue
