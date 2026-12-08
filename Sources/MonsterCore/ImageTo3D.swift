@@ -1186,6 +1186,7 @@ func synthBackColours(_ img: RGBAImage, _ mask: Mask, sdist: [Float], front lab:
         return f.map { grow ? $0 > 0.01 : $0 > 0.99 }
     }
     feat = morph(morph(feat, 1, grow: false), 3, grow: true)
+    var detail = feat  // drawn details only (label changes, later the hue outliers)
     for i in 0..<n where core[i] { feat[i] = true }
     for i in 0..<n where !mask.m[i] { feat[i] = false }
     var col = (0..<n).map { img.rgb($0 % w, $0 / w) }
@@ -1209,7 +1210,7 @@ func synthBackColours(_ img: RGBAImage, _ mask: Mask, sdist: [Float], front lab:
         odd = morph(morph(odd, 1, grow: false), 4, grow: true)
         let free = (0..<n).filter { mask.m[$0] && !feat[$0] }.count
         let hit = (0..<n).filter { mask.m[$0] && !feat[$0] && odd[$0] }.count
-        if hit * 2 < free { for i in 0..<n where odd[i] && mask.m[i] { feat[i] = true } }  // never most of the body
+        if hit * 2 < free { for i in 0..<n where odd[i] && mask.m[i] { feat[i] = true; detail[i] = true } }  // never most of the body
     }
     // low frequencies: normalised blur of the known colours, finest scale that reaches
     let known: [Float] = (0..<n).map { mask.m[$0] && !feat[$0] ? 1 : 0 }
@@ -1256,9 +1257,16 @@ func synthBackColours(_ img: RGBAImage, _ mask: Mask, sdist: [Float], front lab:
         var mean = V3.zero, cnt: Float = 0
         for i in 0..<n where known[i] > 0 { mean += col[i]; cnt += 1 }
         mean = cnt > 0 ? mean / cnt : V3(repeating: 0.5)
+        // body colour of the part itself (its picture, details removed, heavily blurred),
+        // falling back to the nearest edge colour
+        let k2: [Float] = (0..<n).map { mask.m[$0] && !detail[$0] && sdist[$0] >= 2 ? 1 : 0 }
+        let rb = max(8, R)
+        let kb = boxBlur(k2, w, h, radius: rb)
+        let cbb = (0..<3).map { c in boxBlur((0..<n).map { k2[$0] * col[$0][c] }, w, h, radius: rb) }
         for i in 0..<n where farFill[i] {
             let j = src[i]
-            lf[i] = j >= 0 && k4[j] > 0 ? V3(c4[0][j], c4[1][j], c4[2][j]) / k4[j] : mean
+            if kb[i] > 0.2 { lf[i] = V3(cbb[0][i], cbb[1][i], cbb[2][i]) / kb[i] }
+            else { lf[i] = j >= 0 && k4[j] > 0 ? V3(c4[0][j], c4[1][j], c4[2][j]) / k4[j] : mean }
         }
         let fm: [Float] = farFill.map { $0 ? 1 : 0 }
         for _ in 0..<4 {
