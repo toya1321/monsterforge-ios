@@ -1882,6 +1882,19 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         if gW > 0 {
             let gm = gD / gW
             var o = (0..<hh).map { wsum[$0] > 0 ? off[$0] / wsum[$0] - gm : 0 }
+            // TripoSR's camera looks slightly down, so every shape comes out tilted top-forward:
+            // the straight-line trend over the height is removed, only the bends are kept
+            do {
+                var sw: Float = 0, sy: Float = 0, so: Float = 0, syy: Float = 0, syo: Float = 0
+                for y in 0..<hh where wsum[y] > 0 {
+                    let fy = Float(y); sw += 1; sy += fy; so += o[y]; syy += fy * fy; syo += fy * o[y]
+                }
+                let den = sw * syy - sy * sy
+                if sw > 2, abs(den) > 1e-6 {
+                    let b = (sw * syo - sy * so) / den, a = (so - b * sy) / sw
+                    for y in 0..<hh where wsum[y] > 0 { o[y] -= a + b * Float(y) }
+                }
+            }
             let rad = max(2, hh / 25)
             for _ in 0..<2 {
                 var o2 = o
@@ -1894,7 +1907,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             }
             var mx: Float = 0
             for y in 0..<hh where wsum[y] > 0 {
-                let dz = min(max(o[y] * s * priorWeight, -0.12 * H), 0.12 * H)
+                let dz = min(max(0.7 * o[y] * s * priorWeight, -0.06 * H), 0.06 * H)
                 rowZ[y] += dz; mx = max(mx, abs(dz))
             }
             postureNote += String(format: "lean ±%.3fH", mx / H)
