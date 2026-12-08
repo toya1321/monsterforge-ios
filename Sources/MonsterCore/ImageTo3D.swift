@@ -2380,9 +2380,9 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             for y in 0..<hh { for x in 0..<w {
                 let i = y * w + x, t = tMap[i]
                 guard t > 0, !sp.front[i].isNaN else { continue }
-                let tb = min(max((sp.front[i] - sp.back[i]) / max(rowK[y], 1e-3) - t, 0.5 * t), 2.2 * t)
+                let tb = min(max((sp.front[i] - sp.back[i]) / max(rowK[y], 1e-3) - t, 0.5 * t), 1.6 * t)
                 let a = min(max((t / tg - 0.25) / 0.25, 0), 1)
-                let wgt = priorWeight * a * a * (3 - 2 * a)
+                let wgt = 0.75 * priorWeight * a * a * (3 - 2 * a)
                 bt[i] = bt[i] * (1 - wgt) + tb * wgt
             } }
             // TripoSR is coarse (64³ triplanes): smooth inside the body only
