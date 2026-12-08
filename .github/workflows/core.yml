@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["Sources/**", "Package.swift", "tests/**", ".github/workflows/core.yml"]
+    paths: ["Sources/**", "Package.swift", "tests/**", ".github/workflows/core.yml", "tools/fetch-depth-model.sh"]
 concurrency:
   group: core-${{ github.ref }}
   cancel-in-progress: true
@@ -19,10 +19,15 @@ jobs:
         run: |
           set -o pipefail
           swift build -c release 2>&1 | tee build.log
+      - name: Depth model (Core ML, compiled for the CLI)
+        run: |
+          bash tools/fetch-depth-model.sh
+          mkdir -p .depth && xcrun coremlcompiler compile App/Models/DepthAnythingV2SmallF16.mlpackage .depth
+          ls .depth
       - name: Generate test monsters
         run: |
           set -o pipefail
-          mkdir -p cli_out/dbg && MF_DEBUG_DIR=cli_out/dbg .build/release/mfcli cli_out medium tests/images 2>&1 | tee generate.log
+          mkdir -p cli_out/dbg && MF_DEBUG=1 MF_DEPTH_MODEL=.depth/DepthAnythingV2SmallF16.mlmodelc MF_DEBUG_DIR=cli_out/dbg .build/release/mfcli cli_out medium tests/images 2>&1 | tee generate.log
       - name: Validate GLBs (independent validator)
         run: |
           set -o pipefail

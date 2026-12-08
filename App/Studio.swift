@@ -31,6 +31,8 @@ final class Studio: ObservableObject {
     @Published var imageParams: [String: Float] = IMAGE_PARAM_DEFAULTS
     /// free-text notes for the image rig ("翼がある", "4本足" …)
     @Published var imageHint: String = ""
+    /// what the on-device language model made of the note
+    @Published var aiHintNote: String = ""
     /// strokes drawn on the front picture (wing / tail / arm …)
     @Published var imageMarks: [ImageMark] = []
 
@@ -54,6 +56,8 @@ final class Studio: ObservableObject {
             try? fm.createDirectory(at: d, withIntermediateDirectories: true)
         }
         MFImageDirectory = dataDir.appendingPathComponent("images", isDirectory: true)
+        // on-device depth model bundled with the app (Depth Anything V2 small, Core ML)
+        MFDepthModelURL = Bundle.main.url(forResource: "DepthAnythingV2SmallF16", withExtension: "mlmodelc")
         if let d = try? Data(contentsOf: indexURL), let i = try? JSONDecoder().decode(LibraryIndex.self, from: d) { index = i }
         migrate()
         loadLibrary()

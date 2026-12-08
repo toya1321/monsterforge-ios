@@ -1,5 +1,6 @@
 import Foundation
 setvbuf(stdout, nil, _IONBF, 0)  // keep the log complete if a build crashes
+if let m = ProcessInfo.processInfo.environment["MF_DEPTH_MODEL"] { MFDepthModelURL = URL(fileURLWithPath: m) }
 
 // macOS command-line harness for CI: generates monsters with the exact same code as the iOS app
 // and writes GLB + JSON so they can be validated independently.

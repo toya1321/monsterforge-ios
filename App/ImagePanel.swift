@@ -84,8 +84,31 @@ extension Studio {
         }
         // re-generating from the same picture updates that model instead of adding a new one
         let name = (spec.bodyType == .image && spec.imageFront == f) ? spec.name : newImageModelName()
-        generate(imageSpec(name: name, front: f, side: imageSide, back: imageBack, params: imageParams, hint: imageHint,
-                           marks: imageMarks))
+        let note = imageHint
+        if note.trimmingCharacters(in: .whitespaces).isEmpty {
+            aiHintNote = ""
+            generate(imageSpec(name: name, front: f, side: imageSide, back: imageBack, params: imageParams,
+                               marks: imageMarks))
+            return
+        }
+        Task { @MainActor in
+            // the note is read by the on-device language model when available; its keywords go first,
+            // the original text stays (keyword matching still works on it)
+            var hint = note
+            if !note.trimmingCharacters(in: .whitespaces).isEmpty {
+                message = "補足をAIで読み取り中…"
+                if let k = await HintAI.interpret(note) {
+                    hint = k + " / " + note
+                    aiHintNote = "AIの読み取り: " + k
+                } else {
+                    aiHintNote = HintAI.available ? "AIの読み取り: 該当なし" : ""
+                }
+            } else {
+                aiHintNote = ""
+            }
+            generate(imageSpec(name: name, front: f, side: imageSide, back: imageBack, params: imageParams, hint: hint,
+                               marks: imageMarks))
+        }
     }
 }
 
@@ -124,6 +147,8 @@ struct ImagePanel: View {
                 slider("輪郭のなめらかさ", "smooth", 0.3...2)
                 Toggle("底を地面に接地(平らな底)", isOn: Binding(get: { (studio.imageParams["ground"] ?? 1) > 0.5 },
                                                     set: { studio.imageParams["ground"] = $0 ? 1 : 0 }))
+                Toggle("AIで奥行きを推定(立体感・部位の前後)", isOn: Binding(get: { (studio.imageParams["depthAI"] ?? 1) > 0.5 },
+                                                    set: { studio.imageParams["depthAI"] = $0 ? 1 : 0 }))
                 Toggle("元の絵の色をそのまま使う(描き込みの多い絵向け)", isOn: Binding(get: { (studio.imageParams["raw"] ?? 0) > 0.5 },
                                                     set: { studio.imageParams["raw"] = $0 ? 1 : 0 }))
                 Toggle("手足・触手にボーンを入れる", isOn: Binding(get: { (studio.imageParams["limbs"] ?? 1) > 0.5 },
@@ -143,8 +168,11 @@ struct ImagePanel: View {
                     TextField("例: 翼がある / 4本足 / 触手 / 腕なし / 虫", text: $studio.imageHint, axis: .vertical)
                         .lineLimit(1...3)
                         .textFieldStyle(.roundedBorder)
-                    Text("翼・羽、触手、二足・4本足・6本足(虫)、腕なし・脚なし、翼なし が分かります。")
+                    Text(HintAI.available ? "自由な文章で大丈夫です(端末内のAIが読み取ります)。" : "翼・羽、触手、二足・4本足・6本足(虫)、腕なし・脚なし、翼なし が分かります。")
                         .font(.caption2).foregroundStyle(.secondary)
+                    if !studio.aiHintNote.isEmpty {
+                        Text(studio.aiHintNote).font(.caption2).foregroundStyle(.blue)
+                    }
                 }
                 slider("色数", "colors", 4...16, step: 1)
             }

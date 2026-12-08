@@ -1389,7 +1389,7 @@ func meshImplicit(_ f: (V3) -> Float, lo: V3, hi: V3, h: Float, smoothIters: Int
 enum ImageModelError: Error { case noFrontImage, noSubject }
 
 let IMAGE_PARAM_DEFAULTS: [String: Float] = ["size": 1, "thickness": 1, "roundness": 0.9, "colors": 12, "delight": 1,
-                                              "ground": 1, "smooth": 1, "limbs": 1, "raw": 0]
+                                              "ground": 1, "smooth": 1, "limbs": 1, "raw": 0, "depthAI": 1]
 
 func imageSpec(name: String, front: String, side: String? = nil, back: String? = nil,
                params: [String: Float] = [:], hint: String? = nil, marks: [ImageMark] = []) -> Spec {
@@ -1421,6 +1421,17 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
 
     let H = size                          // world height
     let s = H / front.heightPx            // world units per front pixel
+    // AI depth (Depth Anything V2 on the Neural Engine): relative, larger = nearer, normalised to
+    // 0...1 over the silhouette. Used for surface relief and for how far in front of or behind the
+    // body each drawn part sits. Without the model everything works as before.
+    let depthN: [Float]? = {
+        guard (P["depthAI"] ?? 1) > 0.5, let raw = estimateDepth(fr) else { return nil }
+        let inside = (0..<raw.count).filter { front.mask.m[$0] }.map { raw[$0] }.sorted()
+        guard inside.count > 50 else { return nil }
+        let lo = inside[inside.count / 50], hi = inside[inside.count * 49 / 50]
+        guard hi - lo > 1e-6 else { return nil }
+        return raw.map { min(max(($0 - lo) / (hi - lo), 0), 1) }
+    }()
     let ground = (P["ground"] ?? 1) > 0.5
     // Parts drawn on the picture. Limbs (arm, leg, tail, tentacle, horn/ear) are modelled as round
     // tubes along their strokes; wings as thin plates over the region of the picture closest to the
@@ -1740,7 +1751,21 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     // tentacles hang around the body, not in one plane: alternately in front of and behind the
     // middle, further out the nearer they start to the centre line
     var ringZ = [Float](repeating: 0, count: strokes.count)
-    do {
+    var bodyD: Float = 0.5
+    if let D = depthN {
+        var acc: Float = 0, n: Float = 0
+        for i in 0..<D.count where inflV.mask.m[i] { acc += D[i]; n += 1 }
+        bodyD = n > 0 ? acc / n : 0.5
+        for (si, st) in strokes.enumerated() {
+            let pts = st.pts[(st.pts.count / 5)...]
+            var a: Float = 0
+            for p in pts { a += D[min(max(Int(p.y.rounded()), 0), front.mask.h - 1) * w + min(max(Int(p.x.rounded()), 0), w - 1)] }
+            ringZ[si] = min(max(0.6 * H * (a / Float(pts.count) - bodyD), -0.35 * H), 0.35 * H)
+        }
+        if ProcessInfo.processInfo.environment["MF_DEBUG"] != nil {
+            print("  depth body \(bodyD) parts \(strokes.indices.map { "\(strokes[$0].kind):\(ringZ[$0] / H)" })")
+        }
+    } else {
         let tent = strokes.indices.filter { strokes[$0].kind == "tentacle" }.sorted { strokes[$0].pts[0].x < strokes[$1].pts[0].x }
         if tent.count >= 3 {
             for (n, si) in tent.enumerated() {
@@ -1755,6 +1780,17 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                 for y in 0..<front.mask.h { for x in 0..<w { depth = max(depth, tMap[y * w + x] * rowK[y] * s) } }
                 ringZ[si] = (n % 2 == 0 ? 1 : -1) * 0.6 * depth * (1 - u * u).squareRoot()
             }
+        }
+    }
+    // relief from the depth map: fine detail (snout, brow, eye sockets) on the front surface
+    let relief: [Float]? = depthN.map { D in
+        let r1 = boxBlur(D, w, front.mask.h, radius: 1)
+        let big = max(3, Int(inflV.heightPx / 12))
+        let r2 = boxBlur(boxBlur(D, w, front.mask.h, radius: big), w, front.mask.h, radius: big)
+        return (0..<D.count).map { i in
+            guard inflV.mask.m[i] else { return 0 }
+            let fade = min(1, max(inflV.sdist[i], 0) / 5)
+            return min(max((r1[i] - r2[i]) * 0.5 * H, -0.06 * H), 0.06 * H) * fade
         }
     }
     let tubeIdx0 = strokes.indices.filter { !strokes[$0].plate }
@@ -1789,7 +1825,9 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         for i in 0..<sd.count where sd[i] > 0 {
             let q = SIMD2(Float(i % w), Float(i / w)); lo = simd_min(lo, q); hi = simd_max(hi, q)
         }
-        return Plate(si: si, sd: sd, z: rowZ[ry] - 0.45 * bodyHalf, th: max(0.016 * H, 1.3 * cellEst), lo: lo, hi: hi)
+        // with AI depth: where the picture puts the wing (never in front of the body's middle)
+        let z = depthN != nil ? rowZ[ry] + min(max(ringZ[si], -1.2 * bodyHalf), -0.15 * bodyHalf) : rowZ[ry] - 0.45 * bodyHalf
+        return Plate(si: si, sd: sd, z: z, th: max(0.016 * H, 1.3 * cellEst), lo: lo, hi: hi)
     }
     func plateDist(_ pl: Plate, _ p: V3) -> Float {
         let (px, py) = toPix(p)
@@ -1816,6 +1854,10 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         let r0 = min(Int(yc), front.mask.h - 1), r1 = min(r0 + 1, front.mask.h - 1), fr = yc - Float(r0)
         let kRow = rowK[r0] * (1 - fr) + rowK[r1] * fr, zRow = rowZ[r0] * (1 - fr) + rowZ[r1] * fr
         let k = t > 0 ? kRow : 1
+        if let rl = relief, p.z > zRow, t > 0 {
+            let bump = front.bspline(rl, px, py, outside: 0)
+            return (p.z - zRow - (t * k * s + bump)) / max(k, 1)
+        }
         return (abs(p.z - zRow) - t * k * s) / max(k, 1)
     }
     func field(_ p: V3) -> Float {
@@ -1887,6 +1929,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     for y in 0..<front.mask.h { for x in 0..<w { maxDepth = max(maxDepth, tMap[y * w + x] * rowK[y] * s + abs(rowZ[y])) } }
     for tb in tubes { maxDepth = max(maxDepth, abs(tb.lo.z), abs(tb.hi.z)) }
     for pl in plates { maxDepth = max(maxDepth, abs(pl.z) + pl.th) }
+    if relief != nil { maxDepth += 0.07 * H }
     let cell = max(H / Float(quality.res + 40), s * 0.6)
     let pad = 4 * cell + 4 * s  // the surface must never touch the grid border (would leave holes)
     let lo = V3((Float(front.x0) - cx) * s - pad, -pad, -maxDepth - pad)
