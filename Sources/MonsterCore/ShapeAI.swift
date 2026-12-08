@@ -50,7 +50,7 @@ final class OrtRunner {
     }
     func ok(_ st: OpaquePointer?) throws {
         guard let st else { return }
-        let msg = String(cString: api.GetErrorMessage(st))
+        let msg = api.GetErrorMessage(st).map { String(cString: $0) } ?? "unknown"
         api.ReleaseStatus(st)
         throw OrtError(msg: msg)
     }
