@@ -1939,9 +1939,20 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                 }
                 off = o2
             }
+            do {  // a straight top-to-bottom gradient is the depth model's habit, not a pose
+                var sw: Float = 0, sy: Float = 0, so: Float = 0, syy: Float = 0, syo: Float = 0
+                for y in 0..<hh where rowW[y] > 0 {
+                    let fy = Float(y); sw += 1; sy += fy; so += off[y]; syy += fy * fy; syo += fy * off[y]
+                }
+                let den = sw * syy - sy * sy
+                if sw > 2, abs(den) > 1e-6 {
+                    let b = (sw * syo - sy * so) / den, a = (so - b * sy) / sw
+                    for y in 0..<hh where rowW[y] > 0 { off[y] -= a + b * Float(y) }
+                }
+            }
             var mx: Float = 0
             for y in 0..<hh where rowW[y] > 0 {
-                let dz = min(max(0.35 * H * off[y], -0.08 * H), 0.08 * H)
+                let dz = min(max(0.35 * H * off[y], -0.06 * H), 0.06 * H)
                 rowZ[y] += dz; mx = max(mx, abs(dz))
             }
             postureNote = String(format: "posture ±%.3fH", mx / H)
