@@ -1,0 +1,23 @@
+name: TripoSR probe
+on: workflow_dispatch
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup
+        run: |
+          pip install onnxruntime numpy pillow scikit-image huggingface_hub
+          python -c "
+          from huggingface_hub import hf_hub_download as d
+          for f in ['triposr_encoder_int8.onnx','triposr_decoder.onnx']: print(d('fernandotonon/QtMeshEditor-triposr-onnx', f, local_dir='m'))
+          "
+          ls -la m
+      - name: Run
+        run: python tools/triposr/probe.py m out tests/images/user_gargoyle.png tests/images/user_demon.png tests/images/user_octopus.png 2>&1 | tee out/log.txt || true
+      - name: Publish
+        run: |
+          mkdir -p out && cd out && git init -q && git checkout -q -b ci-triposr && git add -A && git -c user.name=ci -c user.email=ci@x commit -qm probe
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" ci-triposr
+permissions:
+  contents: write
