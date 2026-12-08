@@ -3,7 +3,7 @@ import base64, io, json, os, re, shutil, subprocess, sys, threading, time, trace
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import comfy, process, rig
+from . import comfy, process, rig, texproj
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB = os.path.join(ROOT, "web")
@@ -80,14 +80,45 @@ def models_status():
 def settings_of(m):
     s = m.setdefault("settings", {})
     s.setdefault("kind", "humanoid"); s.setdefault("wings", False); s.setdefault("tail", False); s.setdefault("skirt", False)
-    s.setdefault("yaw", 0); s.setdefault("up", "y"); s.setdefault("height", 1.7)
+    s.setdefault("yaw", 0); s.setdefault("up", "y"); s.setdefault("height", 1.7); s.setdefault("paint", True)
     return s
+
+
+VIEWS = (("front.png", (0,), 1.0), ("back.png", (2,), 0.9), ("side.png", (1, 3), 0.6), ("side2.png", (1, 3), 0.6))
+
+
+def model_for(pid, m, s):
+    """normalised mesh; colour texture repainted from the original pictures (cached per orientation)"""
+    d = pdir(pid)
+    mesh = process.load_normalised(os.path.join(d, "raw.glb"), s["yaw"], s["up"], s["height"])
+    views = [(os.path.join(d, f), c, w) for f, c, w in VIEWS if os.path.exists(os.path.join(d, f))]
+    if not s.get("paint", True) or not views:
+        return mesh
+    cdir = os.path.join(d, f"paint_{s['yaw']}_{s['up'].replace('-', 'n')}")
+    idxs = [i for i, b in enumerate(mesh.image_bytes) if b is not None]
+    if os.path.isdir(cdir) and all(os.path.exists(os.path.join(cdir, f"{i}.png")) for i in idxs):
+        for i in idxs:
+            mesh.image_bytes[i] = open(os.path.join(cdir, f"{i}.png"), "rb").read(); mesh.images[i]["mimeType"] = "image/png"
+        return mesh
+    status(pid, msg="元の絵の色をテクスチャに焼き込み中", log="元の絵の色をテクスチャに焼き込み(1〜2分)")
+    before = list(mesh.image_bytes)
+    texproj.project_views(mesh, views, log=lambda t: status(pid, log=t))
+    os.makedirs(cdir, exist_ok=True)
+    for i in idxs:
+        open(os.path.join(cdir, f"{i}.png"), "wb").write(mesh.image_bytes[i] if mesh.image_bytes[i] is not None else before[i])
+    return mesh
 
 
 def prepare(pid, regrab=True):
     m = load_meta(pid); s = settings_of(m); d = pdir(pid)
     status(pid, "prepare", "形を整えています", log="向きと大きさを整え、関節を自動配置")
-    mesh = process.load_normalised(os.path.join(d, "raw.glb"), s["yaw"], s["up"], s["height"])
+    front = os.path.join(d, "front.png")
+    if os.path.exists(front) and not s.get("yaw_checked"):
+        status(pid, msg="正面の向きを判定中")
+        m0 = process.load_normalised(os.path.join(d, "raw.glb"), 0, s["up"], s["height"])
+        k, _ = texproj.detect_yaw(m0, front, log=lambda t: status(pid, log=t))
+        s["yaw"] = k; s["yaw_checked"] = True; save_meta(pid, m)
+    mesh = model_for(pid, m, s)
     from . import glb
     glb.write_glb(os.path.join(d, "norm.glb"), mesh)
     if regrab or not m.get("markers"):
@@ -100,7 +131,7 @@ def prepare(pid, regrab=True):
 def build_rig(pid):
     m = load_meta(pid); s = settings_of(m); d = pdir(pid)
     status(pid, "rigging", "ボーンとモーションを作成中", log="ボーン・ウェイト・モーションを作成")
-    mesh = process.load_normalised(os.path.join(d, "raw.glb"), s["yaw"], s["up"], s["height"])
+    mesh = model_for(pid, m, s)
     need = rig.all_markers(s["kind"], s["wings"], s["tail"])
     mk = {k: v for k, v in (m.get("markers") or {}).items()}
     if any(k not in mk for k in need):
@@ -322,17 +353,19 @@ class H(BaseHTTPRequestHandler):
                 pid, act = m_.groups(); j = json.loads(self.body() or b"{}")
                 m = load_meta(pid); s = settings_of(m)
                 if act == "settings":
-                    regrab = False
-                    for k in ("kind", "wings", "tail", "skirt", "yaw", "up", "height"):
+                    regrab = False; reprep = False
+                    for k in ("kind", "wings", "tail", "skirt", "yaw", "up", "height", "paint"):
                         if k in j and j[k] != s.get(k):
-                            if k != "skirt":
+                            if k == "paint":
+                                reprep = True
+                            elif k != "skirt":
                                 regrab = True
                             s[k] = j[k]
                     if "name" in j:
                         m["name"] = j["name"]
                     save_meta(pid, m)
-                    if regrab and os.path.exists(os.path.join(pdir(pid), "raw.glb")):
-                        run_bg(pid, prepare, True)
+                    if (regrab or reprep) and os.path.exists(os.path.join(pdir(pid), "raw.glb")):
+                        run_bg(pid, prepare, regrab)
                     return self.send(200, {"ok": True, "regrab": regrab})
                 if act == "markers":
                     m["markers"] = j["markers"]; save_meta(pid, m); return self.send(200, {"ok": True})

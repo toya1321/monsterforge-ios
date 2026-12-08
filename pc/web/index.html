@@ -110,7 +110,7 @@ a.dl{display:block;text-align:center;text-decoration:none}
       <label class="row"><span>高さ(m)</span><input type="number" id="height2" step="0.1" min="0.1"></label>
       <div class="hint">モデルの<b>顔が正面(青い矢印)</b>を向くように回してください。<br>
         3D画面の点(関節)をドラッグして体に合わせます。正面・横から見ると合わせやすいです。</div>
-      <div class="checks"><label><input type="checkbox" id="sym" checked>左右対称に動かす</label><label><input type="checkbox" id="xray" checked>透かして表示</label></div>
+      <div class="checks"><label><input type="checkbox" id="paint2" checked>元の絵の色を焼き込む</label><label><input type="checkbox" id="sym" checked>左右対称に動かす</label><label><input type="checkbox" id="xray" checked>透かして表示</label></div>
       <div class="btns"><button id="autobtn">関節を自動配置しなおす</button></div>
       <button class="main" id="rigbtn">ボーンとモーションを作成</button>
     </div>
@@ -263,9 +263,9 @@ async function tick(){if(!cur)return;let d;try{d=await api(`/api/project/${cur}`
   const canEdit=d.files['norm.glb']&&!busy;
   $('setcard').classList.toggle('hidden',!canEdit||(st==='done'&&!editMode));$('donecard').classList.toggle('hidden',!(st==='done'&&d.files['rigged.glb']&&!editMode));
   if(!document.activeElement||!['kind2','height2'].includes(document.activeElement.id)){
-    $('kind2').value=s.kind||'humanoid';$('wings2').checked=!!s.wings;$('tail2').checked=!!s.tail;$('skirt2').checked=!!s.skirt;$('height2').value=s.height||1.7}
+    $('kind2').value=s.kind||'humanoid';$('wings2').checked=!!s.wings;$('tail2').checked=!!s.tail;$('skirt2').checked=!!s.skirt;$('paint2').checked=s.paint!==false;$('height2').value=s.height||1.7}
   const want=busy?null:(st==='done'&&!editMode&&d.files['rigged.glb'])?'rigged':(canEdit?'markers':null);
-  const key=want+':'+(m.rev||0)+':'+(m.markers?JSON.stringify(Object.keys(m.markers).length):'')+':'+[s.kind,s.wings,s.tail,s.yaw,s.up,s.height].join(',')+':'+(want==='rigged'?(m.clips||[]).join():'');
+  const key=want+':'+(m.rev||0)+':'+(m.markers?JSON.stringify(Object.keys(m.markers).length):'')+':'+[s.kind,s.wings,s.tail,s.yaw,s.up,s.height,s.paint].join(',')+':'+(want==='rigged'?(m.clips||[]).join():'');
   if(want&&key!==shown){shown=key;
     if(want==='markers'){editing=true;await loadGLB(`/api/project/${cur}/file/norm.glb`,{xray:$('xray').checked});markers=JSON.parse(JSON.stringify(m.markers||{}));bones=d.bones;labels=d.labels;buildMarkers();
       mGroup.visible=true;$('legend').style.display='block';$('legend').innerHTML='<span style="color:#ffc247">●</span> 胴体 <span style="color:#4fb3ff">●</span> 左 <span style="color:#ff6b8a">●</span> 右 <span style="color:#b98bff">●</span> 翼 <span style="color:#7be0a0">●</span> 尻尾 ・ 点をドラッグして調整';
@@ -285,6 +285,7 @@ $('xray').onchange=()=>setXray($('xray').checked);
 async function setSetting(o){await post(`/api/project/${cur}/settings`,o);shown=null;editMode=true;tick()}
 $('kind2').onchange=()=>setSetting({kind:$('kind2').value});$('wings2').onchange=()=>setSetting({wings:$('wings2').checked});
 $('tail2').onchange=()=>setSetting({tail:$('tail2').checked});$('skirt2').onchange=()=>post(`/api/project/${cur}/settings`,{skirt:$('skirt2').checked});
+$('paint2').onchange=()=>setSetting({paint:$('paint2').checked});
 $('height2').onchange=()=>setSetting({height:+$('height2').value});
 $('yawL').onclick=()=>setSetting({yaw:((curData.meta.settings.yaw||0)+3)%4});$('yawR').onclick=()=>setSetting({yaw:((curData.meta.settings.yaw||0)+1)%4});
 const UPS=['y','z','-z','-y'];$('upfix').onclick=()=>setSetting({up:UPS[(UPS.indexOf(curData.meta.settings.up||'y')+1)%4]});
