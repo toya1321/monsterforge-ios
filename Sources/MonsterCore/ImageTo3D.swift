@@ -1048,6 +1048,45 @@ func unifyMaterials(_ lab: [Int], _ v: PreparedView, _ pal: [V3], band: Float) -
     return out
 }
 
+/// A thin band of a darker tone of the same colour left between merged shading regions (the edge
+/// of a smooth shadow on glossy art) is not a drawn line: it goes to the colour around it.
+/// Real line art (near-black or greyish) and lines of another hue are kept.
+func dropShadowSlivers(_ lab: [Int], _ mask: Mask, _ pal: [V3]) -> [Int] {
+    let w = mask.w, h = mask.h
+    let hsv = pal.map(hsvOf)
+    func lum(_ c: V3) -> Float { 0.3 * c.x + 0.59 * c.y + 0.11 * c.z }
+    var out = lab
+    var seen = [Bool](repeating: false, count: w * h)
+    var q: [Int] = []
+    for s0 in 0..<(w * h) where mask.m[s0] && !seen[s0] {
+        let L = lab[s0]
+        q.removeAll(keepingCapacity: true); q.append(s0); seen[s0] = true
+        var head = 0, border = 0
+        var nb = [Int: Int]()
+        while head < q.count {
+            let p = q[head]; head += 1
+            let x = p % w, y = p / w
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let nx = x + dx, ny = y + dy
+                guard nx >= 0, ny >= 0, nx < w, ny < h else { continue }
+                let n2 = ny * w + nx
+                if lab[n2] == L { if mask.m[n2] && !seen[n2] { seen[n2] = true; q.append(n2) }; continue }
+                border += 1
+                if mask.m[n2] { nb[lab[n2], default: 0] += 1 }
+            }
+        }
+        guard L >= 0, L < pal.count, Float(q.count) < 1.5 * Float(max(border, 1)),
+              let (M, c) = nb.max(by: { $0.value < $1.value }), M >= 0, M < pal.count,
+              Float(c) > 0.5 * Float(border) else { continue }
+        let A = hsv[L], B = hsv[M]
+        let ink = lum(pal[L]) < 0.12 || A.s < 0.35
+        let dh = min(abs(A.h - B.h), 1 - abs(A.h - B.h))
+        guard !ink, A.s >= 0.25, B.s >= 0.25, dh < 0.05, A.v < B.v else { continue }
+        for p in q { out[p] = M }
+    }
+    return out
+}
+
 func cleanLabels(_ v: PreparedView, _ pal: [V3], remap: [Int]? = nil, delight: Bool = false) -> [Int] {
     let w = v.mask.w, h = v.mask.h
     let lineW = max(1, Int((v.heightPx / 90).rounded()))
@@ -1066,7 +1105,10 @@ func cleanLabels(_ v: PreparedView, _ pal: [V3], remap: [Int]? = nil, delight: B
     // thin face lines (mouth, brows, closed eyes) are drawn features, not shading: put them back
     for (p, l) in strokes { lab[p] = l }
     lab = deAlias(lab, w, h, pal)
-    if delight { lab = unifyMaterials(lab, v, pal, band: Float(2 * lineW + 2)) }
+    if delight {
+        lab = unifyMaterials(lab, v, pal, band: Float(2 * lineW + 2))
+        lab = dropShadowSlivers(lab, v.mask, pal)
+    }
     // outside the silhouette: nearest inside label (BFS), so rim texels never show background
     // the silhouette rim band still carries anti-aliased outline colours: refill it from inside too
     let band = Float(2 * lineW + 1)
