@@ -1,0 +1,11 @@
+name: Probe environment
+on: workflow_dispatch
+jobs:
+  probe:
+    runs-on: macos-15-intel
+    steps:
+      - run: |
+          ls /Applications | grep -i xcode
+          xcodebuild -version
+          for x in /Applications/Xcode_26*.app; do echo $x; ls "$x/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs" 2>/dev/null; done
+          curl -sL https://huggingface.co/api/models/apple/coreml-depth-anything-v2-small | python3 -c "import json,sys; d=json.load(sys.stdin); print([s['rfilename'] for s in d.get('siblings',[]) if 'F16.mlpackage' in s['rfilename']])"
