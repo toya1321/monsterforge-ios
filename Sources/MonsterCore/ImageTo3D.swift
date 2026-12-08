@@ -818,6 +818,24 @@ func interiorStrokes(_ v: PreparedView, _ pal: [V3], remap: [Int]?, lineW: Int) 
             } }
         }
         guard !touches, q.count >= 3, q.count < v.mask.count / 30 else { continue }
+        // a drawn line is darker than what lies on both of its sides; the dark edge of a smooth
+        // shadow is darker than one side only
+        var inMean: Float = 0
+        for p in q { inMean += lumAt(p) }
+        inMean /= Float(q.count)
+        var ringN = 0, brighter = 0
+        for p in q {
+            let x = p % w, y = p / w
+            for (dx, dy) in [(2, 0), (-2, 0), (0, 2), (0, -2)] {
+                let nx = x + dx, ny = y + dy
+                guard nx >= 0, ny >= 0, nx < w, ny < h else { continue }
+                let n2 = ny * w + nx
+                guard v.mask.m[n2], !dark[n2] else { continue }
+                ringN += 1
+                if lumAt(n2) > inMean + 0.1 { brighter += 1 }
+            }
+        }
+        guard ringN == 0 || Float(brighter) >= 0.8 * Float(ringN) else { continue }
         for p in q { out.append((p, raw[p])) }
     }
     return out
