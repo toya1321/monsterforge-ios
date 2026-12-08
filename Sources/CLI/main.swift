@@ -27,6 +27,11 @@ MFImageDirectory = URL(fileURLWithPath: args.count > 3 ? args[3] : "tests/images
 specs.append(imageSpec(name: "img_front_only", front: "mossbun_front.png"))
 specs.append(imageSpec(name: "img_front_side_back", front: "mossbun_front.png", side: "mossbun_side.png",
                        back: "mossbun_back.png"))
+// glossy three views (big highlight on every view): the body colour must stay the mid tone
+specs.append(imageSpec(name: "img_gloss3", front: "glossblob_front.png", side: "glossblob_side.png",
+                       back: "glossblob_back.png"))
+specs.append(imageSpec(name: "img_gloss3_raw", front: "glossblob_front.png", side: "glossblob_side.png",
+                       back: "glossblob_back.png", params: ["raw": 1]))
 specs.append(imageSpec(name: "img_thin", front: "mossbun_front.png", params: ["thickness": 0.6, "roundness": 0.5,
                                                                               "colors": 6]))
 
