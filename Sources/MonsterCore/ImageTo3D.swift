@@ -2551,8 +2551,23 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     let inkLabel = palette.map { 0.3 * $0.x + 0.59 * $0.y + 0.11 * $0.z < 0.28 }
     // without a back picture the back is inferred from the front picture's own colours
     let rim = RimFill(mask: front.mask, sdist: front.sdist)
-    let backRaw: [V3]? = (rawColors && back == nil)
-        ? rim.fill(synthBackColours(front.img, front.mask, sdist: front.sdist, front: frontLab, back: backLabFront)) : nil
+    var backRaw: [V3]? = nil
+    if rawColors {
+        if let bv = back {
+            // the back picture's own colours, laid onto the front picture's pixels (mirrored view)
+            let bs = H / bv.heightPx
+            var c = [V3](repeating: .zero, count: w * fh)
+            for y in 0..<fh { for x in 0..<w {
+                let X = (Float(x) - cx) * s, Y = (by1 - Float(y)) * s
+                let bx = min(max(Int((X / bs + bv.centerX).rounded()), 0), bv.mask.w - 1)
+                let byy = min(max(Int((Float(bv.y1) - Y / bs).rounded()), 0), bv.mask.h - 1)
+                c[y * w + x] = bv.img.rgb(bx, byy)
+            } }
+            backRaw = rim.fill(c)
+        } else {
+            backRaw = rim.fill(synthBackColours(front.img, front.mask, sdist: front.sdist, front: frontLab, back: backLabFront))
+        }
+    }
     let frontRaw: [V3]? = rawColors ? rim.fill((0..<(w * fh)).map { front.img.rgb($0 % w, $0 / w) }) : nil
     let atlasFrontLab = rim.fill(frontLab, k: palette.count)
     let atlasBackLab = back == nil ? rim.fill(backLabFront, k: palette.count) : backLabFront
