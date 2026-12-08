@@ -1877,8 +1877,12 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             // distance to the outline: no limb is thicker than ~15% of its length
             var len: Float = 0
             for i in 1..<pts.count { len += simd_distance(pts[i], pts[i - 1]) }
-            let lim = max(2.5, 0.15 * len)
-            r = r.map { min($0, lim) }
+            // only when the distance is clearly not the limb's own (more than a quarter of its length)
+            let med = r.sorted()[r.count / 2]
+            if med > 0.25 * len {
+                let lim = max(2.5, 0.15 * len)
+                r = r.map { min($0, lim) }
+            }
         }
         if k == "top" {  // a horn tapers to its tip and never gets thicker than its base
             let base = min(r[r.count / 4], cap)
