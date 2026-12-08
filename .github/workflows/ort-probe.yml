@@ -1,0 +1,16 @@
+name: ORT probe
+on: workflow_dispatch
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          pip install -q huggingface_hub
+          python - <<'PY'
+          from huggingface_hub import HfApi, hf_hub_download
+          api=HfApi()
+          for f in api.list_repo_tree('csukuangfj/ios-onnxruntime', path_in_repo='1.22.2', recursive=True):
+              print(f.path, getattr(f,'size',''))
+          p=hf_hub_download('csukuangfj/ios-onnxruntime','1.22.2/onnxruntime.xcframework/Info.plist')
+          print(open(p).read())
+          PY
