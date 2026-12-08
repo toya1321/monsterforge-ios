@@ -5,3 +5,8 @@ DerivedData/
 cli_out/
 .DS_Store
 App/Models/*.mlpackage/
+Vendor/ort/include/onnxruntime*.h
+Vendor/ort/include/*_provider_factory.h
+Vendor/ort/macos/
+Vendor/ort/ios/
+Vendor/ort/sim/

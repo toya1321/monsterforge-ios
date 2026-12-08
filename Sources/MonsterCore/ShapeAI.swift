@@ -1,6 +1,6 @@
 import Foundation
-#if canImport(onnxruntime_objc)
-import onnxruntime_objc
+#if canImport(COrt)
+import COrt
 #endif
 
 /// Folder holding TripoSR (MIT licence, Tripo AI + Stability AI) exported to ONNX:
@@ -26,7 +26,72 @@ struct ShapePrior {
     var seconds: Double
 }
 
-#if canImport(onnxruntime_objc)
+#if canImport(COrt)
+struct OrtError: Error { let msg: String }
+
+/// Minimal wrapper over the ONNX Runtime C API (static library vendored in Vendor/ort).
+final class OrtRunner {
+    let api: OrtApi
+    private var env: OpaquePointer?
+    private var opts: OpaquePointer?
+    private var mem: OpaquePointer?
+    init() throws {
+        guard let base = OrtGetApiBase(), let ap = base.pointee.GetApi(UInt32(ORT_API_VERSION)) else { throw OrtError(msg: "no api") }
+        api = ap.pointee
+        try ok(api.CreateEnv(ORT_LOGGING_LEVEL_WARNING, "monsterforge", &env))
+        try ok(api.CreateSessionOptions(&opts))
+        try ok(api.SetIntraOpNumThreads(opts, Int32(max(1, min(ProcessInfo.processInfo.activeProcessorCount, 6)))))
+        try ok(api.CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &mem))
+    }
+    deinit {
+        if let mem { api.ReleaseMemoryInfo(mem) }
+        if let opts { api.ReleaseSessionOptions(opts) }
+        if let env { api.ReleaseEnv(env) }
+    }
+    func ok(_ st: OpaquePointer?) throws {
+        guard let st else { return }
+        let msg = String(cString: api.GetErrorMessage(st))
+        api.ReleaseStatus(st)
+        throw OrtError(msg: msg)
+    }
+    func session(_ path: String) throws -> OpaquePointer {
+        var s: OpaquePointer?
+        try ok(api.CreateSession(env, path, opts, &s))
+        return s!
+    }
+    func release(_ s: OpaquePointer) { api.ReleaseSession(s) }
+    /// runs with float inputs; returns the float outputs, flattened
+    func run(_ s: OpaquePointer, _ inputs: [(String, UnsafeMutableBufferPointer<Float>, [Int64])], outputs: [String]) throws -> [[Float]] {
+        var vals: [OpaquePointer?] = []
+        defer { for v in vals { if let v { api.ReleaseValue(v) } } }
+        for (_, buf, shape) in inputs {
+            var v: OpaquePointer?
+            var sh = shape
+            try ok(api.CreateTensorWithDataAsOrtValue(mem, buf.baseAddress, buf.count * 4, &sh, sh.count,
+                                                      ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &v))
+            vals.append(v)
+        }
+        let inNames = inputs.map { strdup($0.0) }, outNames = outputs.map { strdup($0) }
+        defer { inNames.forEach { free($0) }; outNames.forEach { free($0) } }
+        var inC: [UnsafePointer<CChar>?] = inNames.map { UnsafePointer($0) }
+        var outC: [UnsafePointer<CChar>?] = outNames.map { UnsafePointer($0) }
+        var outV = [OpaquePointer?](repeating: nil, count: outputs.count)
+        try ok(api.Run(s, nil, &inC, &vals, vals.count, &outC, outC.count, &outV))
+        defer { for v in outV { if let v { api.ReleaseValue(v) } } }
+        return try outV.map { v in
+            var info: OpaquePointer?
+            try ok(api.GetTensorTypeAndShape(v, &info))
+            var n = 0
+            try ok(api.GetTensorShapeElementCount(info, &n))
+            api.ReleaseTensorTypeAndShapeInfo(info)
+            var p: UnsafeMutableRawPointer?
+            try ok(api.GetTensorMutableData(v, &p))
+            guard let p else { return [] }
+            return Array(UnsafeBufferPointer(start: p.assumingMemoryBound(to: Float.self), count: n))
+        }
+    }
+}
+
 func estimateShape(_ img: RGBAImage, mask: Mask) -> ShapePrior? {
     guard let dir = MFShapeModelDir, shapeModelInstalled(dir) else { return nil }
     let t0 = Date()
@@ -50,33 +115,32 @@ func estimateShape(_ img: RGBAImage, mask: Mask) -> ShapePrior? {
         }
     }
     do {
-        let env = try ORTEnv(loggingLevel: .warning)
-        let opts = try ORTSessionOptions()
-        try opts.setIntraOpNumThreads(Int32(max(1, min(ProcessInfo.processInfo.activeProcessorCount, 6))))
-        var codes: NSMutableData
+        let ort = try OrtRunner()
+        var codes: [Float]
         do {
-            let enc = try ORTSession(env: env, modelPath: dir.appendingPathComponent(MFShapeModelFiles[0]).path, sessionOptions: opts)
-            let data = NSMutableData(bytes: input, length: input.count * 4)
-            let x = try ORTValue(tensorData: data, elementType: .float, shape: [1, 3, NSNumber(value: N), NSNumber(value: N)])
-            let out = try enc.run(withInputs: ["image": x], outputNames: ["scene_codes"], runOptions: nil)
-            guard let sc = out["scene_codes"] else { return nil }
-            codes = try sc.tensorData()
-        }   // the encoder (430 MB) is released here
-        let dec = try ORTSession(env: env, modelPath: dir.appendingPathComponent(MFShapeModelFiles[1]).path, sessionOptions: opts)
-        let codesV = try ORTValue(tensorData: codes, elementType: .float, shape: [1, 3, 40, 64, 64])
+            let enc = try ort.session(dir.appendingPathComponent(MFShapeModelFiles[0]).path)
+            defer { ort.release(enc) }   // the encoder (430 MB) is released right after
+            codes = try input.withUnsafeMutableBufferPointer { buf in
+                try ort.run(enc, [("image", buf, [1, 3, Int64(N), Int64(N)])], outputs: ["scene_codes"])[0]
+            }
+        }
+        guard codes.count == 3 * 40 * 64 * 64 else { return nil }
+        let dec = try ort.session(dir.appendingPathComponent(MFShapeModelFiles[1]).path)
+        defer { ort.release(dec) }
         func density(_ pts: [Float]) throws -> [Float] {
             var res = [Float](); res.reserveCapacity(pts.count / 3)
             let chunk = 65536 * 3
             var i = 0
             while i < pts.count {
                 let n = min(chunk, pts.count - i)
-                let pd = pts[i..<(i + n)].withUnsafeBufferPointer { NSMutableData(bytes: $0.baseAddress!, length: n * 4) }
-                let pv = try ORTValue(tensorData: pd, elementType: .float, shape: [1, NSNumber(value: n / 3), 3])
-                let o = try dec.run(withInputs: ["scene_codes": codesV, "points": pv], outputNames: ["density"], runOptions: nil)
-                guard let dv = o["density"] else { throw NSError(domain: "shape", code: 1) }
-                let dd = try dv.tensorData()
-                let c = dd.length / 4
-                dd.bytes.withMemoryRebound(to: Float.self, capacity: c) { res.append(contentsOf: UnsafeBufferPointer(start: $0, count: c)) }
+                var part = Array(pts[i..<(i + n)])
+                let d = try codes.withUnsafeMutableBufferPointer { cb in
+                    try part.withUnsafeMutableBufferPointer { pb in
+                        try ort.run(dec, [("scene_codes", cb, [1, 3, 40, 64, 64]), ("points", pb, [1, Int64(n / 3), 3])],
+                                    outputs: ["density"])[0]
+                    }
+                }
+                res.append(contentsOf: d)
                 i += n
             }
             return res

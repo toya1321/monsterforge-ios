@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["Sources/**", "Package.swift", "tests/**", ".github/workflows/core.yml", "tools/fetch-depth-model.sh"]
+    paths: ["Sources/**", "Package.swift", "tests/**", ".github/workflows/core.yml", "tools/fetch-depth-model.sh", "tools/fetch-ort.sh", "Vendor/**"]
 concurrency:
   group: core-${{ github.ref }}
   cancel-in-progress: true
@@ -18,6 +18,7 @@ jobs:
       - name: Build generator
         run: |
           set -o pipefail
+          bash tools/fetch-ort.sh macos
           swift build -c release 2>&1 | tee build.log
       - name: Depth model (Core ML, compiled for the CLI)
         run: |

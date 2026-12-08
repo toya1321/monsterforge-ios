@@ -9,17 +9,10 @@ settings:
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
     SWIFT_OPTIMIZATION_LEVEL: "-O"
-packages:
-  onnxruntime:
-    url: https://github.com/microsoft/onnxruntime-swift-package-manager
-    from: 1.20.0
 targets:
   MonsterForge:
     type: application
     platform: iOS
-    dependencies:
-      - package: onnxruntime
-        product: onnxruntime
     sources:
       - path: Sources/MonsterCore
       - path: App
@@ -38,7 +31,10 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.toya1321.monsterforge
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        OTHER_LDFLAGS: "$(inherited) -weak_framework FoundationModels"
+        OTHER_LDFLAGS: "$(inherited) -weak_framework FoundationModels -lonnxruntime -lc++ -framework CoreML"
+        SWIFT_INCLUDE_PATHS: "$(SRCROOT)/Vendor/ort/include"
+        "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]": "$(SRCROOT)/Vendor/ort/ios"
+        "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": "$(SRCROOT)/Vendor/ort/sim"
         TARGETED_DEVICE_FAMILY: "1"
         CODE_SIGNING_ALLOWED: "NO"
         CODE_SIGNING_REQUIRED: "NO"
