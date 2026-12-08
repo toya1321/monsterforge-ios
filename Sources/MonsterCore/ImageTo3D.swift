@@ -2039,8 +2039,31 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                     if c + step < cost[j] { cost[j] = c + step; owner[j] = who; push((c + step, j)) }
                 }
             }
-            // anything left unreached (below every wing, cut off) is body
-            for i in 0..<(mw * mhh) where m2.m[i] && owner[i] == -2 { owner[i] = -1 }
+            // pieces cut off from every seed (a drawn arm across the wing splits it) go to the
+            // nearest owner, straight-line, crossing the cut; below a wing's reach they are body
+            do {
+                var near = owner.map { $0 == -2 ? Int.min : $0 }
+                var qn: [Int] = (0..<(mw * mhh)).filter { m2.m[$0] && owner[$0] != -2 }
+                for i in 0..<(mw * mhh) where !m2.m[i] { near[i] = Int.min }
+                var hd = 0, seen = [Bool](repeating: false, count: mw * mhh)
+                for i in qn { seen[i] = true }
+                while hd < qn.count {
+                    let p = qn[hd]; hd += 1
+                    let x = p % mw, y = p / mw
+                    for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                        let nx = x + dx, ny = y + dy
+                        if nx < 0 || ny < 0 || nx >= mw || ny >= mhh { continue }
+                        let j = ny * mw + nx
+                        if seen[j] { continue }
+                        seen[j] = true; near[j] = near[p]; qn.append(j)
+                    }
+                }
+                for i in 0..<(mw * mhh) where m2.m[i] && owner[i] == -2 {
+                    var o = near[i] == Int.min ? -1 : near[i]
+                    if o >= 0, let my = wingMaxY[o], Float(i / mw) > my { o = -1 }
+                    owner[i] = o
+                }
+            }
             if let D = depthN { debugPGM("depth_\(spec.name)", D, mw, mhh) }
             debugPGM("owner_\(spec.name)", owner.map { $0 == -1 ? 1 : $0 >= 0 ? 0.5 : 0 }, mw, mhh)
             for wi in wingIdx {
