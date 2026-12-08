@@ -1845,6 +1845,26 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     // ---- shape of the unseen side (no side/back picture) ----
     // posture: rows the depth model sees nearer than the rest (a head pushed forward, a hunched
     // back) move the whole cross-section forward, so the profile bends like the creature
+    // rows without body (only legs, tail…) take the nearest body row's shift, so limbs that
+    // leave the body do not kink where the body ends
+    func extendRows(_ a: inout [Float], _ valid: [Bool]) {
+        guard let first = valid.firstIndex(of: true), let last = valid.lastIndex(of: true) else { a = a.map { _ in 0 }; return }
+        var lastV = a[first]
+        for y in 0..<a.count {
+            if y < first { a[y] = a[first] } else if y > last { a[y] = a[last] }
+            else if valid[y] { lastV = a[y] } else { a[y] = lastV }
+        }
+        let r = max(2, a.count / 40)
+        for _ in 0..<2 {
+            var b = a
+            for y in 0..<a.count {
+                var sum: Float = 0, c: Float = 0
+                for yy in max(0, y - r)...min(a.count - 1, y + r) { sum += a[yy]; c += 1 }
+                b[y] = sum / c
+            }
+            a = b
+        }
+    }
     var postureNote = ""
     // TripoSR (when installed): a learned guess of the whole 3D shape. Only its thickness behind each
     // pixel and the lean of each row are used; the outline, colours and rig stay ours.
@@ -1905,11 +1925,10 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                 }
                 o = o2
             }
+            var dzs = (0..<hh).map { min(max(0.7 * o[$0] * s * priorWeight, -0.06 * H), 0.06 * H) }
+            extendRows(&dzs, (0..<hh).map { wsum[$0] > 0 })
             var mx: Float = 0
-            for y in 0..<hh where wsum[y] > 0 {
-                let dz = min(max(0.7 * o[y] * s * priorWeight, -0.06 * H), 0.06 * H)
-                rowZ[y] += dz; mx = max(mx, abs(dz))
-            }
+            for y in 0..<hh { rowZ[y] += dzs[y]; mx = max(mx, abs(dzs[y])) }
             postureNote += String(format: "lean ±%.3fH", mx / H)
         }
     } else if side == nil, let D = depthN {
@@ -1950,11 +1969,10 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                     for y in 0..<hh where rowW[y] > 0 { off[y] -= a + b * Float(y) }
                 }
             }
+            var dzs = (0..<hh).map { min(max(0.35 * H * off[$0], -0.06 * H), 0.06 * H) }
+            extendRows(&dzs, (0..<hh).map { rowW[$0] > 0 })
             var mx: Float = 0
-            for y in 0..<hh where rowW[y] > 0 {
-                let dz = min(max(0.35 * H * off[y], -0.06 * H), 0.06 * H)
-                rowZ[y] += dz; mx = max(mx, abs(dz))
-            }
+            for y in 0..<hh { rowZ[y] += dzs[y]; mx = max(mx, abs(dzs[y])) }
             postureNote = String(format: "posture ±%.3fH", mx / H)
         }
     }
