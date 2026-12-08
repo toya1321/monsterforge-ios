@@ -2005,8 +2005,8 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             func allowed(_ i: Int, _ who: Int) -> Bool {
                 guard let D = depthN, refD[i / mw] >= 0 else { return true }
                 let r = refD[i / mw]
-                if who >= 0 { return distB[i] > near || D[i] < r - 0.06 }
-                return D[i] > r - 0.12
+                if who >= 0 { return distB[i] > near || D[i] < r - 0.05 }
+                return D[i] > r - 0.07
             }
             var head = 0
             var deferred: [Int] = []
