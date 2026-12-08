@@ -6,8 +6,12 @@ import PackageDescription
 let package = Package(
     name: "MonsterForge",
     platforms: [.macOS(.v13)],
+    dependencies: [
+        .package(url: "https://github.com/microsoft/onnxruntime-swift-package-manager", from: "1.20.0")
+    ],
     targets: [
-        .executableTarget(name: "mfcli", path: "Sources", sources: ["MonsterCore", "CLI"],
+        .executableTarget(name: "mfcli", dependencies: [.product(name: "onnxruntime", package: "onnxruntime-swift-package-manager")],
+                          path: "Sources", sources: ["MonsterCore", "CLI"],
                           swiftSettings: [.unsafeFlags(["-Ounchecked"])])
     ]
 )

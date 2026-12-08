@@ -1520,7 +1520,7 @@ func meshImplicit(_ f: (V3) -> Float, lo: V3, hi: V3, h: Float, smoothIters: Int
 enum ImageModelError: Error { case noFrontImage, noSubject }
 
 let IMAGE_PARAM_DEFAULTS: [String: Float] = ["size": 1, "thickness": 1, "roundness": 0.9, "colors": 12, "delight": 1,
-                                              "ground": 1, "smooth": 1, "limbs": 1, "raw": 0, "depthAI": 1]
+                                              "ground": 1, "smooth": 1, "limbs": 1, "raw": 0, "depthAI": 1, "shapeAI": 1]
 
 func imageSpec(name: String, front: String, side: String? = nil, back: String? = nil,
                params: [String: Float] = [:], hint: String? = nil, marks: [ImageMark] = []) -> Spec {
@@ -1846,7 +1846,60 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     // posture: rows the depth model sees nearer than the rest (a head pushed forward, a hunched
     // back) move the whole cross-section forward, so the profile bends like the creature
     var postureNote = ""
-    if side == nil, let D = depthN {
+    // TripoSR (when installed): a learned guess of the whole 3D shape. Only its thickness behind each
+    // pixel and the lean of each row are used; the outline, colours and rig stay ours.
+    var prior: ShapePrior? = nil
+    var priorWeight: Float = 0
+    if side == nil && back == nil && (P["shapeAI"] ?? 1) > 0.5, let sp = estimateShape(front.img, mask: front.mask) {
+        // a flat card (TripoSR sometimes gives up on flat cartoon pictures) is no use
+        var ratios: [Float] = []
+        for y in 0..<front.mask.h { for x in 0..<w {
+            let i = y * w + x, t = tMap[i]
+            guard t > 0, !sp.front[i].isNaN else { continue }
+            ratios.append((sp.front[i] - sp.back[i]) / max(2 * t * rowK[y], 1e-3))
+        } }
+        ratios.sort()
+        let med = ratios.isEmpty ? 0 : ratios[ratios.count / 2]
+        priorWeight = min(max((med - 0.45) / 0.25, 0), 1)
+        if priorWeight > 0 { prior = sp }
+        postureNote = String(format: "shapeAI %.1fs thick-ratio %.2f weight %.2f ", sp.seconds, med, priorWeight)
+    }
+    if side == nil, let sp = prior {
+        // lean from TripoSR: rows whose front surface comes forward
+        let hh = front.mask.h
+        var off = [Float](repeating: 0, count: hh), wsum = [Float](repeating: 0, count: hh)
+        var gD: Float = 0, gW: Float = 0
+        for y in 0..<hh {
+            var tmax: Float = 0
+            for x in 0..<w { tmax = max(tmax, tMap[y * w + x]) }
+            guard tmax > 0 else { continue }
+            for x in 0..<w where tMap[y * w + x] > 0.5 * tmax && !sp.front[y * w + x].isNaN {
+                let c = (sp.front[y * w + x] + sp.back[y * w + x]) / 2
+                off[y] += c; wsum[y] += 1
+            }
+            gD += off[y]; gW += wsum[y]
+        }
+        if gW > 0 {
+            let gm = gD / gW
+            var o = (0..<hh).map { wsum[$0] > 0 ? off[$0] / wsum[$0] - gm : 0 }
+            let rad = max(2, hh / 25)
+            for _ in 0..<2 {
+                var o2 = o
+                for y in 0..<hh where wsum[y] > 0 {
+                    var a: Float = 0, c: Float = 0
+                    for yy in max(0, y - rad)...min(hh - 1, y + rad) where wsum[yy] > 0 { a += o[yy]; c += 1 }
+                    o2[y] = a / max(c, 1)
+                }
+                o = o2
+            }
+            var mx: Float = 0
+            for y in 0..<hh where wsum[y] > 0 {
+                let dz = min(max(o[y] * s * priorWeight, -0.12 * H), 0.12 * H)
+                rowZ[y] += dz; mx = max(mx, abs(dz))
+            }
+            postureNote += String(format: "lean ±%.3fH", mx / H)
+        }
+    } else if side == nil, let D = depthN {
         let hh = front.mask.h
         var rowD = [Float](repeating: 0, count: hh), rowW = [Float](repeating: 0, count: hh)
         var gD: Float = 0, gW: Float = 0
@@ -1903,11 +1956,26 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             }
             lmT = o
         }
-        backT = (0..<tMap.count).map { i in
+        var bt: [Float] = (0..<tMap.count).map { i in
             let t = tMap[i]
             guard t > 0, lmT[i] > 0 else { return t }
             return min(lmT[i] * powf(t / lmT[i], 0.75), lmT[i])
         }
+        if let sp = prior {
+            // TripoSR's thickness behind the pixel minus our front half = how far the back goes
+            for y in 0..<hh { for x in 0..<w {
+                let i = y * w + x, t = tMap[i]
+                guard t > 0, !sp.front[i].isNaN else { continue }
+                let tb = min(max((sp.front[i] - sp.back[i]) / max(rowK[y], 1e-3) - t, 0.5 * t), 2.5 * t)
+                bt[i] = bt[i] * (1 - priorWeight) + tb * priorWeight
+            } }
+            // TripoSR is coarse (64³ triplanes): smooth inside the body only
+            let m: [Float] = tMap.map { $0 > 0 ? 1 : 0 }
+            let wb = boxBlur(m, w, hh, radius: 3)
+            let vb = boxBlur((0..<bt.count).map { m[$0] * bt[$0] }, w, hh, radius: 3)
+            for i in 0..<bt.count where tMap[i] > 0 && wb[i] > 0 { bt[i] = vb[i] / wb[i] }
+        }
+        backT = bt
         let creature = strokes.contains { ["leg", "arm", "wing", "tail"].contains($0.kind) }
         if creature {
             let tg = tMap.max() ?? 0
@@ -2195,7 +2263,10 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     for tb in tubes { maxDepth = max(maxDepth, abs(tb.lo.z), abs(tb.hi.z)) }
     for pl in plates { maxDepth = max(maxDepth, abs(pl.z) + pl.th) }
     if relief != nil { maxDepth += 0.07 * H }
-    if backT != nil { maxDepth += 0.06 * H }
+    if let bt = backT {
+        for y in 0..<front.mask.h { for x in 0..<w { maxDepth = max(maxDepth, bt[y * w + x] * rowK[y] * s + abs(rowZ[y])) } }
+        maxDepth += 0.06 * H
+    }
     if dbgOn { print("  back shape: \(backT != nil ? "dome" : "-") spine \(spine != nil) \(postureNote)") }
     let cell = max(H / Float(quality.res + 40), s * 0.6)
     let pad = 4 * cell + 4 * s  // the surface must never touch the grid border (would leave holes)

@@ -58,6 +58,10 @@ final class Studio: ObservableObject {
         MFImageDirectory = dataDir.appendingPathComponent("images", isDirectory: true)
         // on-device depth model bundled with the app (Depth Anything V2 small, Core ML)
         MFDepthModelURL = Bundle.main.url(forResource: "DepthAnythingV2SmallF16", withExtension: "mlmodelc")
+        // TripoSR, if the user downloaded it
+        let shapeDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Models/triposr", isDirectory: true)
+        MFShapeModelDir = shapeModelInstalled(shapeDir) ? shapeDir : nil
         if let d = try? Data(contentsOf: indexURL), let i = try? JSONDecoder().decode(LibraryIndex.self, from: d) { index = i }
         migrate()
         loadLibrary()

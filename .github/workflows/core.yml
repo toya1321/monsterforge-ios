@@ -24,10 +24,15 @@ jobs:
           bash tools/fetch-depth-model.sh
           mkdir -p .depth && xcrun coremlcompiler compile App/Models/DepthAnythingV2SmallF16.mlpackage .depth
           ls .depth
+      - name: Shape model (TripoSR, MIT, ONNX)
+        run: |
+          mkdir -p .shape && cd .shape
+          for f in triposr_encoder_int8.onnx triposr_decoder.onnx; do curl -sSfL -o $f "https://huggingface.co/fernandotonon/QtMeshEditor-triposr-onnx/resolve/main/$f"; done
+          ls -la
       - name: Generate test monsters
         run: |
           set -o pipefail
-          mkdir -p cli_out/dbg && MF_DEBUG=1 MF_DEPTH_MODEL=.depth/DepthAnythingV2SmallF16.mlmodelc MF_DEBUG_DIR=cli_out/dbg .build/release/mfcli cli_out medium tests/images 2>&1 | tee generate.log
+          mkdir -p cli_out/dbg && MF_DEBUG=1 MF_SHAPE_MODEL_DIR=.shape MF_DEPTH_MODEL=.depth/DepthAnythingV2SmallF16.mlmodelc MF_DEBUG_DIR=cli_out/dbg .build/release/mfcli cli_out medium tests/images 2>&1 | tee generate.log
       - name: Validate GLBs (independent validator)
         run: |
           set -o pipefail

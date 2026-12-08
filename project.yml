@@ -9,10 +9,17 @@ settings:
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
     SWIFT_OPTIMIZATION_LEVEL: "-O"
+packages:
+  onnxruntime:
+    url: https://github.com/microsoft/onnxruntime-swift-package-manager
+    from: 1.20.0
 targets:
   MonsterForge:
     type: application
     platform: iOS
+    dependencies:
+      - package: onnxruntime
+        product: onnxruntime
     sources:
       - path: Sources/MonsterCore
       - path: App
