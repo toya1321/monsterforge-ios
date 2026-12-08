@@ -1451,7 +1451,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             for i in 1...n { pts.append(a + (p - a) * (Float(i) / Float(n))) }
         }
         guard pts.count >= 4 else { continue }
-        if k != "wing" {
+        if k != "wing" && k != "top" {   // horns/ears are short and sit on the head: not snapped
             // a hand-drawn line is rarely on the middle of the limb: pull each point to the
             // thickest spot nearby (the limb's centre line), then smooth out the wobble
             let rs = 5
@@ -1476,6 +1476,10 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         let tail = sd[(sd.count / 4)...].sorted()
         let cap = tail[tail.count / 2] * 1.6   // where strokes cross a clump the distance is too big
         var r = sd.map { min($0, cap) }
+        if k == "top" {  // a horn tapers to its tip and never gets thicker than its base
+            let base = min(r[r.count / 4], cap)
+            r = r.indices.map { i in min(r[i], base * (1 - 0.7 * Float(i) / Float(r.count - 1))) }
+        }
         for i in r.indices.reversed() where i > r.count * 3 / 4 { r[i] = min(r[i], r[r.count * 3 / 4]) }
         strokes.append((k, pts, r, 0, k == "wing"))
     }
