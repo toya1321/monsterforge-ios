@@ -1260,26 +1260,173 @@ func synthBackColours(_ img: RGBAImage, _ mask: Mask, sdist: [Float], front lab:
             if src[q] < 0 { src[q] = src[p]; queue.append(q) }
         }
     }
+    // 5. the picture's own fine texture (scales, cracks, brush work) copied in whole patches: each
+    //    filled region takes it from one offset where the body has plain texture, so it stays
+    //    coherent instead of smeared; falls back to the mirrored outline texture
+    let tsrc: [Float] = (0..<n).map { mask.m[$0] && !detail[$0] && sdist[$0] >= 2 ? 1 : 0 }
+    let t2 = boxBlur(tsrc, w, h, radius: 2)
+    let tc2 = (0..<3).map { c in boxBlur((0..<n).map { tsrc[$0] * col[$0][c] }, w, h, radius: 2) }
+    var fine = [V3](repeating: .zero, count: n)
+    for i in 0..<n where tsrc[i] > 0 && t2[i] > 0.05 { fine[i] = col[i] - V3(tc2[0][i], tc2[1][i], tc2[2][i]) / t2[i] }
+    var comp = [Int](repeating: -1, count: n)
+    var comps: [[Int]] = []
+    for i in 0..<n where feat[i] && comp[i] < 0 {
+        var q = [i]; comp[i] = comps.count; var hd = 0
+        while hd < q.count {
+            let p = q[hd]; hd += 1
+            let x = p % w, y = p / w
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let nx = x + dx, ny = y + dy
+                guard nx >= 0, ny >= 0, nx < w, ny < h else { continue }
+                let j = ny * w + nx
+                if feat[j] && comp[j] < 0 { comp[j] = comps.count; q.append(j) }
+            }
+        }
+        comps.append(q)
+    }
+    var offs: [(Int, Int)] = []
+    for k in 1...5 { for a in 0..<8 {
+        let ang = Float(a) * .pi / 4 + Float(k) * 0.37
+        offs.append((Int((cosf(ang) * Float(k * R)).rounded()), Int((sinf(ang) * Float(k * R)).rounded())))
+    } }
+    var fineSrc = [Int](repeating: -1, count: n)
+    for c in comps where c.count >= 4 {
+        let sample = stride(from: 0, to: c.count, by: max(1, c.count / 400)).map { c[$0] }
+        let ranked = offs.map { o -> (Int, (Int, Int)) in
+            var hit = 0
+            for i in sample {
+                let x = i % w + o.0, y = i / w + o.1
+                if x >= 0, y >= 0, x < w, y < h, tsrc[y * w + x] > 0 { hit += 1 }
+            }
+            return (hit, o)
+        }.sorted { $0.0 > $1.0 }.prefix(4).map { $0.1 }
+        for i in c {
+            for o in ranked {
+                let x = i % w + o.0, y = i / w + o.1
+                if x >= 0, y >= 0, x < w, y < h, tsrc[y * w + x] > 0 { fineSrc[i] = y * w + x; break }
+            }
+        }
+    }
     var out = col
     for i in 0..<n where feat[i] {
         var d = V3.zero
-        if src[i] >= 0 {
+        if fineSrc[i] >= 0 {
+            d = fine[fineSrc[i]] * 0.9
+        } else if src[i] >= 0 {
             d = hf[src[i]]
             let bx = src[i] % w, by = src[i] / w
             let rx = 2 * bx - i % w, ry = 2 * by - i / w
             if rx >= 0, ry >= 0, rx < w, ry < h, known[ry * w + rx] > 0 { d = hf[ry * w + rx] }
+            d *= 0.8
         }
-        out[i] = lf[i] + d * 0.8
+        out[i] = lf[i] + d
     }
     // soften the filled area's edges
     let fm: [Float] = feat.map { $0 ? 1 : 0 }
     let sm = (0..<3).map { c in boxBlur((0..<n).map { out[$0][c] }, w, h, radius: 2) }
     let fb = boxBlur(fm, w, h, radius: 2)
-    for i in 0..<n where fb[i] > 0 {
-        let a = min(fb[i] * 1.5, 1)
+    for i in 0..<n where fb[i] > 0 && fb[i] < 1 {   // only across the region's edge, not inside it
+        let a = min(fb[i] * (1 - fb[i]) * 4, 1)
         out[i] = out[i] * (1 - a) + V3(sm[0][i], sm[1][i], sm[2][i]) * a
     }
     return out.map { simd_clamp($0 * 0.93, V3(repeating: 0), V3(repeating: 1)) }
+}
+
+/// Max of `a` over a (2R+1)² square (separable).
+func localMax(_ a: [Float], _ w: Int, _ h: Int, _ R: Int) -> [Float] {
+    var cur = a
+    for pass in 0..<2 {
+        var o = cur
+        for y in 0..<h {
+            for x in 0..<w {
+                var m: Float = -1e9
+                for d in -R...R {
+                    let xx = pass == 0 ? min(max(x + d, 0), w - 1) : x, yy = pass == 1 ? min(max(y + d, 0), h - 1) : y
+                    m = max(m, cur[yy * w + xx])
+                }
+                o[y * w + x] = m
+            }
+        }
+        cur = o
+    }
+    return cur
+}
+
+/// The rim of every part is where the side of the model takes its colour from: a few pixels of
+/// the picture get stretched around the whole side. The drawn outline and anti-aliasing there
+/// turn into streaks, so the rim band takes the colour just inside it instead (constant across
+/// the band, so nothing stretches), softened along the outline.
+struct RimFill {
+    let order: [Int]          // band pixels, innermost first
+    let w: Int, h: Int
+    let sdist: [Float]
+    let inBand: [Bool]
+    init(mask: Mask, sdist: [Float]) {
+        w = mask.w; h = mask.h; self.sdist = sdist
+        let R = max(4, min(w, h) / 20)
+        let lm = localMax(sdist, w, h, R)
+        var band = [Bool](repeating: false, count: w * h)
+        for i in 0..<(w * h) {
+            if mask.m[i] {
+                let b = min(max(2, 0.18 * lm[i]), 0.5 * lm[i])
+                band[i] = sdist[i] < b
+            } else {
+                band[i] = sdist[i] > -3
+            }
+        }
+        inBand = band
+        order = (0..<(w * h)).filter { band[$0] }.sorted { sdist[$0] > sdist[$1] }
+    }
+    private func sources(_ i: Int) -> [Int] {
+        let x = i % w, y = i / w
+        var r: [Int] = []
+        for dy in -1...1 { for dx in -1...1 where dx != 0 || dy != 0 {
+            let nx = x + dx, ny = y + dy
+            guard nx >= 0, ny >= 0, nx < w, ny < h else { continue }
+            let j = ny * w + nx
+            if sdist[j] > sdist[i] + 0.01 { r.append(j) }
+        } }
+        return r
+    }
+    func fill(_ c: [V3]) -> [V3] {
+        var out = c
+        for i in order {
+            let src = sources(i)
+            guard !src.isEmpty else { continue }
+            var a = V3.zero
+            for j in src { a += out[j] }
+            out[i] = a / Float(src.count)
+        }
+        for _ in 0..<2 {  // along the outline
+            var o2 = out
+            for i in order {
+                let x = i % w, y = i / w
+                var a = out[i], n: Float = 1
+                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let nx = x + dx, ny = y + dy
+                    guard nx >= 0, ny >= 0, nx < w, ny < h, inBand[ny * w + nx] else { continue }
+                    a += out[ny * w + nx]; n += 1
+                }
+                o2[i] = a / n
+            }
+            out = o2
+        }
+        return out
+    }
+    func fill(_ lab: [Int], k: Int) -> [Int] {
+        var out = lab
+        var votes = [Int](repeating: 0, count: k)
+        for i in order {
+            let src = sources(i)
+            guard !src.isEmpty else { continue }
+            for j in 0..<k { votes[j] = 0 }
+            for j in src { votes[out[j]] += 1 }
+            var best = out[src[0]]
+            for j in 0..<k where votes[j] > votes[best] { best = j }
+            out[i] = best
+        }
+        return out
+    }
 }
 
 /// Front/back projected texture: left half = front view, right half = back (in front-view pixel space).
@@ -1481,6 +1628,22 @@ func inflationMap(_ v: PreparedView, roundness: Float, ground: Bool) -> [Float] 
     return t
 }
 
+/// Loose crumbs (a stray pixel of a claw, a speck of the ground shadow) become tiny separate
+/// pieces of mesh: every connected piece below `minFrac` of all triangles is dropped.
+func dropCrumbs(_ nv: Int, _ fs: [Tri], minFrac: Float) -> [Tri] {
+    var par = Array(0..<nv)
+    func find(_ x: Int) -> Int { var x = x; while par[x] != x { par[x] = par[par[x]]; x = par[x] }; return x }
+    for t in fs {
+        let a = find(Int(t.x)), b = find(Int(t.y)), c = find(Int(t.z))
+        par[b] = a; par[find(c)] = a
+    }
+    var cnt = [Int: Int]()
+    for t in fs { cnt[find(Int(t.x)), default: 0] += 1 }
+    let minN = Int(Float(fs.count) * minFrac)
+    guard cnt.count > 1 else { return fs }
+    return fs.filter { cnt[find(Int($0.x))]! >= minN }
+}
+
 // MARK: - generic implicit-surface mesher ----------------------------------------------------
 func meshImplicit(_ f: (V3) -> Float, lo: V3, hi: V3, h: Float, smoothIters: Int = 4) -> Mesh {
     let n = (Int(ceil((hi.x - lo.x) / h)) + 1, Int(ceil((hi.y - lo.y) / h)) + 1, Int(ceil((hi.z - lo.z) / h)) + 1)
@@ -1489,6 +1652,8 @@ func meshImplicit(_ f: (V3) -> Float, lo: V3, hi: V3, h: Float, smoothIters: Int
         F[(i * n.1 + j) * n.2 + k] = f(lo + V3(Float(i), Float(j), Float(k)) * h)
     } } }
     var (v, faces) = surfaceNets(F, n: n, lo: lo, h: h)
+    (v, faces) = compact(v, faces)
+    faces = dropCrumbs(v.count, faces, minFrac: 0.004)
     (v, faces) = compact(v, faces)
     let nb = neighbors(v.count, faces)
     func grad(_ p: V3) -> V3 {
@@ -2373,8 +2538,13 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     let rawColors = (P["raw"] ?? 0) > 0.5
     let inkLabel = palette.map { 0.3 * $0.x + 0.59 * $0.y + 0.11 * $0.z < 0.28 }
     // without a back picture the back is inferred from the front picture's own colours
-    let backRaw: [V3]? = (rawColors && back == nil) ? synthBackColours(front.img, front.mask, sdist: front.sdist, front: frontLab, back: backLabFront) : nil
-    for (half, lab) in [(0, frontLab), (1, backLabFront)] {
+    let rim = RimFill(mask: front.mask, sdist: front.sdist)
+    let backRaw: [V3]? = (rawColors && back == nil)
+        ? rim.fill(synthBackColours(front.img, front.mask, sdist: front.sdist, front: frontLab, back: backLabFront)) : nil
+    let frontRaw: [V3]? = rawColors ? rim.fill((0..<(w * fh)).map { front.img.rgb($0 % w, $0 / w) }) : nil
+    let atlasFrontLab = rim.fill(frontLab, k: palette.count)
+    let atlasBackLab = back == nil ? rim.fill(backLabFront, k: palette.count) : backLabFront
+    for (half, lab) in [(0, atlasFrontLab), (1, atlasBackLab)] {
         for Y in 0..<AH {
             let sy = (Float(Y) + 0.5) / Float(up) - 0.5
             let y0 = Int(floor(sy))
@@ -2384,7 +2554,7 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                 if rawColors && (half == 0 || backRaw != nil) {
                     let fx = min(max(sx, 0), Float(w - 1)), fy = min(max(sy, 0), Float(fh - 1))
                     let ix = min(Int(fx), w - 2), iy = min(Int(fy), fh - 2), ax = fx - Float(ix), ay = fy - Float(iy)
-                    let pick: (Int, Int) -> V3 = { x, y in half == 0 ? front.img.rgb(x, y) : backRaw![y * w + x] }
+                    let pick: (Int, Int) -> V3 = { x, y in half == 0 ? frontRaw![y * w + x] : backRaw![y * w + x] }
                     let c00: V3 = pick(ix, iy), c10: V3 = pick(ix + 1, iy)
                     let c01: V3 = pick(ix, iy + 1), c11: V3 = pick(ix + 1, iy + 1)
                     let top: V3 = c00 * (1 - ax) + c10 * ax
