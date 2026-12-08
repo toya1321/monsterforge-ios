@@ -1872,6 +1872,14 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
         let tail = sd[(sd.count / 4)...].sorted()
         let cap = tail[tail.count / 2] * 1.6   // where strokes cross a clump the distance is too big
         var r = sd.map { min($0, cap) }
+        if k != "wing" {
+            // a limb drawn across a big merged silhouette (an arm in front of a wing) sees a huge
+            // distance to the outline: no limb is thicker than ~15% of its length
+            var len: Float = 0
+            for i in 1..<pts.count { len += simd_distance(pts[i], pts[i - 1]) }
+            let lim = max(2.5, 0.15 * len)
+            r = r.map { min($0, lim) }
+        }
         if k == "top" {  // a horn tapers to its tip and never gets thicker than its base
             let base = min(r[r.count / 4], cap)
             r = r.indices.map { i in min(r[i], base * (1 - 0.7 * Float(i) / Float(r.count - 1))) }
@@ -1989,10 +1997,16 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
                 last = -1
                 for y in stride(from: mhh - 1, through: 0, by: -1) { if refD[y] >= 0 { last = refD[y] } else { refD[y] = last } }
             }
+            // the wing is held back only near the body (where torso, hair and arms are); further
+            // out the depth model is unreliable (wing tips often read as near)
+            let seedM = owner.map { $0 == -1 }
+            let distB = edt(seedM.map { !$0 }, mw, mhh)
+            let near = 0.22 * front.heightPx
             func allowed(_ i: Int, _ who: Int) -> Bool {
                 guard let D = depthN, refD[i / mw] >= 0 else { return true }
                 let r = refD[i / mw]
-                return who >= 0 ? D[i] < r - 0.06 : D[i] > r - 0.22
+                if who >= 0 { return distB[i] > near || D[i] < r - 0.06 }
+                return D[i] > r - 0.12
             }
             var head = 0
             var deferred: [Int] = []
