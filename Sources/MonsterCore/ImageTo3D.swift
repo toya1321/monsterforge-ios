@@ -1811,8 +1811,18 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
     // nothing drawn: tentacles found in the silhouette are treated like drawn ones (round,
     // separate tubes instead of one inflated mass)
     if markPx.isEmpty && (P["limbs"] ?? 1) > 0.5 {
-        let found = detectLimbs(front, hints: RigHints(spec.imageHint ?? "")).limbs
+        let hints = RigHints(spec.imageHint ?? "")
+        let found = detectLimbs(front, hints: hints).limbs
         for l in found where l.kind == .tentacle { markPx.append(("tentacle", l.path)) }
+        // the note says it has wings: the longest wing found on each side becomes a thin plate
+        // (a wing inflated like the body becomes a huge lump)
+        if hints.wings {
+            let midX = front.centerX
+            for leftSide in [true, false] {
+                let cand = found.filter { $0.kind == .wing && (($0.path.last!.x < midX) == leftSide) }
+                if let best = cand.max(by: { $0.path.count < $1.path.count }) { markPx.append(("wing", best.path)) }
+            }
+        }
     }
     let tubeKinds: Set<String> = ["tentacle", "tail", "arm", "leg", "top"]
     var strokes: [(kind: String, pts: [SIMD2<Float>], r: [Float], layer: Int, plate: Bool)] = []
