@@ -2002,7 +2002,15 @@ func buildImageMonster(_ spec: Spec, quality: Quality, lods: Bool) -> Monster {
             let seedM = owner.map { $0 == -1 }
             let distB = edt(seedM.map { !$0 }, mw, mhh)
             let near = 0.22 * front.heightPx
+            // wings hang at most a little below their root (about 0.8 of how far they rise above it)
+            var wingMaxY = [Int: Float]()
+            for wi in wingIdx {
+                let pts = strokes[wi].pts
+                let rootY = pts[0].y, topY = pts.map { $0.y }.min() ?? rootY
+                wingMaxY[wi] = rootY + 0.8 * max(rootY - topY, 0.15 * front.heightPx)
+            }
             func allowed(_ i: Int, _ who: Int) -> Bool {
+                if who >= 0, let my = wingMaxY[who], Float(i / mw) > my { return false }
                 guard let D = depthN, refD[i / mw] >= 0 else { return true }
                 let r = refD[i / mw]
                 if who >= 0 { return distB[i] > near || D[i] < r - 0.05 }
