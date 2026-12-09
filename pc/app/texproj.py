@@ -336,6 +336,57 @@ def _score(Q, C, rgb, mask):
     return float(np.mean((a - b) ** 2)) * (1.5 - iou), iou, lo, cs
 
 
+def _make_plan(Psamp, Csamp, path, R, wt, rgb_s=None, mask_s=None):
+    """everything needed to look up a picture colour for a 3D point: fit, local flow, depth and depth edges"""
+    if rgb_s is None:
+        rgb_s, mask_s = picture(path, 512)
+    rgb, mask = picture(path, 2048)
+    Q = Psamp @ R.T
+    lo, cs, iou = fit(Q, mask_s)
+    cs_full = cs * 512 / max(rgb.shape[:2]) if max(rgb.shape[:2]) > 512 else cs
+    lo = lo.copy()
+    dsz = (rgb.shape[0] // 2 + 1, rgb.shape[1] // 2 + 1)
+    depth, _, _ = _render(Q, None, lo, cs_full * 2, dsz)
+    d0 = np.where(np.isfinite(depth), depth, np.nan)
+    depth = ndimage.grey_dilation(np.where(np.isfinite(depth), depth, -1e9), size=5)
+    # where one part passes in front of another (arm over hair, hand over the dress) the picture and the
+    # model never line up exactly: those seams are left to the model's own colours
+    H = Q[:, 1].max() - Q[:, 1].min()
+    dd = depth                                         # hole-filled front-most depth (-1e9 = background)
+    fg = dd > -1e8
+    jump = np.zeros(dd.shape, bool)
+    for ax in (0, 1):
+        a = np.diff(dd, axis=ax); both = (fg[1:] & fg[:-1]) if ax == 0 else (fg[:, 1:] & fg[:, :-1])
+        e = (np.abs(a) > 0.04 * H) & both
+        if ax == 0:
+            jump[:-1] |= e; jump[1:] |= e
+        else:
+            jump[:, :-1] |= e; jump[:, 1:] |= e
+    edge = ndimage.binary_dilation(jump, iterations=3)
+    _, col_s, have_s = _render(Q, Csamp, lo, cs, mask_s.shape)
+    fdx, fdy = flow(col_s, have_s, rgb_s, mask_s)
+    return dict(rgb=rgb, mask=ndimage.binary_erosion(mask, iterations=3), R=R, lo=lo, cs=cs_full, depth=depth, wt=wt,
+                fdx=fdx, fdy=fdy, fs=mask_s.shape[0] / rgb.shape[0], edge=edge, iou=iou, H=H)
+
+
+def _lookup(pl, pos, eps=0.012, use_seams=True):
+    """3D points (model space) -> picture pixel coords, visibility, seam flag"""
+    p = pos @ pl["R"].T; rgb = pl["rgb"]
+    px = (p[:, 0] - pl["lo"][0]) / pl["cs"]; py = (pl["lo"][1] - p[:, 1]) / pl["cs"]
+    ii0 = np.clip(px.astype(int), 0, rgb.shape[1] - 1); jj0 = np.clip(py.astype(int), 0, rgb.shape[0] - 1)
+    hj = np.clip(jj0 // 2, 0, pl["depth"].shape[0] - 1); hi = np.clip(ii0 // 2, 0, pl["depth"].shape[1] - 1)
+    occl = p[:, 2] >= pl["depth"][hj, hi] - eps * pl["H"]
+    seam = pl["edge"][hj, hi] if use_seams else np.zeros(len(p), bool)
+    fs = pl["fs"]
+    cx_, cy_ = px * fs, py * fs
+    px = px + ndimage.map_coordinates(pl["fdx"], [cy_, cx_], order=1, mode="nearest") / fs
+    py = py + ndimage.map_coordinates(pl["fdy"], [cy_, cx_], order=1, mode="nearest") / fs
+    inb = (px >= 0) & (py >= 0) & (px < rgb.shape[1] - 1) & (py < rgb.shape[0] - 1)
+    ii = np.clip(px.astype(int), 0, rgb.shape[1] - 1); jj = np.clip(py.astype(int), 0, rgb.shape[0] - 1)
+    vis = inb & occl & pl["mask"][jj, ii]
+    return px, py, vis, seam
+
+
 def project_views(model, views, log=print):
     """views: [(picture path, yaw candidates, weight)] e.g. front (0,), back (2,), side (1, 3).
     The model must already face +Z. Camera-facing texels take the picture colour."""
@@ -354,21 +405,9 @@ def project_views(model, views, log=print):
         if iou < 0.78:
             log(f"{name}: 形が合わないので使いません (一致度 {iou:.2f})")
             continue
-        rgb, mask = picture(path, 2048)
-        Q = Psamp @ R.T
-        lo, cs, iou = fit(Q, mask_s)
-        cs_full = cs * 512 / max(rgb.shape[:2]) if max(rgb.shape[:2]) > 512 else cs
-        lo = lo.copy()
-        dsz = (rgb.shape[0] // 2 + 1, rgb.shape[1] // 2 + 1)
-        depth, _, _ = _render(Q, None, lo, cs_full * 2, dsz)
-        depth = ndimage.grey_dilation(np.where(np.isfinite(depth), depth, -1e9), size=5)
-        # the generator never matches the drawing exactly (head a bit lower, orb a bit larger...):
-        # measure the local offset between the model's own colours and the picture and follow it
-        _, col_s, have_s = _render(Q, Csamp, lo, cs, mask_s.shape)
-        fdx, fdy = flow(col_s, have_s, rgb_s, mask_s)
-        plans.append(dict(rgb=rgb, mask=ndimage.binary_erosion(mask, iterations=3), R=R, lo=lo, cs=cs_full, depth=depth, wt=wt,
-                          fdx=fdx, fdy=fdy, fs=mask_s.shape[0] / rgb.shape[0]))
-        log(f"{name}: {90 * k}° から投影 (一致度 {iou:.2f}, ずれ補正 平均 {np.hypot(fdx, fdy)[mask_s].mean() / (mask_s.shape[0] / 100):.1f}%)")
+        plans.append(_make_plan(Psamp, Csamp, path, R, wt, rgb_s, mask_s))
+        pl = plans[-1]
+        log(f"{name}: {90 * k}° から投影 (一致度 {pl['iou']:.2f}, ずれ補正 平均 {np.hypot(pl['fdx'], pl['fdy'])[mask_s].mean() / (mask_s.shape[0] / 100):.1f}%)")
     if not plans:
         return 0
     H = Psamp[:, 1].max() - Psamp[:, 1].min(); eps = 0.012 * H
@@ -393,18 +432,9 @@ def project_views(model, views, log=print):
         nrm0 /= np.linalg.norm(nrm0, axis=1, keepdims=True) + 1e-12
         acc = np.zeros((len(ty), 3)); wsum = np.zeros(len(ty)); wmax = np.zeros(len(ty))
         for pl in plans:
-            pos = pos0 @ pl["R"].T; nrm = nrm0 @ pl["R"].T; rgb = pl["rgb"]
-            px = (pos[:, 0] - pl["lo"][0]) / pl["cs"]; py = (pl["lo"][1] - pos[:, 1]) / pl["cs"]
-            ii0 = np.clip(px.astype(int), 0, rgb.shape[1] - 1); jj0 = np.clip(py.astype(int), 0, rgb.shape[0] - 1)
-            dz = pl["depth"][np.clip(jj0 // 2, 0, pl["depth"].shape[0] - 1), np.clip(ii0 // 2, 0, pl["depth"].shape[1] - 1)]
-            occl = pos[:, 2] >= dz - eps
-            fs = pl["fs"]
-            cx_, cy_ = px * fs, py * fs
-            px = px + ndimage.map_coordinates(pl["fdx"], [cy_, cx_], order=1, mode="nearest") / fs
-            py = py + ndimage.map_coordinates(pl["fdy"], [cy_, cx_], order=1, mode="nearest") / fs
-            inb = (px >= 0) & (py >= 0) & (px < rgb.shape[1] - 1) & (py < rgb.shape[0] - 1)
-            ii = np.clip(px.astype(int), 0, rgb.shape[1] - 1); jj = np.clip(py.astype(int), 0, rgb.shape[0] - 1)
-            vis = inb & occl & pl["mask"][jj, ii]
+            nrm = nrm0 @ pl["R"].T; rgb = pl["rgb"]
+            px, py, vis, seam = _lookup(pl, pos0)
+            vis = vis & ~seam
             nz = np.clip(nrm[:, 2], 0, 1)
             fx = np.clip(px - 0.5, 0, rgb.shape[1] - 1.001); fy = np.clip(py - 0.5, 0, rgb.shape[0] - 1.001)
             x0 = fx.astype(int); y0 = fy.astype(int); ax = (fx - x0)[:, None]; ay = (fy - y0)[:, None]
@@ -420,7 +450,8 @@ def project_views(model, views, log=print):
                 return hue, sat
             h1, s1 = hs(pc); h2, s2 = hs(old)
             dh = np.abs(np.angle(np.exp(1j * (h1 - h2))))
-            clash = ((s1 > 0.2) & (s2 > 0.2) & (dh > np.radians(55))) | ((s1 > 0.45) & (s2 < 0.12)) | ((s2 > 0.45) & (s1 < 0.12))
+            clash = ((s1 > 0.2) & (s2 > 0.2) & (dh > np.radians(55))) | ((s1 > 0.45) & (s2 < 0.12)) | ((s2 > 0.45) & (s1 < 0.12)) \
+                | ((s2 < 0.15) & (s1 > 0.25) & (old.max(1) > 0.6))     # a white glove must not catch the hair behind it
             # nearly winner-takes-all between pictures, so a side picture never adds a second eye to the face
             w = (nz ** 8) * vis * pl["wt"] * np.where(clash, 0.0, 1.0)
             facing = np.clip((nz - 0.25) / 0.35, 0, 1) * vis * np.where(clash, 0.0, 1.0)
@@ -503,3 +534,88 @@ def flow(A, ma, B, mb, levels=(4, 2, 1), radius=(8, 4, 3), win=(9, 11, 13), log=
     if log:
         log(f"絵とのずれ補正: 平均 {np.hypot(dx, dy)[ma].mean():.1f} 画素")
     return dx, dy
+
+
+# ---------------------------------------------------------------- face decal
+def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_path=None):
+    """The generator's texture atlas gives the face only a few dozen texels, so drawn eyes turn into blocks.
+    Cut the camera-facing part of the head out into its own piece whose texture IS the drawing (upscaled),
+    mapped through the same fitted + flow-corrected projection: the face keeps every pixel of the picture."""
+    from PIL import ImageFilter
+    Psamp, _, Csamp = sample_colours(model, 600000)
+    _, R = _yaw(Psamp, 0)
+    pl = _make_plan(Psamp, Csamp, pic_path, R, 1.0)
+    rgb_full = pl["rgb"]
+    centre = np.asarray(centre, float)
+    sel_all = []
+    for p in model.prims:
+        F = p.idx.reshape(-1, 3)
+        if p.uv is None or len(F) == 0:
+            sel_all.append(np.zeros(len(F), bool)); continue
+        c = p.pos[F].mean(1)
+        fn = np.cross(p.pos[F[:, 1]] - p.pos[F[:, 0]], p.pos[F[:, 2]] - p.pos[F[:, 0]])
+        fn /= np.linalg.norm(fn, axis=1, keepdims=True) + 1e-12
+        near = np.linalg.norm((c - centre) * [1, 1, 0.7], axis=1) < radius
+        # generous depth test: eye sockets and mouth sit a little behind the cheeks
+        px, py, vis, seam = _lookup(pl, c, eps=0.05, use_seams=False)
+        sel_all.append(near & (fn[:, 2] > 0.25) & vis)
+    n = int(sum(x.sum() for x in sel_all))
+    if n < 50:
+        log("顔の高精細化: 顔が見つからないのでスキップ")
+        return False
+    # picture region the face covers
+    pts = []
+    for p, sel in zip(model.prims, sel_all):
+        if sel.any():
+            v = np.unique(p.idx.reshape(-1, 3)[sel])
+            px, py, _, _ = _lookup(pl, p.pos[v]); pts.append(np.stack([px, py], 1))
+    pts = np.concatenate(pts)
+    x0, y0 = np.floor(pts.min(0)) - 4; x1, y1 = np.ceil(pts.max(0)) + 4
+    x0 = max(0, x0); y0 = max(0, y0); x1 = min(rgb_full.shape[1], x1); y1 = min(rgb_full.shape[0], y1)
+    crop = rgb_full[int(y0):int(y1), int(x0):int(x1)]
+    cm = picture(pic_path, 2048)[1][int(y0):int(y1), int(x0):int(x1)]
+    hi = None
+    if hires_path:
+        try:   # the same picture enlarged by an AI upscaler: same framing, k times the pixels
+            him = Image.open(hires_path).convert("RGB"); k = him.size[0] / rgb_full.shape[1]
+            hi = np.asarray(him.crop((int(x0 * k), int(y0 * k), int(x1 * k), int(y1 * k)))).astype(np.float32) / 255
+        except Exception:
+            hi = None
+    if hi is not None:
+        cmh = np.asarray(Image.fromarray(cm.astype(np.uint8) * 255).resize((hi.shape[1], hi.shape[0]), Image.NEAREST)) > 127
+        crop, cm = hi, cmh
+    if (~cm).any() and cm.any():          # no background colour may bleed in at the edges
+        _, ind = ndimage.distance_transform_edt(~cm, return_indices=True)
+        crop = crop[ind[0], ind[1]]
+    img = Image.fromarray((np.clip(crop, 0, 1) * 255).astype(np.uint8))
+    side = int(min(tex_size, max(512, (1 if hi is not None else 4) * max(img.size))))
+    img = img.resize((side, side), Image.LANCZOS)
+    if hi is None:
+        img = img.filter(ImageFilter.UnsharpMask(radius=2, percent=60, threshold=2))
+    b = io.BytesIO(); img.save(b, "PNG")
+    model.image_bytes.append(b.getvalue()); model.images.append({"mimeType": "image/png"})
+    tex = {"source": len(model.images) - 1}
+    if model.samplers:
+        tex["sampler"] = 0
+    model.textures.append(tex)
+    model.materials.append({"name": "mf_face", "doubleSided": True,
+                            "pbrMetallicRoughness": {"baseColorTexture": {"index": len(model.textures) - 1},
+                                                     "metallicFactor": 0.0, "roughnessFactor": 0.75}})
+    mi = len(model.materials) - 1
+    from . import glb as _g
+    new = []
+    for p, sel in zip(list(model.prims), sel_all):
+        if not sel.any():
+            continue
+        F = p.idx.reshape(-1, 3)
+        Fs = F[sel]; v, inv = np.unique(Fs, return_inverse=True)
+        q = _g.Prim(); q.pos = p.pos[v].copy(); q.nrm = None if p.nrm is None else p.nrm[v].copy()
+        px, py, _, _ = _lookup(pl, q.pos)
+        q.uv = np.stack([(px - x0) / (x1 - x0), (py - y0) / (y1 - y0)], 1).astype(np.float32)
+        q.idx = inv.reshape(-1).astype(np.uint32); q.material = mi
+        new.append(q)
+        p.idx = F[~sel].reshape(-1).astype(np.uint32)
+    model.prims += new
+    log(f"顔を高精細化しました({n} 面、元の絵 {int(x1 - x0)}x{int(y1 - y0)} 画素 → テクスチャ {side}x{side}"
+        f"{'、AI拡大あり' if hi is not None else ''})")
+    return True

@@ -50,6 +50,7 @@ button.main:disabled{opacity:.45;cursor:default}
 #empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--sub);font-size:15px;text-align:center;line-height:1.8;pointer-events:none}
 #legend{position:absolute;left:10px;bottom:10px;font-size:12px;color:var(--sub);background:#0009;padding:6px 9px;border-radius:6px;display:none;line-height:1.6}
 .hidden{display:none!important}
+#ptool button.on{border-color:var(--acc);color:var(--acc)}
 #projsel{width:100%}
 .err{color:var(--bad);font-size:12.5px;white-space:pre-wrap;margin-top:6px}
 a.dl{display:block;text-align:center;text-decoration:none}
@@ -111,9 +112,25 @@ a.dl{display:block;text-align:center;text-decoration:none}
       <label class="row"><span>高さ(m)</span><input type="number" id="height2" step="0.1" min="0.1"></label>
       <div class="hint">モデルの<b>顔が正面(青い矢印)</b>を向くように回してください。<br>
         3D画面の点(関節)をドラッグして体に合わせます。正面・横から見ると合わせやすいです。</div>
+      <label class="row"><span>表面のなめらかさ</span><select id="smooth2"><option value="0">なし</option><option value="1">弱</option><option value="2">中</option><option value="3">強</option></select></label>
+      <div class="checks"><label><input type="checkbox" id="hiface2" checked>顔を絵の解像度で作る</label></div>
       <div class="checks"><label><input type="checkbox" id="paint2" checked>元の絵の色を焼き込む</label><label><input type="checkbox" id="sym" checked>左右対称に動かす</label><label><input type="checkbox" id="xray" checked>透かして表示</label></div>
       <div class="btns"><button id="autobtn">関節を自動配置しなおす</button><button id="regenbtn">3Dモデルを作り直す</button></div>
       <button class="main" id="rigbtn">ボーンとモーションを作成</button>
+    </div>
+    <div class="card hidden" id="paintcard">
+      <h2><span class="n">✎</span>細かい修正(ペイント)</h2>
+      <div class="hint">自動で作った色の上から、顔・目・汚れを自分で塗って直せます。<br>ペイント中は <b>左ドラッグで塗る / 右ドラッグで回転 / ホイールで拡大</b>。</div>
+      <div class="checks"><label><input type="checkbox" id="pmode">ペイントする</label></div>
+      <div id="ptools" class="hidden">
+        <div class="btns" id="ptool">
+          <button data-t="brush" class="on">ブラシ</button><button data-t="blur">ぼかし</button><button data-t="pick">スポイト</button></div>
+        <label class="row"><span>色</span><input type="color" id="pcolor" value="#f4d4c8"></label>
+        <label class="row"><span>太さ</span><input type="range" id="psize" min="1" max="60" value="8"></label>
+        <label class="row"><span>濃さ</span><input type="range" id="pstr" min="0.05" max="1" step="0.05" value="0.6"></label>
+        <div class="btns"><button id="pundo">元に戻す</button><button id="psave">保存</button><button id="preset">塗った内容を全部消す</button></div>
+        <div class="hint" id="pstat"></div>
+      </div>
     </div>
     <div class="card hidden" id="donecard">
       <h2><span class="n">3</span>モーション確認と書き出し</h2>
@@ -154,7 +171,7 @@ renderer.setPixelRatio(devicePixelRatio);renderer.outputColorSpace=THREE.SRGBCol
 view.prepend(renderer.domElement);
 const scene=new THREE.Scene();scene.background=new THREE.Color(0x1a1d25);
 const camera=new THREE.PerspectiveCamera(35,1,0.01,200);camera.position.set(1.8,1.4,3.2);
-const controls=new OrbitControls(camera,renderer.domElement);controls.target.set(0,0.85,0);controls.enableDamping=true;
+const controls=new OrbitControls(camera,renderer.domElement);controls.target.set(0,0.85,0);controls.enableDamping=true;controls.zoomToCursor=true;
 scene.add(new THREE.HemisphereLight(0xffffff,0x445066,1.6));
 const dl=new THREE.DirectionalLight(0xffffff,1.6);dl.position.set(2,4,3);scene.add(dl);
 const dl2=new THREE.DirectionalLight(0xbfd4ff,0.7);dl2.position.set(-3,2,-2);scene.add(dl2);
@@ -170,7 +187,7 @@ renderer.setAnimationLoop(()=>{const dt=clock.getDelta();if(mixer)mixer.update(d
 function clearModel(){if(model){scene.remove(model);model.traverse(o=>{o.geometry?.dispose?.()})}model=null;mixer=null;actions={};if(skelHelper){scene.remove(skelHelper);skelHelper=null}}
 function loadGLB(url,{xray=false,anim=false}={}){return new Promise((res,rej)=>loader.load(url+'?t='+Date.now(),g=>{
   clearModel();model=g.scene;scene.add(model);
-  model.traverse(o=>{if(o.isMesh){o.material=o.material.clone();o.material.transparent=xray;o.material.opacity=xray?0.45:1;o.material.depthWrite=!xray;o.frustumCulled=false}});
+  model.traverse(o=>{if(o.isMesh){const as=g.parser.associations.get(o.material);o.userData.mi=as?as.materials:undefined;o.material=o.material.clone();o.material.transparent=xray;o.material.opacity=xray?0.45:1;o.material.depthWrite=!xray;o.frustumCulled=false}});
   if(anim&&g.animations.length){mixer=new THREE.AnimationMixer(model);for(const a of g.animations)actions[a.name]=mixer.clipAction(a)}
   $('empty').classList.add('hidden');res(g)},undefined,rej))}
 function setXray(on){if(!model)return;model.traverse(o=>{if(o.isMesh){o.material.transparent=on;o.material.opacity=on?0.45:1;o.material.depthWrite=!on;o.material.needsUpdate=true}})}
@@ -196,7 +213,7 @@ function markerPos(n){if(markers[n])return markers[n];
 const ray=new THREE.Raycaster(),mouse=new THREE.Vector2();let drag=null,dragPlane=new THREE.Plane(),hit=new THREE.Vector3(),saveT=null;
 function pick(e){const r=renderer.domElement.getBoundingClientRect();mouse.set((e.clientX-r.left)/r.width*2-1,-(e.clientY-r.top)/r.height*2+1);ray.setFromCamera(mouse,camera);
   const hits=ray.intersectObjects(Object.values(markerObjs));return hits[0]?.object}
-renderer.domElement.addEventListener('pointerdown',e=>{if(!editing)return;const o=pick(e);if(!o)return;drag=o;controls.enabled=false;
+renderer.domElement.addEventListener('pointerdown',e=>{if(!editing||paint.on)return;const o=pick(e);if(!o)return;drag=o;controls.enabled=false;
   const n=new THREE.Vector3();camera.getWorldDirection(n);dragPlane.setFromNormalAndCoplanarPoint(n,o.position);renderer.domElement.setPointerCapture(e.pointerId)});
 renderer.domElement.addEventListener('pointermove',e=>{const tip=$('tip');
   if(drag){ray.setFromCamera(mouse,camera);const r=renderer.domElement.getBoundingClientRect();mouse.set((e.clientX-r.left)/r.width*2-1,-(e.clientY-r.top)/r.height*2+1);ray.setFromCamera(mouse,camera);
@@ -205,7 +222,7 @@ renderer.domElement.addEventListener('pointermove',e=>{const tip=$('tip');
         if(m&&markers[m]){markers[m]=[-hit.x,hit.y,hit.z];markerObjs[m].position.set(-hit.x,hit.y,hit.z)}
         else if(!m){markers[n][0]=Math.abs(hit.x)<H*0.03?0:hit.x}}
       updateLines()}}
-  if(editing){const o=drag||pick(e);if(o){tip.style.display='block';tip.textContent=labels[o.userData.name]||o.userData.name;
+  if(editing&&!paint.on){const o=drag||pick(e);if(o){tip.style.display='block';tip.textContent=labels[o.userData.name]||o.userData.name;
     const r=view.getBoundingClientRect();tip.style.left=(e.clientX-r.left+14)+'px';tip.style.top=(e.clientY-r.top+10)+'px';renderer.domElement.style.cursor='grab'}
     else{tip.style.display='none';renderer.domElement.style.cursor=''}}});
 renderer.domElement.addEventListener('pointerup',e=>{if(drag){drag=null;controls.enabled=true;clearTimeout(saveT);saveT=setTimeout(()=>post(`/api/project/${cur}/markers`,{markers}),300)}});
@@ -262,14 +279,15 @@ async function tick(){if(!cur)return;let d;try{d=await api(`/api/project/${cur}`
   $('log').textContent=d.status.log.join('\n');$('log').scrollTop=1e9;$('err').textContent=d.status.error||'';
   $('retrybtn').classList.toggle('hidden',!(st==='error'&&m.gen));
   const canEdit=d.files['norm.glb']&&!busy;
-  $('setcard').classList.toggle('hidden',!canEdit||(st==='done'&&!editMode));$('donecard').classList.toggle('hidden',!(st==='done'&&d.files['rigged.glb']&&!editMode));
+  $('setcard').classList.toggle('hidden',!canEdit||(st==='done'&&!editMode));
+  $('paintcard').classList.toggle('hidden',$('setcard').classList.contains('hidden'));$('donecard').classList.toggle('hidden',!(st==='done'&&d.files['rigged.glb']&&!editMode));
   if(!document.activeElement||!['kind2','height2'].includes(document.activeElement.id)){
-    $('kind2').value=s.kind||'humanoid';$('wings2').checked=!!s.wings;$('tail2').checked=!!s.tail;$('skirt2').checked=!!s.skirt;$('paint2').checked=s.paint!==false;$('newlegs2').checked=s.newlegs!==false;$('height2').value=s.height||1.7}
+    $('kind2').value=s.kind||'humanoid';$('wings2').checked=!!s.wings;$('tail2').checked=!!s.tail;$('skirt2').checked=!!s.skirt;$('paint2').checked=s.paint!==false;$('smooth2').value=String(s.smooth??1);$('hiface2').checked=s.hiface!==false;$('newlegs2').checked=s.newlegs!==false;$('height2').value=s.height||1.7}
   const want=busy?null:(st==='done'&&!editMode&&d.files['rigged.glb'])?'rigged':(canEdit?'markers':null);
-  const key=want+':'+(m.rev||0)+':'+(m.markers?JSON.stringify(Object.keys(m.markers).length):'')+':'+[s.kind,s.wings,s.tail,s.skirt,s.newlegs,s.yaw,s.up,s.height,s.paint,s.mirror].join(',')+':'+(want==='rigged'?(m.clips||[]).join():'');
+  const key=want+':'+(m.rev||0)+':'+(m.markers?JSON.stringify(Object.keys(m.markers).length):'')+':'+[s.kind,s.wings,s.tail,s.skirt,s.newlegs,s.yaw,s.up,s.height,s.paint,s.mirror,s.smooth,s.hiface].join(',')+':'+(want==='rigged'?(m.clips||[]).join():'');
   if(want&&key!==shown){shown=key;
-    if(want==='markers'){editing=true;await loadGLB(`/api/project/${cur}/file/norm.glb`,{xray:$('xray').checked});markers=JSON.parse(JSON.stringify(m.markers||{}));bones=d.bones;labels=d.labels;buildMarkers();
-      mGroup.visible=true;$('legend').style.display='block';$('legend').innerHTML='<span style="color:#ffc247">●</span> 胴体 <span style="color:#4fb3ff">●</span> 左 <span style="color:#ff6b8a">●</span> 右 <span style="color:#b98bff">●</span> 翼 <span style="color:#7be0a0">●</span> 尻尾 ・ 点をドラッグして調整';
+    if(want==='markers'){editing=true;await loadGLB(`/api/project/${cur}/file/norm.glb`,{xray:$('xray').checked});markers=JSON.parse(JSON.stringify(m.markers||{}));bones=d.bones;labels=d.labels;buildMarkers();setupPaint();
+      mGroup.visible=!paint.on;$('legend').style.display='block';$('legend').innerHTML='<span style="color:#ffc247">●</span> 胴体 <span style="color:#4fb3ff">●</span> 左 <span style="color:#ff6b8a">●</span> 右 <span style="color:#b98bff">●</span> 翼 <span style="color:#7be0a0">●</span> 尻尾 ・ 点をドラッグして調整';
       snap('front')}
     else{editing=false;mGroup.visible=false;$('legend').style.display='none';const g=await loadGLB(`/api/project/${cur}/file/rigged.glb`,{anim:true});
       const sel=$('clip');sel.innerHTML='';for(const a of g.animations){const o=document.createElement('option');o.value=a.name;o.textContent=CLIPJP[a.name]||a.name;sel.appendChild(o)}
@@ -286,17 +304,73 @@ $('xray').onchange=()=>setXray($('xray').checked);
 async function setSetting(o){await post(`/api/project/${cur}/settings`,o);shown=null;editMode=true;tick()}
 $('kind2').onchange=()=>setSetting({kind:$('kind2').value});$('wings2').onchange=()=>setSetting({wings:$('wings2').checked});
 $('tail2').onchange=()=>setSetting({tail:$('tail2').checked});$('skirt2').onchange=()=>setSetting({skirt:$('skirt2').checked});$('newlegs2').onchange=()=>setSetting({newlegs:$('newlegs2').checked});
+$('smooth2').onchange=()=>setSetting({smooth:+$('smooth2').value});$('hiface2').onchange=()=>setSetting({hiface:$('hiface2').checked});
 $('paint2').onchange=()=>setSetting({paint:$('paint2').checked});
 $('height2').onchange=()=>setSetting({height:+$('height2').value});
 $('yawL').onclick=()=>setSetting({yaw:((curData.meta.settings.yaw||0)+3)%4});$('yawR').onclick=()=>setSetting({yaw:((curData.meta.settings.yaw||0)+1)%4});
 $('mirbtn').onclick=()=>setSetting({mirror:!curData.meta.settings.mirror});
 const UPS=['y','z','-z','-y'];$('upfix').onclick=()=>setSetting({up:UPS[(UPS.indexOf(curData.meta.settings.up||'y')+1)%4]});
 $('autobtn').onclick=async()=>{await post(`/api/project/${cur}/autoplace`);shown=null};
-$('rigbtn').onclick=async()=>{editMode=false;await post(`/api/project/${cur}/rig`,{markers});shown=null;tick()};
+$('rigbtn').onclick=async()=>{await savePaint();setPaint(false);editMode=false;await post(`/api/project/${cur}/rig`,{markers});shown=null;tick()};
 $('editbtn').onclick=()=>{editMode=true;shown=null;tick()};
 $('regenbtn').onclick=async()=>{if(!confirm('同じ絵からAIで3Dモデルを作り直します(数分)。よろしいですか?'))return;await post(`/api/project/${cur}/regenerate`);shown=null;tick()};
 $('retrybtn').onclick=async()=>{await post(`/api/project/${cur}/regenerate`);tick()};
 $('delbtn').onclick=async()=>{if(!confirm('この作品を削除しますか?'))return;await post(`/api/project/${cur}/delete`);await refreshList();openProject('')};
+// ---------------------------------------------------------------- paint editor
+const paint={on:false,tool:'brush',cv:{},tex:{},dirty:new Set(),undo:[],down:false,last:null};
+function setupPaint(){paint.cv={};paint.tex={};paint.dirty.clear();paint.undo=[];
+  if(!model)return;
+  model.traverse(o=>{if(!o.isMesh||o.userData.mi===undefined||!o.material.map||!o.material.map.image)return;const mi=o.userData.mi;
+    if(!paint.cv[mi]){const im=o.material.map.image,c=document.createElement('canvas');c.width=im.width;c.height=im.height;
+      c.getContext('2d',{willReadFrequently:true}).drawImage(im,0,0);const t=new THREE.CanvasTexture(c);t.flipY=false;t.colorSpace=THREE.SRGBColorSpace;
+      t.wrapS=o.material.map.wrapS;t.wrapT=o.material.map.wrapT;t.anisotropy=8;paint.cv[mi]=c;paint.tex[mi]=t}
+    o.material.map=paint.tex[mi];o.material.needsUpdate=true});
+  $('pstat').textContent=''}
+function setPaint(on){paint.on=on;$('pmode').checked=on;$('ptools').classList.toggle('hidden',!on);mGroup.visible=editing&&!on;
+  controls.mouseButtons=on?{LEFT:null,MIDDLE:THREE.MOUSE.DOLLY,RIGHT:THREE.MOUSE.ROTATE}:{LEFT:THREE.MOUSE.ROTATE,MIDDLE:THREE.MOUSE.DOLLY,RIGHT:THREE.MOUSE.PAN};
+  if(on){$('xray').checked=false;setXray(false)}renderer.domElement.style.cursor=on?'crosshair':''}
+$('pmode').onchange=()=>setPaint($('pmode').checked);
+for(const b of document.querySelectorAll('#ptool button'))b.onclick=()=>{paint.tool=b.dataset.t;for(const x of document.querySelectorAll('#ptool button'))x.classList.toggle('on',x===b)};
+function paintHit(e){const r=renderer.domElement.getBoundingClientRect();mouse.set((e.clientX-r.left)/r.width*2-1,-(e.clientY-r.top)/r.height*2+1);ray.setFromCamera(mouse,camera);
+  const hs=ray.intersectObject(model,true);for(const h of hs){if(h.uv&&paint.cv[h.object.userData.mi]!==undefined)return h}return null}
+function texelsPerUnit(h,c){const g=h.object.geometry,P=g.attributes.position,U=g.attributes.uv,f=h.face;if(!U)return 100;
+  const id=[f.a,f.b,f.c],p=id.map(i=>new THREE.Vector3().fromBufferAttribute(P,i).applyMatrix4(h.object.matrixWorld)),u=id.map(i=>new THREE.Vector2(U.getX(i)*c.width,U.getY(i)*c.height));
+  let s=0,n=0;for(const [i,j] of [[0,1],[1,2],[2,0]]){const d=p[i].distanceTo(p[j]);if(d>1e-6){s+=u[i].distanceTo(u[j])/d;n++}}return n?s/n:100}
+function dab(h){const mi=h.object.userData.mi,c=paint.cv[mi],ctx=c.getContext('2d',{willReadFrequently:true});
+  const x=((h.uv.x%1)+1)%1*c.width,y=((h.uv.y%1)+1)%1*c.height;
+  const rad=Math.max(1,Math.min(300,(+$('psize').value)*H*0.0015*texelsPerUnit(h,c))),a=+$('pstr').value;
+  if(paint.tool==='pick'){const d=ctx.getImageData(Math.floor(x),Math.floor(y),1,1).data;$('pcolor').value='#'+[d[0],d[1],d[2]].map(v=>v.toString(16).padStart(2,'0')).join('');
+    document.querySelector('#ptool button[data-t=brush]').click();return}
+  if(paint.tool==='brush'){const col=$('pcolor').value,rr=parseInt(col.slice(1,3),16),gg=parseInt(col.slice(3,5),16),bb=parseInt(col.slice(5,7),16);
+    const gr=ctx.createRadialGradient(x,y,0,x,y,rad);gr.addColorStop(0,`rgba(${rr},${gg},${bb},${a})`);gr.addColorStop(0.6,`rgba(${rr},${gg},${bb},${a*0.8})`);gr.addColorStop(1,`rgba(${rr},${gg},${bb},0)`);
+    ctx.fillStyle=gr;ctx.beginPath();ctx.arc(x,y,rad,0,Math.PI*2);ctx.fill()}
+  else{const R=Math.ceil(rad),x0=Math.max(0,Math.floor(x-R)),y0=Math.max(0,Math.floor(y-R)),w=Math.min(c.width-x0,2*R+1),hh=Math.min(c.height-y0,2*R+1);if(w<3||hh<3)return;
+    const src=ctx.getImageData(x0,y0,w,hh),d=src.data,o=new Uint8ClampedArray(d),k=Math.max(1,Math.round(R/4));
+    for(let j=0;j<hh;j++)for(let i=0;i<w;i++){const dx=i+x0-x,dy=j+y0-y,dd=Math.sqrt(dx*dx+dy*dy)/rad;if(dd>1)continue;
+      let s0=0,s1=0,s2=0,n=0;for(let v=-k;v<=k;v+=Math.max(1,k>>1))for(let u=-k;u<=k;u+=Math.max(1,k>>1)){const ii=Math.min(w-1,Math.max(0,i+u)),jj=Math.min(hh-1,Math.max(0,j+v)),q=(jj*w+ii)*4;s0+=o[q];s1+=o[q+1];s2+=o[q+2];n++}
+      const q=(j*w+i)*4,t=a*(1-dd*dd);d[q]=o[q]*(1-t)+s0/n*t;d[q+1]=o[q+1]*(1-t)+s1/n*t;d[q+2]=o[q+2]*(1-t)+s2/n*t}
+    ctx.putImageData(src,x0,y0)}
+  paint.tex[mi].needsUpdate=true;paint.dirty.add(mi);$('pstat').textContent='未保存の変更があります'}
+renderer.domElement.addEventListener('pointerdown',e=>{if(!paint.on||e.button!==0||!model)return;const h=paintHit(e);if(!h)return;
+  const mi=h.object.userData.mi,c=paint.cv[mi],snap=document.createElement('canvas');snap.width=c.width;snap.height=c.height;snap.getContext('2d').drawImage(c,0,0);
+  paint.undo.push({mi,snap});if(paint.undo.length>12)paint.undo.shift();paint.down=true;paint.last=h;dab(h);renderer.domElement.setPointerCapture(e.pointerId)});
+renderer.domElement.addEventListener('pointermove',e=>{if(!paint.on||!paint.down)return;const h=paintHit(e);if(!h)return;
+  if(paint.last&&paint.last.object.userData.mi===h.object.userData.mi&&paint.tool!=='pick'&&h.uv.distanceTo(paint.last.uv)<0.03){
+    const steps=Math.min(12,Math.ceil(h.point.distanceTo(paint.last.point)/((+$('psize').value)*H*0.0015*0.5)));
+    for(let i=1;i<steps;i++){const t=i/steps;dab({...h,uv:paint.last.uv.clone().lerp(h.uv,t)})}}
+  dab(h);paint.last=h});
+addEventListener('pointerup',()=>{paint.down=false;paint.last=null});
+$('pundo').onclick=()=>{const u=paint.undo.pop();if(!u)return;const ctx=paint.cv[u.mi].getContext('2d');ctx.clearRect(0,0,u.snap.width,u.snap.height);ctx.drawImage(u.snap,0,0);paint.tex[u.mi].needsUpdate=true;paint.dirty.add(u.mi)};
+async function savePaint(){if(!cur||!paint.dirty.size)return;$('pstat').textContent='保存中…';
+  for(const mi of [...paint.dirty]){const blob=await new Promise(r=>paint.cv[mi].toBlob(r,'image/png'));
+    await fetch(`/api/project/${cur}/texture?mat=${mi}`,{method:'POST',body:blob})}
+  paint.dirty.clear();$('pstat').textContent='保存しました(ボーンとモーションを作成すると反映されます)'}
+$('psave').onclick=savePaint;
+$('preset').onclick=async()=>{if(!confirm('自分で塗った内容を全部消して、自動で作った色に戻しますか?'))return;
+  for(const mi of Object.keys(paint.cv))await fetch(`/api/project/${cur}/texture?mat=${mi}&reset=1`,{method:'POST',body:''});
+  paint.dirty.clear();shown=null;setPaint(false);tick()};
+addEventListener('keydown',e=>{if(paint.on&&(e.ctrlKey||e.metaKey)&&e.key==='z'){e.preventDefault();$('pundo').click()}});
+addEventListener('beforeunload',e=>{if(paint.dirty.size){e.preventDefault();e.returnValue=''}});
 refreshStatus();refreshList();
 </script>
 </body>

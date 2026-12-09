@@ -13,6 +13,8 @@ MODELS_SINGLE = [
     ("geometry_estimation", "moge_2_vitl_normal_fp16.safetensors", f"{HF}/MoGe/resolve/main/geometry_estimation/moge_2_vitl_normal_fp16.safetensors"),
     ("diffusion_models", "pixal3d_int8_convrot.safetensors", f"{HF}/Pixal3D/resolve/main/diffusion_models/pixal3d_int8_convrot.safetensors"),
 ]
+UPSCALER = ("upscale_models", "RealESRGAN_x4plus_anime_6B.pth",
+            "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.2.4/RealESRGAN_x4plus_anime_6B.pth")
 MODELS_TRELLIS = [
     ("diffusion_models", "trellis_2_int8_convrot.safetensors", f"{HF}/TRELLIS.2/resolve/main/diffusion_models/trellis_2_int8_convrot.safetensors"),
 ]
@@ -161,6 +163,31 @@ class Comfy:
             cond[v] = L(nid); nid += 1
         g["324"] = ("Pixal3DMultiViewConditioning", cond)
         return self._api(g)
+
+    def _run_image(self, api, timeout=900):
+        r = json.loads(self._req("/prompt", json.dumps({"prompt": api, "client_id": uuid.uuid4().hex}).encode()))
+        pid = r["prompt_id"]; t0 = time.time()
+        while time.time() - t0 < timeout:
+            time.sleep(1)
+            h = json.loads(self._req(f"/history/{pid}"))
+            if pid not in h:
+                continue
+            if h[pid].get("status", {}).get("status_str") == "error":
+                raise ComfyError("ComfyUIで失敗しました")
+            for out in h[pid].get("outputs", {}).values():
+                for it in out.get("images", []):
+                    qs = urllib.parse.urlencode({"filename": it["filename"], "subfolder": it.get("subfolder", ""), "type": it.get("type", "output")})
+                    return self._req("/view?" + qs, timeout=300)
+        raise ComfyError("時間切れ")
+
+    def upscale(self, png_bytes, name):
+        """x4 anime upscaler (Real-ESRGAN) -> PNG bytes"""
+        up = self.upload(png_bytes, name)
+        api = {"1": {"class_type": "LoadImage", "inputs": {"image": up}},
+               "2": {"class_type": "UpscaleModelLoader", "inputs": {"model_name": UPSCALER[1]}},
+               "3": {"class_type": "ImageUpscaleWithModel", "inputs": {"upscale_model": ["2", 0], "image": ["1", 0]}},
+               "4": {"class_type": "SaveImage", "inputs": {"images": ["3", 0], "filename_prefix": "mf_x4"}}}
+        return self._run_image(api)
 
     def remove_background(self, png_bytes, name, on_status=print):
         """BiRefNet foreground mask for a picture without transparency -> PNG (white = creature)"""

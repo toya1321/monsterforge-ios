@@ -29,6 +29,7 @@ GEN_LOCK = threading.Lock()
 STATE = {}          # project id -> live status
 STATE_LOCK = threading.Lock()
 COMFY_PROC = None
+RESETTING = {}
 
 
 def pdir(pid):
@@ -71,7 +72,7 @@ def models_status():
     base = os.path.join(CFG["comfy_dir"], "ComfyUI", "models")
     out = {}
     for group, lst in (("common", comfy.MODELS_COMMON), ("single", comfy.MODELS_SINGLE), ("multi", comfy.MODELS_MULTI),
-                       ("trellis", comfy.MODELS_TRELLIS)):
+                       ("trellis", comfy.MODELS_TRELLIS), ("upscale", [comfy.UPSCALER])):
         out[group] = all(os.path.exists(os.path.join(base, d, f)) for d, f, _ in lst)
     return out
 
@@ -100,16 +101,18 @@ def model_for(pid, m, s):
     The painting is always done with the model turned the way the pictures say (yaw_auto), so a manual
     turn can never paint the front picture onto the back."""
     d = pdir(pid)
-    mesh = process.load_normalised(os.path.join(d, "raw.glb"), s["yaw"], s["up"], s["height"], s.get("mirror", False))
+    mesh = process.smooth(process.load_normalised(os.path.join(d, "raw.glb"), s["yaw"], s["up"], s["height"], s.get("mirror", False)),
+                          s.get("smooth", 1))
     P = pics(pid)
     views = [(os.path.join(d, f), c, w) for f, c, w in VIEWS if f[:-4] in P]
     if not s.get("paint", True) or not views or "yaw_auto" not in s or s.get("yaw_conf", 0) < 1.08:
         return mesh
-    cdir = os.path.join(d, f"paint3_{s['yaw_auto']}_{int(bool(s.get('mirror_auto')))}_{s['up'].replace('-', 'n')}")
+    cdir = os.path.join(d, f"paint4_{s['yaw_auto']}_{int(bool(s.get('mirror_auto')))}_{s['up'].replace('-', 'n')}_{s.get('smooth', 1)}")
     idxs = [i for i, b in enumerate(mesh.image_bytes) if b is not None]
     if not (os.path.isdir(cdir) and all(os.path.exists(os.path.join(cdir, f"{i}.png")) for i in idxs)):
         status(pid, msg="元の絵の色をテクスチャに焼き込み中", log="元の絵の色をテクスチャに焼き込み(1〜2分)")
-        pm = process.load_normalised(os.path.join(d, "raw.glb"), s["yaw_auto"], s["up"], s["height"], bool(s.get("mirror_auto")))
+        pm = process.smooth(process.load_normalised(os.path.join(d, "raw.glb"), s["yaw_auto"], s["up"], s["height"],
+                                                    bool(s.get("mirror_auto"))), s.get("smooth", 1))
         texproj.project_views(pm, views, log=lambda t: status(pid, log=t))
         os.makedirs(cdir, exist_ok=True)
         for i in idxs:
@@ -118,6 +121,55 @@ def model_for(pid, m, s):
         return mesh          # the user flipped the model by hand after painting: the painted texture no longer fits
     for i in idxs:
         mesh.image_bytes[i] = open(os.path.join(cdir, f"{i}.png"), "rb").read(); mesh.images[i]["mimeType"] = "image/png"
+    return mesh
+
+
+def with_face(pid, mesh, m, s, markers):
+    """drawn face at the picture's full resolution (its own small texture), then the user's own paint edits"""
+    P = pics(pid)
+    if (s.get("kind") == "humanoid" and s.get("hiface", True) and "front" in P and s.get("paint", True)
+            and "head_top" in markers and "neck" in markers and s.get("yaw") == s.get("yaw_auto")
+            and bool(s.get("mirror")) == bool(s.get("mirror_auto"))):
+        import numpy as np
+        ht = np.array(markers["head_top"]); nk = np.array(markers["neck"])
+        try:
+            hp = os.path.join(pdir(pid), "front_x4.png")
+            if not os.path.exists(hp) and os.path.exists(os.path.join(CFG["comfy_dir"], "ComfyUI", "models", *comfy.UPSCALER[:2])) and COMFY.alive():
+                try:
+                    status(pid, msg="顔用に元の絵をAIで4倍に拡大中", log="顔用に元の絵をAIで4倍に拡大")
+                    from PIL import Image
+                    im = Image.open(P["front"]).convert("RGBA")
+                    bg = Image.new("RGBA", im.size, (255, 255, 255, 255)); bg.alpha_composite(im)
+                    if max(bg.size) > 2048:
+                        bg.thumbnail((2048, 2048), Image.LANCZOS)
+                    b = io.BytesIO(); bg.convert("RGB").save(b, "PNG")
+                    open(hp, "wb").write(COMFY.upscale(b.getvalue(), f"mf_{pid}_front_src.png"))
+                except Exception as e:
+                    status(pid, log=f"AI拡大はスキップ: {e}")
+            texproj.face_decal(mesh, P["front"], nk + (ht - nk) * 0.5, 0.55 * np.linalg.norm(ht - nk), log=lambda t: status(pid, log=t),
+                               hires_path=hp if os.path.exists(hp) else None)
+        except Exception as e:
+            status(pid, log=f"顔の高精細化をスキップ: {e}")
+    return apply_edits(pid, mesh)
+
+
+def tex_slots(mesh):
+    """editable colour textures: material index -> image index"""
+    out = {}
+    for i, mat in enumerate(mesh.materials):
+        t = (mat.get("pbrMetallicRoughness") or {}).get("baseColorTexture")
+        if t and mesh.textures[t["index"]].get("source") is not None:
+            out[i] = mesh.textures[t["index"]]["source"]
+    return out
+
+
+def apply_edits(pid, mesh):
+    """paint edits made in the app (edit_mat<N>.png, same size as the texture) replace the colour texture"""
+    d = pdir(pid)
+    for mi, ii in tex_slots(mesh).items():
+        f = os.path.join(d, f"edit_mat{mi}.png")
+        if os.path.exists(f):
+            mesh.image_bytes[ii] = open(f, "rb").read(); mesh.images[ii]["mimeType"] = "image/png"
     return mesh
 
 
@@ -150,7 +202,7 @@ def prepare(pid, regrab=True):
         s["skin"] = texproj.skin_colour(mesh, P["front"], mk.get("head_top", [0, 1, 0])[1], mk.get("neck", [0, 0.8, 0])[1],
                                         log=lambda t: status(pid, log=t)) if (s["yaw"] == s.get("yaw_auto") and bool(s.get("mirror")) == bool(s.get("mirror_auto"))) else [1.0, 0.85, 0.75]
     from . import glb
-    glb.write_glb(os.path.join(d, "norm.glb"), with_legs(pid, mesh, m, s, m["markers"]))
+    glb.write_glb(os.path.join(d, "norm.glb"), with_legs(pid, with_face(pid, mesh, m, s, m["markers"]), m, s, m["markers"]))
     m["stage"] = "markers"; m.pop("rigged", None); m["rev"] = m.get("rev", 0) + 1
     save_meta(pid, m)
     status(pid, "markers", "関節の位置を確認してください", log="関節を配置しました")
@@ -166,6 +218,7 @@ def build_rig(pid):
         guess = process.guess(mesh, s["kind"], s["wings"], s["tail"])
         for k in need:
             mk.setdefault(k, guess[k])
+    mesh = with_face(pid, mesh, m, s, mk)
     n_orig = len(mesh.prims)
     mesh = with_legs(pid, mesh, m, s, mk)
     out = os.path.join(d, "rigged.glb")
@@ -455,15 +508,49 @@ class H(BaseHTTPRequestHandler):
                 save_meta(pid, m)
                 run_bg(pid, prepare)
                 return self.send(200, {"id": pid})
+            m_ = re.fullmatch(r"/api/project/([0-9a-f]{12})/texture", p)
+            if m_:
+                pid = m_.group(1); q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                mi = int(q.get("mat", ["0"])[0]); data = self.body()
+                f = os.path.join(pdir(pid), f"edit_mat{mi}.png")
+                if q.get("reset"):
+                    if os.path.exists(f):
+                        os.remove(f)
+                    if not RESETTING.get(pid):
+                        RESETTING[pid] = True
+                        def _re(pid_=pid):
+                            time.sleep(1.5)          # let the other texture resets arrive first
+                            RESETTING.pop(pid_, None); prepare(pid_, False)
+                        run_bg(pid, lambda p_: _re())
+                elif data[:8] == b"\x89PNG\r\n\x1a\n":
+                    open(f, "wb").write(data)
+                else:
+                    return self.send(400, {"error": "PNG ではありません"})
+                nf = os.path.join(pdir(pid), "norm.glb")
+                if os.path.exists(nf):
+                    from . import glb as _g
+                    nm = _g.read_glb(nf)
+                    if q.get("reset"):
+                        pass
+                    else:
+                        sl = tex_slots(nm)
+                        if mi in sl:
+                            nm.image_bytes[sl[mi]] = data; nm.images[sl[mi]]["mimeType"] = "image/png"
+                            _g.write_glb(nf, nm)
+                m = load_meta(pid); m["rev_tex"] = m.get("rev_tex", 0) + 1; m.pop("rigged", None)
+                if m.get("stage") == "done":
+                    m["stage"] = "markers"
+                save_meta(pid, m)
+                return self.send(200, {"ok": True})
             m_ = re.fullmatch(r"/api/project/([0-9a-f]{12})/(\w+)", p)
             if m_:
                 pid, act = m_.groups(); j = json.loads(self.body() or b"{}")
                 m = load_meta(pid); s = settings_of(m)
                 if act == "settings":
                     regrab = False; reprep = False
-                    for k in ("kind", "wings", "tail", "skirt", "yaw", "up", "height", "paint", "newlegs", "mirror"):
+                    for k in ("kind", "wings", "tail", "skirt", "yaw", "up", "height", "paint", "newlegs", "mirror", "smooth", "hiface"):
                         if k in j and j[k] != s.get(k):
-                            if k in ("paint", "newlegs", "skirt"):
+                            if k in ("paint", "newlegs", "skirt", "smooth", "hiface"):
                                 reprep = True
                             else:
                                 regrab = True

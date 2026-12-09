@@ -50,7 +50,8 @@ $models = @(
     @("background_removal", "birefnet.safetensors", "$hf/BiRefNet/resolve/main/background_removal/birefnet.safetensors"),
     @("geometry_estimation", "moge_2_vitl_normal_fp16.safetensors", "$hf/MoGe/resolve/main/geometry_estimation/moge_2_vitl_normal_fp16.safetensors"),
     @("diffusion_models", "pixal3d_int8_convrot.safetensors", "$hf/Pixal3D/resolve/main/diffusion_models/pixal3d_int8_convrot.safetensors"),
-    @("diffusion_models", "pixal3d_multiview_int8_convrot.safetensors", "$hf/Pixal3D/resolve/main/diffusion_models/pixal3d_multiview_int8_convrot.safetensors")
+    @("diffusion_models", "pixal3d_multiview_int8_convrot.safetensors", "$hf/Pixal3D/resolve/main/diffusion_models/pixal3d_multiview_int8_convrot.safetensors"),
+    @("upscale_models", "RealESRGAN_x4plus_anime_6B.pth", "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.2.4/RealESRGAN_x4plus_anime_6B.pth")
 )
 $ans = if (Test-Path (Join-Path $cu "ComfyUI\models\diffusion_models\pixal3d_int8_convrot.safetensors")) { "n" } else { Read-Host "TRELLIS.2 (1枚用のもう一つのAI, +4.9GB) も入れますか? [y/N]" }
 if ($ans -match '^[yY]') {

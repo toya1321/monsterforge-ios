@@ -72,3 +72,36 @@ def build(m, markers, kind, wings, tail, out_path, height, log=print, res=96, sk
     glb.write_glb(out_path, m, skel, W, clips)
     log(f"書き出し完了: モーション {len(clips)} 種類 ({', '.join(c['name'] for c in clips)})")
     return skel, clips
+
+
+def smooth(m, level=1):
+    """Taubin smoothing (no shrinking) of the generator's voxel-step surface. UV seams stay welded by position."""
+    it = {0: 0, 1: 4, 2: 10, 3: 20}.get(int(level), 0)
+    if not it:
+        return m
+    from scipy import sparse
+    P = np.concatenate([p.pos for p in m.prims]); offs = np.cumsum([0] + [len(p.pos) for p in m.prims])
+    F = np.concatenate([p.idx.reshape(-1, 3).astype(np.int64) + offs[i] for i, p in enumerate(m.prims)])
+    ext = (P.max(0) - P.min(0)).max()
+    key = np.round(P / (ext * 1e-5)).astype(np.int64)
+    _, wid = np.unique(key, axis=0, return_inverse=True); wid = wid.reshape(-1)
+    n = wid.max() + 1
+    W = np.zeros((n, 3)); np.add.at(W, wid, P); W /= np.bincount(wid, minlength=n)[:, None]
+    e = np.concatenate([wid[F[:, [0, 1]]], wid[F[:, [1, 2]]], wid[F[:, [2, 0]]]])
+    A = sparse.coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(n, n)).tocsr()
+    A = ((A + A.T) > 0).astype(float)
+    deg = np.asarray(A.sum(1)).ravel(); deg[deg == 0] = 1
+    # open borders (thin cloth edges, feather tips) stay where they are
+    Ac = sparse.coo_matrix((np.ones(len(e)), (np.minimum(e[:, 0], e[:, 1]), np.maximum(e[:, 0], e[:, 1]))), shape=(n, n)).tocsr()
+    bnd = np.zeros(n, bool)
+    Ac.sum_duplicates(); r, c = Ac.nonzero(); once = np.asarray(Ac[r, c]).ravel() == 1
+    bnd[r[once]] = True; bnd[c[once]] = True
+    for _ in range(it):
+        for lam in (0.5, -0.53):
+            L = (A @ W) / deg[:, None] - W
+            L[bnd] = 0
+            W = W + lam * L
+    newP = W[wid]
+    for i, p in enumerate(m.prims):
+        p.pos = newP[offs[i]:offs[i + 1]]
+    return m
