@@ -323,6 +323,12 @@ def generate(pid):
                         mm = np.asarray(Image.open(io.BytesIO(mk)).convert("L").resize(Image.open(views[k]).size)) > 127
                         masks[slot] = mm
                 framed = frame_views({slot: views[k] for slot, k in use.items()}, masks)
+                # keep the cut-out as transparency in the project pictures: painting and the face step use it later
+                for slot, k in use.items():
+                    im = Image.open(views[k]).convert("RGBA"); a = np.asarray(im).copy()
+                    if a[..., 3].min() >= 128:
+                        a[..., 3] = (masks[slot] * 255).astype(np.uint8)
+                        Image.fromarray(a).save(views[k])
                 for slot, data in framed.items():
                     open(os.path.join(d, f"framed_{slot}.png"), "wb").write(data)
                 v = {slot: COMFY.upload(data, f"mf_{pid}_{slot}_framed.png") for slot, data in framed.items()}
@@ -330,6 +336,16 @@ def generate(pid):
                 status(pid, log=f"多視点モード({', '.join(sorted(v))})")
             else:
                 api = COMFY.graph_single(names["front"], g.get("engine", "pixal3d"), g["faces"], g["texres"], g.get("seed"))
+                try:      # cut-out for the later painting steps when the picture has a plain background
+                    from PIL import Image
+                    import numpy as np
+                    im = Image.open(views["front"]).convert("RGBA"); a = np.asarray(im).copy()
+                    if a[..., 3].min() >= 128:
+                        mk = COMFY.remove_background(open(views["front"], "rb").read(), f"mf_{pid}_front_src.png")
+                        a[..., 3] = (np.asarray(Image.open(io.BytesIO(mk)).convert("L").resize(im.size)) > 127).astype(np.uint8) * 255
+                        Image.fromarray(a).save(views["front"])
+                except Exception as e:
+                    status(pid, log=f"切り抜きをスキップ: {e}")
                 status(pid, log=f"1枚モード({g.get('engine', 'pixal3d')})")
             try:
                 miss = COMFY.missing_nodes(api)
