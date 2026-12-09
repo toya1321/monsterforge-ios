@@ -17,9 +17,12 @@ def orient_matrix(yaw_steps=0, up="y"):
     return Y @ R
 
 
-def load_normalised(path, yaw_steps=0, up="y", height=1.0):
+def load_normalised(path, yaw_steps=0, up="y", height=1.0, mirror=False):
     m = glb.read_glb(path)
-    m.transform(orient_matrix(yaw_steps, up))
+    R = orient_matrix(yaw_steps, up)
+    if mirror:          # some generators hand back a left-right mirrored model
+        R = np.diag([-1.0, 1, 1]) @ R
+    m.transform(R)
     P = m.all_pos
     lo, hi = P.min(0), P.max(0)
     s = height / max(hi[1] - lo[1], 1e-9)

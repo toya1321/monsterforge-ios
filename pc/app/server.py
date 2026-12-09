@@ -97,19 +97,21 @@ def model_for(pid, m, s):
     The painting is always done with the model turned the way the pictures say (yaw_auto), so a manual
     turn can never paint the front picture onto the back."""
     d = pdir(pid)
-    mesh = process.load_normalised(os.path.join(d, "raw.glb"), s["yaw"], s["up"], s["height"])
+    mesh = process.load_normalised(os.path.join(d, "raw.glb"), s["yaw"], s["up"], s["height"], s.get("mirror", False))
     views = [(os.path.join(d, f), c, w) for f, c, w in VIEWS if os.path.exists(os.path.join(d, f))]
     if not s.get("paint", True) or not views or "yaw_auto" not in s or s.get("yaw_conf", 0) < 1.08:
         return mesh
-    cdir = os.path.join(d, f"paint2_{s['yaw_auto']}_{s['up'].replace('-', 'n')}")
+    cdir = os.path.join(d, f"paint3_{s['yaw_auto']}_{int(bool(s.get('mirror_auto')))}_{s['up'].replace('-', 'n')}")
     idxs = [i for i, b in enumerate(mesh.image_bytes) if b is not None]
     if not (os.path.isdir(cdir) and all(os.path.exists(os.path.join(cdir, f"{i}.png")) for i in idxs)):
         status(pid, msg="元の絵の色をテクスチャに焼き込み中", log="元の絵の色をテクスチャに焼き込み(1〜2分)")
-        pm = process.load_normalised(os.path.join(d, "raw.glb"), s["yaw_auto"], s["up"], s["height"])
+        pm = process.load_normalised(os.path.join(d, "raw.glb"), s["yaw_auto"], s["up"], s["height"], bool(s.get("mirror_auto")))
         texproj.project_views(pm, views, log=lambda t: status(pid, log=t))
         os.makedirs(cdir, exist_ok=True)
         for i in idxs:
             open(os.path.join(cdir, f"{i}.png"), "wb").write(pm.image_bytes[i])
+    if bool(s.get("mirror")) != bool(s.get("mirror_auto")):
+        return mesh          # the user flipped the model by hand after painting: the painted texture no longer fits
     for i in idxs:
         mesh.image_bytes[i] = open(os.path.join(cdir, f"{i}.png"), "rb").read(); mesh.images[i]["mimeType"] = "image/png"
     return mesh
@@ -126,21 +128,23 @@ def prepare(pid, regrab=True):
     m = load_meta(pid); s = settings_of(m); d = pdir(pid)
     status(pid, "prepare", "形を整えています", log="向きと大きさを整え、関節を自動配置")
     P = pics(pid)
-    if "front" in P and "yaw_auto" not in s:
-        status(pid, msg="絵と見比べて正面の向きを判定中")
+    if "front" in P and s.get("orient_v") != 3:
+        status(pid, msg="絵と見比べて正面の向きを判定中(1〜2分)")
         m0 = process.load_normalised(os.path.join(d, "raw.glb"), 0, s["up"], s["height"])
-        k, conf = texproj.detect_yaw(m0, P, log=lambda t: status(pid, log=t))
-        s["yaw_auto"] = k; s["yaw_conf"] = conf; s["yaw"] = k
+        k, mir, conf = texproj.detect_yaw(m0, P, log=lambda t: status(pid, log=t), side_facing=(m.get("gen") or {}).get("side_facing"))
+        s["yaw_auto"] = k; s["mirror_auto"] = mir; s["yaw_conf"] = conf; s["yaw"] = k; s["mirror"] = mir; s["orient_v"] = 3
+        s.pop("skin", None)
         if conf < 1.08:
             status(pid, log="向きの判定に自信がないので、絵の色の焼き込みはしません(向きボタンで合わせてください)")
         save_meta(pid, m)
     mesh = model_for(pid, m, s)
     if regrab or not m.get("markers"):
         m["markers"] = process.guess(mesh, s["kind"], s["wings"], s["tail"])
+        s.pop("skin", None)
     if "front" in P and s.get("kind") == "humanoid" and "skin" not in s:
         mk = m["markers"]
         s["skin"] = texproj.skin_colour(mesh, P["front"], mk.get("head_top", [0, 1, 0])[1], mk.get("neck", [0, 0.8, 0])[1],
-                                        log=lambda t: status(pid, log=t)) if s["yaw"] == s.get("yaw_auto") else [1.0, 0.85, 0.75]
+                                        log=lambda t: status(pid, log=t)) if (s["yaw"] == s.get("yaw_auto") and bool(s.get("mirror")) == bool(s.get("mirror_auto"))) else [1.0, 0.85, 0.75]
     from . import glb
     glb.write_glb(os.path.join(d, "norm.glb"), with_legs(pid, mesh, m, s, m["markers"]))
     m["stage"] = "markers"; m.pop("rigged", None); m["rev"] = m.get("rev", 0) + 1
@@ -280,6 +284,8 @@ class H(BaseHTTPRequestHandler):
             u = urllib.parse.urlparse(self.path); p = u.path
             if p == "/" or p == "/index.html":
                 return self.send(200, open(os.path.join(WEB, "index.html"), "rb").read(), "text/html; charset=utf-8")
+            if p in ("/icon.png", "/favicon.ico"):
+                return self.send(200, open(os.path.join(WEB, "icon.png"), "rb").read(), "image/png")
             if p.startswith("/vendor/") or p.startswith("/utils/"):
                 fp = os.path.normpath(os.path.join(WEB, p.lstrip("/")))
                 if fp.startswith(WEB) and os.path.isfile(fp):
@@ -376,15 +382,15 @@ class H(BaseHTTPRequestHandler):
                 m = load_meta(pid); s = settings_of(m)
                 if act == "settings":
                     regrab = False; reprep = False
-                    for k in ("kind", "wings", "tail", "skirt", "yaw", "up", "height", "paint", "newlegs"):
+                    for k in ("kind", "wings", "tail", "skirt", "yaw", "up", "height", "paint", "newlegs", "mirror"):
                         if k in j and j[k] != s.get(k):
                             if k in ("paint", "newlegs", "skirt"):
                                 reprep = True
                             else:
                                 regrab = True
                             s[k] = j[k]
-                    if "yaw" in j:      # the user turned the model by hand: trust it for painting too
-                        s["yaw_auto"] = j["yaw"]; s["yaw_conf"] = 9.0; s.pop("skin", None)
+                    if "yaw" in j or "mirror" in j:      # the user turned / flipped the model by hand: trust it for painting too
+                        s["yaw_auto"] = s["yaw"]; s["mirror_auto"] = bool(s.get("mirror")); s["yaw_conf"] = 9.0; s.pop("skin", None)
                     if "name" in j:
                         m["name"] = j["name"]
                     save_meta(pid, m)
@@ -430,21 +436,55 @@ def start_comfy():
     print("ComfyUI を起動しています(ログ: comfyui.log)...")
 
 
-def main():
+def _app_browser():
+    pf = [os.environ.get(k, "") for k in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA")]
+    cands = []
+    for base in pf:
+        if base:
+            cands += [os.path.join(base, "Microsoft", "Edge", "Application", "msedge.exe"),
+                      os.path.join(base, "Google", "Chrome", "Application", "chrome.exe")]
+    return next((c for c in cands if os.path.exists(c)), None)
+
+
+def main(window=False):
     os.makedirs(PROJ, exist_ok=True)
-    start_comfy()
     port = int(CFG["port"])
-    srv = ThreadingHTTPServer(("127.0.0.1", port), H)
     url = f"http://127.0.0.1:{port}/"
-    print("MonsterForge PC:", url, "(このウィンドウを閉じると終了します)")
-    threading.Timer(1.0, lambda: webbrowser.open(url)).start()
     try:
-        srv.serve_forever()
+        srv = ThreadingHTTPServer(("127.0.0.1", port), H)
+    except OSError:
+        srv = None          # already running: just open another window
+    if srv:
+        start_comfy()
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        print("MonsterForge PC:", url)
+    exe = _app_browser() if window else None
+    try:
+        if exe:
+            # a window of its own (no address bar / tabs); the app ends when it is closed
+            prof = os.path.join(ROOT, ".window")
+            w = subprocess.Popen([exe, f"--app={url}", f"--user-data-dir={prof}", "--window-size=1440,920",
+                                  "--no-first-run", "--no-default-browser-check", "--disable-features=Translate"])
+            w.wait()
+            # Edge may hand the window to a helper process: keep running while our profile is in use
+            lock = os.path.join(prof, "lockfile")
+            while os.path.exists(lock):
+                try:
+                    os.remove(lock)
+                    break
+                except OSError:
+                    time.sleep(2)
+        else:
+            threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+            print("(このウィンドウを閉じると終了します)")
+            while True:
+                time.sleep(3600)
     except KeyboardInterrupt:
         pass
     finally:
         if COMFY_PROC:
             COMFY_PROC.terminate()
+        os._exit(0)
 
 
 if __name__ == "__main__":

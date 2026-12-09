@@ -24,24 +24,24 @@ if ($free -lt 25) { Write-Host "!! 空き容量が足りない可能性があり
 
 # 1. ComfyUI portable
 if (-not (Test-Path (Join-Path $cu "ComfyUI\main.py"))) {
-    Write-Host "`n[1/3] ComfyUI (ポータブル版) を入れます" -ForegroundColor Cyan
+    Write-Host "`n[1/4] ComfyUI (ポータブル版) を入れます" -ForegroundColor Cyan
     Get-File "https://www.7-zip.org/a/7zr.exe" (Join-Path $tmp "7zr.exe")
     Get-File "https://github.com/Comfy-Org/ComfyUI/releases/latest/download/ComfyUI_windows_portable_nvidia.7z" (Join-Path $tmp "ComfyUI_windows_portable_nvidia.7z")
     Write-Host "  展開中(数分かかります)..."
     & (Join-Path $tmp "7zr.exe") x -y "-o$root" (Join-Path $tmp "ComfyUI_windows_portable_nvidia.7z") | Out-Null
     if (-not (Test-Path (Join-Path $cu "ComfyUI\main.py"))) { throw "ComfyUIの展開に失敗しました" }
 } else {
-    Write-Host "`n[1/3] ComfyUI は入っています" -ForegroundColor Cyan
+    Write-Host "`n[1/4] ComfyUI は入っています" -ForegroundColor Cyan
 }
 $py = Join-Path $cu "python_embeded\python.exe"
 
 # 2. python packages the rigger needs (normally already included)
-Write-Host "`n[2/3] 部品の確認" -ForegroundColor Cyan
+Write-Host "`n[2/4] 部品の確認" -ForegroundColor Cyan
 & $py -s -c "import numpy, scipy, PIL" 2>$null
 if ($LASTEXITCODE -ne 0) { & $py -s -m pip install numpy scipy pillow }
 
 # 3. models
-Write-Host "`n[3/3] AIモデルのダウンロード(合計 約15GB。途中で止まっても再実行で続きから)" -ForegroundColor Cyan
+Write-Host "`n[3/4] AIモデルのダウンロード(合計 約15GB。途中で止まっても再実行で続きから)" -ForegroundColor Cyan
 $hf = "https://huggingface.co/Comfy-Org"
 $models = @(
     @("vae", "trellis_2_texture_vae_bf16.safetensors", "$hf/Pixal3D/resolve/main/vae/trellis_2_texture_vae_bf16.safetensors"),
@@ -52,7 +52,7 @@ $models = @(
     @("diffusion_models", "pixal3d_int8_convrot.safetensors", "$hf/Pixal3D/resolve/main/diffusion_models/pixal3d_int8_convrot.safetensors"),
     @("diffusion_models", "pixal3d_multiview_int8_convrot.safetensors", "$hf/Pixal3D/resolve/main/diffusion_models/pixal3d_multiview_int8_convrot.safetensors")
 )
-$ans = Read-Host "TRELLIS.2 (1枚用のもう一つのAI, +4.9GB) も入れますか? [y/N]"
+$ans = if (Test-Path (Join-Path $cu "ComfyUI\models\diffusion_models\pixal3d_int8_convrot.safetensors")) { "n" } else { Read-Host "TRELLIS.2 (1枚用のもう一つのAI, +4.9GB) も入れますか? [y/N]" }
 if ($ans -match '^[yY]') {
     $models += ,@("diffusion_models", "trellis_2_int8_convrot.safetensors", "$hf/TRELLIS.2/resolve/main/diffusion_models/trellis_2_int8_convrot.safetensors")
 }
@@ -62,5 +62,21 @@ foreach ($m in $models) {
     Get-File $m[2] (Join-Path $dir $m[1])
 }
 
+# 4. MonsterForge.exe (small launcher compiled with the C# compiler that ships with Windows) + desktop shortcut
+Write-Host "`n[4/4] アプリ(MonsterForge.exe)を作成" -ForegroundColor Cyan
+$csc = Get-ChildItem "$env:WINDIR\Microsoft.NET\Framework64\v4*\csc.exe" -ErrorAction SilentlyContinue | Select-Object -Last 1
+$exe = Join-Path $root "MonsterForge.exe"
+if ($csc) {
+    & $csc.FullName /nologo /codepage:65001 /target:winexe /optimize "/out:$exe" "/win32icon:$(Join-Path $root 'app\icon.ico')" /r:System.Windows.Forms.dll (Join-Path $root "launcher.cs") | Out-Null
+}
+$target = if (Test-Path $exe) { $exe } else { Join-Path $cu "python_embeded\pythonw.exe" }
+$ws = New-Object -ComObject WScript.Shell
+$lnk = $ws.CreateShortcut((Join-Path ([Environment]::GetFolderPath("Desktop")) "MonsterForge PC.lnk"))
+$lnk.TargetPath = $target
+if ($target -notlike "*MonsterForge.exe") { $lnk.Arguments = "-s `"$(Join-Path $root 'monsterforge_pc.py')`" --window" }
+$lnk.WorkingDirectory = $root
+$lnk.IconLocation = (Join-Path $root "app\icon.ico")
+$lnk.Save()
+
 Remove-Item -Recurse -Force (Join-Path $tmp "ComfyUI_windows_portable_nvidia.7z") -ErrorAction SilentlyContinue
-Write-Host "`n完了! start.bat をダブルクリックすると起動します。" -ForegroundColor Green
+Write-Host "`n完了! デスクトップの「MonsterForge PC」(またはこのフォルダの MonsterForge.exe)で起動します。" -ForegroundColor Green

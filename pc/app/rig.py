@@ -156,7 +156,17 @@ def _P(x, y, z): return np.array([x, y, z], float)
 def guess_markers(P, F, kind, wings, tail):
     """first guess of every joint for a normalised mesh (feet at y=0, centred on x/z, facing +Z)"""
     pts = sample_surface(P, F, 200000)
-    V = Views(pts); H = V.H; M = {}
+    body = pts
+    if wings and kind in ("humanoid", "quadruped"):
+        # wings sit behind the body and would be taken for arms / the top of the head: leave them out
+        Ht = pts[:, 1].max()
+        col = pts[(np.abs(pts[:, 0]) < 0.08 * Ht) & (pts[:, 1] > 0.3 * Ht) & (pts[:, 1] < 0.7 * Ht)]
+        if len(col) > 100:
+            zc = np.median(col[:, 2])
+            cand = pts[pts[:, 2] > zc - 0.03 * Ht]
+            if len(cand) > 0.2 * len(pts):
+                body = cand
+    V = Views(body); H = V.H; M = {}
     xc = 0.0
     if kind == "humanoid":
         ny = V.n[1]
@@ -181,8 +191,15 @@ def guess_markers(P, F, kind, wings, tail):
             if filled and seen_two:
                 crotch = V.Y(j); break
         dress = crotch is None
+        # waist: the narrowest part of the trunk between the hips and the chest
+        wbest = None
+        for j in range(V.gy(0.4 * neck_y), V.gy(0.88 * neck_y)):
+            r = V.center_run(j)
+            if r is not None and (wbest is None or r[1] - r[0] < wbest[0]):
+                wbest = (r[1] - r[0], V.Y(j))
+        waist_y = wbest[1] if wbest else 0.6 * neck_y
         if dress:
-            crotch = 0.45 * neck_y
+            crotch = min(0.45 * neck_y, waist_y - 0.12 * H) if waist_y > 0.5 * neck_y else 0.45 * neck_y
         hips_y = crotch + 0.06 * H
         waist = V.center_run(V.gy((hips_y + neck_y) / 2))
         half = (waist[1] - waist[0]) * V.cs / 2 if waist else 0.12 * H
@@ -190,11 +207,12 @@ def guess_markers(P, F, kind, wings, tail):
         sh_x = min(max(half * 1.25, 0.07 * H), 0.2 * H)
         # arm tips: lateral extremes between the hips and the neck
         bz = V.midz(0.0, (crotch + neck_y) / 2)
-        arm_pts = pts[(pts[:, 1] > crotch - 0.15 * H) & (pts[:, 1] < neck_y) & (pts[:, 2] > bz - 0.06 * H)]
+        arm_lo = (waist_y - 0.12 * H) if dress else (crotch - 0.15 * H)
+        arm_pts = body[(body[:, 1] > arm_lo) & (body[:, 1] < neck_y) & (body[:, 2] > bz - 0.06 * H)]
         if len(arm_pts) < 20:
             arm_pts = pts
         for side, sgn in (("L", 1), ("R", -1)):
-            k = np.argmax(arm_pts[:, 0] * sgn - (0.45 * (arm_pts[:, 1] - crotch) if wings else 0))
+            k = np.argmax(arm_pts[:, 0] * sgn)
             hx, hy = arm_pts[k, 0], arm_pts[k, 1]
             if abs(hx) < sh_x * 1.25:            # arms hang beside the body
                 hx, hy = sgn * sh_x * 1.05, crotch - 0.02 * H
@@ -205,7 +223,7 @@ def guess_markers(P, F, kind, wings, tail):
             M["shoulder_" + side], M["elbow_" + side], M["wrist_" + side], M["hand_" + side] = shoulder, elbow, wrist, hand
             # legs
             if dress:
-                lx = sgn * half * 0.45
+                lx = sgn * min(half * 0.45, 0.06 * H)
             else:
                 r = [rr for rr in V.runs(V.gy(crotch * 0.5)) if (V.X((rr[0] + rr[1]) / 2) * sgn) > 0]
                 lx = V.X((r[0][0] + r[0][1]) / 2) if r else sgn * half * 0.45
@@ -298,9 +316,10 @@ def guess_markers(P, F, kind, wings, tail):
 
 
 def symmetrize(M):
+    """fill in a missing right-side joint from the left one (both sides are guessed separately when possible)"""
     out = dict(M)
     for k in list(M):
-        if k.endswith("_L"):
+        if k.endswith("_L") and mirror_name(k) not in M:
             p = np.array(M[k], float); out[mirror_name(k)] = [-p[0], p[1], p[2]]
     return out
 

@@ -4,3 +4,6 @@ _download/
 config.json
 comfyui.log
 __pycache__/
+.window/
+monsterforge.log
+MonsterForge.exe

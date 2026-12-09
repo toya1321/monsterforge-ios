@@ -183,12 +183,12 @@ def replace_hidden_legs(model, markers, skin_srgb, log=print):
     off = 0
     for p, c in zip(model.prims, cents):
         v = vis[off:off + len(c)]; off += len(c)
-        near = np.zeros(len(c), bool)
-        for s in ("L", "R"):
-            pts = [M["upleg_" + s], M["knee_" + s], M["ankle_" + s], M["toe_" + s]]
-            near |= _dist_to_polyline(c, pts) < 0.2 * L
-        kill = near & ~v & (c[:, 1] < hip_y - 0.03 * H)
+        # everything under the skirt that no picture can show: the guessed legs and the clutter inside the skirt
+        # (the skirt itself stays, its material is double-sided)
+        kill = ~v & (c[:, 1] < hip_y - 0.03 * H)
         if kill.any():
+            if p.material is not None:
+                model.materials[p.material]["doubleSided"] = True
             F = p.idx.reshape(-1, 3)[~kill]
             p.idx = F.reshape(-1).astype(np.uint32); removed += int(kill.sum())
     # 2. new legs
@@ -197,7 +197,9 @@ def replace_hidden_legs(model, markers, skin_srgb, log=print):
                                                                           "metallicFactor": 0.0, "roughnessFactor": 0.65}})
     mi = len(model.materials) - 1
     for s, side in (("L", 1), ("R", -1)):
-        V, N, F = build_leg(M["upleg_" + s] + [0, 0.02 * H, 0], M["knee_" + s], M["ankle_" + s], M["toe_" + s], side)
+        # start the thigh a little below the hip joint so it stays inside the skirt
+        top = M["upleg_" + s] + (M["knee_" + s] - M["upleg_" + s]) * 0.18
+        V, N, F = build_leg(top, M["knee_" + s], M["ankle_" + s], M["toe_" + s], side)
         pr = glb.Prim(); pr.pos = V; pr.nrm = N; pr.idx = F.reshape(-1).astype(np.uint32); pr.material = mi
         model.prims.append(pr)
     log(f"スカートの中の足を作り直しました(見えない部分 {removed} 面を削除、素足+指先まで)")

@@ -47,12 +47,17 @@ class Model:
 
     def transform(self, M3, t=np.zeros(3), scale=1.0):
         """p' = scale * (M3 @ p) + t (M3 a rotation)"""
+        flip = np.linalg.det(M3) < 0
         for p in self.prims:
             p.pos = (p.pos @ M3.T) * scale + t
             if p.nrm is not None:
                 p.nrm = p.nrm @ M3.T
             if p.tan is not None:
                 p.tan[:, :3] = p.tan[:, :3] @ M3.T
+                if flip:
+                    p.tan[:, 3] *= -1
+            if flip:
+                p.idx = p.idx.reshape(-1, 3)[:, ::-1].reshape(-1).copy()
 
 
 def _parse(data):

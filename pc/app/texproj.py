@@ -111,9 +111,21 @@ def _render(P, C, lo, cs, shape):
     sel = order[last]
     depth = np.full(h * w, -np.inf); depth[key[sel]] = z[sel]
     col = np.zeros((h * w, 3)); have = np.zeros(h * w, bool)
-    if C is not None:
-        col[key[sel]] = C[ok][sel]
     have[key[sel]] = True
+    if C is not None:
+        # a sparse pixel may only show a far surface through a gap: drop points well behind their neighbours
+        dz = ndimage.maximum_filter(np.where(np.isfinite(depth), depth, -1e9).reshape(h, w), size=5).reshape(-1)
+        span = (P[:, 2].max() - P[:, 2].min()) if len(P) else 1.0
+        good = z[sel] >= dz[key[sel]] - 0.06 * span
+        col[key[sel][good]] = C[ok][sel][good]
+        have = np.zeros(h * w, bool); have[key[sel][good]] = True
+        cimg = col.reshape(h, w, 3); himg = have.reshape(h, w)
+        # fill the holes left behind from the nearest kept pixel
+        if (~himg).any() and himg.any():
+            _, ind = ndimage.distance_transform_edt(~himg, return_indices=True)
+            near = np.hypot(*(np.indices(himg.shape) - ind)) < 3
+            cimg = np.where(near[..., None], cimg[ind[0], ind[1]], cimg); himg = himg | near
+        return depth.reshape(h, w), cimg, himg
     return depth.reshape(h, w), col.reshape(h, w, 3), have.reshape(h, w)
 
 
@@ -154,36 +166,93 @@ def _view_err(Q, C, rgb, mask):
         return 9.0, iou
     def blur(x):
         return np.stack([ndimage.gaussian_filter(x[..., c] * m, 2) / (ndimage.gaussian_filter(m.astype(float), 2) + 1e-6) for c in range(3)], -1)
-    a = blur(col)[m]; b = blur(rgb)[m]
+    A = blur(col); B = blur(rgb)
+    a = A[m]; b = B[m]
     raw = float(np.mean(np.abs(a - b)))
     an = (a - a.mean(0)) / (a.std(0) + 1e-3); bn = (b - b.mean(0)) / (b.std(0) + 1e-3)
     norm = float(np.mean(np.abs(an - bn)))
-    return (raw * 3 + norm * 0.5) * (1.6 - iou), iou
+    # the head decides front/back best (face vs back of the hair): extra weight on the top-centre of the drawing
+    ys, xs = np.nonzero(mask)
+    y0, y1 = ys.min(), ys.max(); cx = np.median(xs); wd = xs.max() - xs.min()
+    head = np.zeros_like(m)
+    head[y0:int(y0 + 0.3 * (y1 - y0)), max(0, int(cx - 0.18 * wd)):int(cx + 0.18 * wd)] = True
+    hm = head & m
+    hterm = float(np.mean(np.abs(A[hm] - B[hm]))) if hm.sum() > 50 else raw
+    # distinctive colours (a blue orb, an orange sash...) tell left from right: weight by saturation
+    def sat(X):
+        return X.max(-1) - X.min(-1)
+    sw = np.maximum(sat(A), sat(B))[m]
+    sterm = float(np.sum(np.abs(a - b).sum(1) * sw) / max(sw.sum(), 1e-6))
+    return (raw * 3 + norm * 0.5 + hterm * 4 + sterm * 3) * (1.6 - iou), iou
 
 
-def detect_yaw(model, pics, log=print):
-    """pics: {'front': path, 'back': path, 'side': path, 'side2': path}. returns yaw steps that make the model face +Z.
-    Every available picture votes (back = front + 180°, sides = ±90°), so a symmetric silhouette cannot fool it."""
-    P, N, C = sample_colours(model, 200000)
-    data = {k: picture(v, 384) for k, v in pics.items() if v}
-    tot = np.zeros(4)
-    detail = []
-    for k in range(4):
-        e_sum = 0.0; parts = []
-        for name, (rgb, mask) in data.items():
-            if name == "front":
-                Q, _ = _yaw(P, k); e, iou = _view_err(Q, C, rgb, mask)
-            elif name == "back":
-                Q, _ = _yaw(P, k + 2); e, iou = _view_err(Q, C, rgb, mask)
-            else:   # side pictures: either side may be shown
-                e = min(_view_err(_yaw(P, k + d)[0], C, rgb, mask)[0] for d in (1, 3)); iou = 0
-            w = 1.0 if name in ("front", "back") else 0.5
-            e_sum += w * e; parts.append(f"{name}:{e:.2f}")
-        tot[k] = e_sum; detail.append(parts)
-    order = np.argsort(tot); k = int(order[0])
-    conf = float(tot[order[1]] / max(tot[order[0]], 1e-9))
-    log("向きの判定: " + ", ".join(f"{90 * i}°={tot[i]:.2f}" for i in range(4)) + f" → {90 * k}° (確信度 {conf:.2f})")
-    return k, conf
+def detect_yaw(model, pics, log=print, side_facing=None):
+    """pics: {'front': path, 'back': path, 'side': path, 'side2': path}.
+    returns (yaw steps, mirrored?, confidence) that make the model face +Z and match the drawing.
+    Every available picture votes (back = front + 180°, sides = ±90°) and mirrored versions are tried too."""
+    P, N, C = sample_colours(model, 500000)
+    data = {k: picture(v, 256) for k, v in pics.items() if v}
+    res = []
+    for mir in (False, True):
+        for k in range(4):
+            e_sum = 0.0
+            for name, (rgb, mask) in data.items():
+                def view(extra):
+                    Q, _ = _yaw(P, k + extra)
+                    if mir:     # mirror after turning, like load_normalised; for other views turn the mirrored model
+                        Q0, _ = _yaw(P, k); Q0 = Q0 * [-1, 1, 1]; Q, _ = _yaw(Q0, extra)
+                    return Q
+                if name == "front":
+                    e, _ = _view_err(view(0), C, rgb, mask)
+                elif name == "back":
+                    e, _ = _view_err(view(2), C, rgb, mask)
+                elif side_facing in ("right", "left"):
+                    # a picture facing right shows the creature's right side (= turn by +90°); side2 is the other one
+                    d = 1 if (side_facing == "right") == (name == "side") else 3
+                    e, _ = _view_err(view(d), C, rgb, mask)
+                else:
+                    e = min(_view_err(view(d), C, rgb, mask)[0] for d in (1, 3))
+                e_sum += (1.0 if (name in ("front", "back") or side_facing) else 0.5) * e
+            res.append((e_sum, k, mir))
+    # 1) which way it faces: best total per turn (either mirroring), compared with the next best turn
+    per_k = {k: min(r[0] for r in res if r[1] == k) for k in range(4)}
+    ks = sorted(per_k, key=per_k.get); k = ks[0]
+    conf_yaw = per_k[ks[1]] / max(per_k[k], 1e-9)
+    # 2) mirrored or not: every picture votes twice (silhouette overlap, distinctive colours) at a finer scale
+    votes = [0, 0]
+    for name, path in pics.items():
+        if not path:
+            continue
+        rgb, mask = picture(path, 512)
+        if name == "front":
+            ex = 0
+        elif name == "back":
+            ex = 2
+        elif side_facing in ("right", "left"):
+            ex = 1 if (side_facing == "right") == (name == "side") else 3
+        else:
+            continue
+        stats = []
+        for mir in (False, True):
+            Q, _ = _yaw(P, k)
+            if mir:
+                Q = Q * [-1, 1, 1]
+            Q, _ = _yaw(Q, ex)
+            lo, cs, iou = fit(Q, mask); _, col, have = _render(Q, C, lo, cs, mask.shape)
+            mm = have & mask
+            sw = np.maximum(col.max(-1) - col.min(-1), rgb.max(-1) - rgb.min(-1))[mm]
+            sd = float((np.abs(col - rgb)[mm].sum(1) * sw).sum() / max(sw.sum(), 1e-6))
+            stats.append((iou, sd))
+        if abs(stats[0][0] - stats[1][0]) > 0.002:
+            votes[int(stats[1][0] > stats[0][0])] += 1
+        if abs(stats[0][1] - stats[1][1]) > 0.002:
+            votes[int(stats[1][1] < stats[0][1])] += 1
+    mir = votes[1] > votes[0]
+    conf_mir = max(votes) / max(sum(votes), 1)
+    conf = float(conf_yaw) if conf_mir >= 0.7 else 1.0
+    log("向きの判定: " + ", ".join(f"{90 * kk}°={per_k[kk]:.2f}" for kk in range(4)) + f" → {90 * k}° (確信度 {conf_yaw:.2f})"
+        + f" / 左右反転 {'あり' if mir else 'なし'} (票 {votes[1]}:{votes[0]})")
+    return k, mir, conf
 
 
 def skin_colour(model, pic_path, head_y, neck_y, log=print):
@@ -289,8 +358,13 @@ def project_views(model, views, log=print):
         dsz = (rgb.shape[0] // 2 + 1, rgb.shape[1] // 2 + 1)
         depth, _, _ = _render(Q, None, lo, cs_full * 2, dsz)
         depth = ndimage.grey_dilation(np.where(np.isfinite(depth), depth, -1e9), size=5)
-        plans.append(dict(rgb=rgb, mask=ndimage.binary_erosion(mask, iterations=3), R=R, lo=lo, cs=cs_full, depth=depth, wt=wt))
-        log(f"{name}: {90 * k}° から投影 (一致度 {iou:.2f})")
+        # the generator never matches the drawing exactly (head a bit lower, orb a bit larger...):
+        # measure the local offset between the model's own colours and the picture and follow it
+        _, col_s, have_s = _render(Q, Csamp, lo, cs, mask_s.shape)
+        fdx, fdy = flow(col_s, have_s, rgb_s, mask_s)
+        plans.append(dict(rgb=rgb, mask=ndimage.binary_erosion(mask, iterations=3), R=R, lo=lo, cs=cs_full, depth=depth, wt=wt,
+                          fdx=fdx, fdy=fdy, fs=mask_s.shape[0] / rgb.shape[0]))
+        log(f"{name}: {90 * k}° から投影 (一致度 {iou:.2f}, ずれ補正 平均 {np.hypot(fdx, fdy)[mask_s].mean() / (mask_s.shape[0] / 100):.1f}%)")
     if not plans:
         return 0
     H = Psamp[:, 1].max() - Psamp[:, 1].min(); eps = 0.012 * H
@@ -317,22 +391,111 @@ def project_views(model, views, log=print):
         for pl in plans:
             pos = pos0 @ pl["R"].T; nrm = nrm0 @ pl["R"].T; rgb = pl["rgb"]
             px = (pos[:, 0] - pl["lo"][0]) / pl["cs"]; py = (pl["lo"][1] - pos[:, 1]) / pl["cs"]
+            ii0 = np.clip(px.astype(int), 0, rgb.shape[1] - 1); jj0 = np.clip(py.astype(int), 0, rgb.shape[0] - 1)
+            dz = pl["depth"][np.clip(jj0 // 2, 0, pl["depth"].shape[0] - 1), np.clip(ii0 // 2, 0, pl["depth"].shape[1] - 1)]
+            occl = pos[:, 2] >= dz - eps
+            fs = pl["fs"]
+            cx_, cy_ = px * fs, py * fs
+            px = px + ndimage.map_coordinates(pl["fdx"], [cy_, cx_], order=1, mode="nearest") / fs
+            py = py + ndimage.map_coordinates(pl["fdy"], [cy_, cx_], order=1, mode="nearest") / fs
             inb = (px >= 0) & (py >= 0) & (px < rgb.shape[1] - 1) & (py < rgb.shape[0] - 1)
             ii = np.clip(px.astype(int), 0, rgb.shape[1] - 1); jj = np.clip(py.astype(int), 0, rgb.shape[0] - 1)
-            dz = pl["depth"][np.clip(jj // 2, 0, pl["depth"].shape[0] - 1), np.clip(ii // 2, 0, pl["depth"].shape[1] - 1)]
-            vis = inb & (pos[:, 2] >= dz - eps) & pl["mask"][jj, ii]
-            w = np.clip((nrm[:, 2] - 0.25) / 0.45, 0, 1) ** 1.5 * vis * pl["wt"]
+            vis = inb & occl & pl["mask"][jj, ii]
+            nz = np.clip(nrm[:, 2], 0, 1)
             fx = np.clip(px - 0.5, 0, rgb.shape[1] - 1.001); fy = np.clip(py - 0.5, 0, rgb.shape[0] - 1.001)
             x0 = fx.astype(int); y0 = fy.astype(int); ax = (fx - x0)[:, None]; ay = (fy - y0)[:, None]
             pc = (rgb[y0, x0] * (1 - ax) * (1 - ay) + rgb[y0, x0 + 1] * ax * (1 - ay) + rgb[y0 + 1, x0] * (1 - ax) * ay +
                   rgb[y0 + 1, x0 + 1] * ax * ay)
-            acc += pc * w[:, None]; wsum += w; wmax = np.maximum(wmax, w)
+            # the picture and the model disagree where something covers something else differently
+            # (an orb in front of a wing...): skip clearly different materials, keep same-hue recolours (red -> pink hair)
+            old = T[ty, txx]
+            def hs(X):
+                mx = X.max(1); mn = X.min(1); sat = (mx - mn) / (mx + 1e-6)
+                r, g, b = X[:, 0], X[:, 1], X[:, 2]
+                hue = np.arctan2(np.sqrt(3) * (g - b), 2 * r - g - b)
+                return hue, sat
+            h1, s1 = hs(pc); h2, s2 = hs(old)
+            dh = np.abs(np.angle(np.exp(1j * (h1 - h2))))
+            clash = ((s1 > 0.2) & (s2 > 0.2) & (dh > np.radians(55))) | ((s1 > 0.45) & (s2 < 0.12)) | ((s2 > 0.45) & (s1 < 0.12))
+            # nearly winner-takes-all between pictures, so a side picture never adds a second eye to the face
+            w = (nz ** 8) * vis * pl["wt"] * np.where(clash, 0.0, 1.0)
+            facing = np.clip((nz - 0.25) / 0.35, 0, 1) * vis * np.where(clash, 0.0, 1.0)
+            acc += pc * w[:, None]; wsum += w; wmax = np.maximum(wmax, facing)
         A = np.zeros((th, tw, 3)); Ws = np.zeros((th, tw)); Wm = np.zeros((th, tw)); cnt = np.zeros((th, tw))
         np.add.at(A, (ty, txx), acc); np.add.at(Ws, (ty, txx), wsum); np.add.at(Wm, (ty, txx), np.minimum(wmax, 1)); np.add.at(cnt, (ty, txx), 1)
         newc = np.where(Ws[..., None] > 1e-6, A / np.maximum(Ws, 1e-9)[..., None], T)
         Wb = np.where(cnt > 0, Wm / np.maximum(cnt, 1), 0)[..., None]
         T2 = T * (1 - Wb) + newc * Wb
+        # parts no picture shows (inner hair strands, under the arms...) get the same colour correction as
+        # the painted texels of the same AI colour (the generator's red hair -> the drawing's pink hair)
+        good = (Wb[..., 0] > 0.85) & (cnt > 0)
+        if good.sum() > 500:
+            from scipy.spatial import cKDTree
+            src = T[good]; dst = newc[good]
+            rng = np.random.default_rng(0)
+            pick = rng.choice(len(src), size=min(60000, len(src)), replace=False)
+            tree = cKDTree(src[pick]); delta = (dst - src)[pick]
+            todo = (Wb[..., 0] < 0.85)
+            q = T[todo]
+            dist, idx = tree.query(q, k=12)
+            wgt = np.exp(-dist / 0.06)
+            dlt = (delta[idx] * wgt[..., None]).sum(1) / (wgt.sum(1, keepdims=True) + 1e-9)
+            close = np.clip(1.5 - dist.mean(1) / 0.08, 0, 1)[:, None]
+            T2[todo] = np.clip(T2[todo] + (1 - Wb[todo]) * dlt * close, 0, 1)
         b = io.BytesIO(); Image.fromarray((np.clip(T2, 0, 1) * 255 + 0.5).astype(np.uint8)).save(b, "PNG")
         model.image_bytes[s] = b.getvalue(); model.images[s]["mimeType"] = "image/png"
         log(f"テクスチャ {tw}x{th} に元の絵を焼き込み ({int((Wb[..., 0] > 0.5).sum())} 画素)")
     return len(plans)
+
+
+# ---------------------------------------------------------------- non-rigid alignment
+def _gray(x):
+    return x[..., 0] * 0.3 + x[..., 1] * 0.55 + x[..., 2] * 0.15
+
+
+def _warp(img, dx, dy):
+    h, w = img.shape
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
+    return ndimage.map_coordinates(img, [yy + dy, xx + dx], order=1, mode="nearest")
+
+
+def flow(A, ma, B, mb, levels=(4, 2, 1), radius=(8, 4, 3), win=(9, 11, 13), log=None):
+    """dense displacement (dx, dy) so that picture B at (x+dx, y+dy) shows what render A shows at (x, y).
+    coarse-to-fine; each level warps B by the current field and tests every small shift with windowed
+    zero-mean normalised cross-correlation (insensitive to the render's colours being off), then
+    smooths the winning shifts weighted by how sure they are."""
+    h, w = A.shape[:2]
+    dx = np.zeros((h, w)); dy = np.zeros((h, w))
+    ga = ndimage.gaussian_filter(_gray(A), 1.0); gb = ndimage.gaussian_filter(_gray(B), 1.0)
+    for f, r, wn in zip(levels, radius, win):
+        hs, ws = h // f, w // f
+        a = ndimage.zoom(ga, (hs / h, ws / w), order=1)
+        m = ndimage.zoom(ma.astype(float), (hs / h, ws / w), order=1) > 0.5
+        b_full = _warp(gb, dx, dy)
+        b = ndimage.zoom(b_full, (hs / h, ws / w), order=1)
+        U = lambda x: ndimage.uniform_filter(x, wn)
+        ma_ = U(a); va = U(a * a) - ma_ ** 2
+        best = np.full((hs, ws), -2.0); bx = np.zeros((hs, ws)); by = np.zeros((hs, ws))
+        for oy in range(-r, r + 1):
+            for ox in range(-r, r + 1):
+                bs = ndimage.shift(b, (-oy, -ox), order=0, mode="nearest")
+                mb_ = U(bs); vb = U(bs * bs) - mb_ ** 2
+                cov = U(a * bs) - ma_ * mb_
+                ncc = cov / np.sqrt(np.maximum(va * vb, 1e-8))
+                upd = ncc > best
+                best[upd] = ncc[upd]; bx[upd] = ox; by[upd] = oy
+        tex = np.sqrt(np.maximum(va, 0)) > 0.02           # flat areas say nothing
+        conf = np.clip(best, 0, 1) ** 2 * m * tex
+        sig = max(2.0, 6.0 / f * 2)
+        den = ndimage.gaussian_filter(conf, sig) + 1e-6
+        sx = ndimage.gaussian_filter(bx * conf, sig) / den
+        sy = ndimage.gaussian_filter(by * conf, sig) / den
+        # fill unsure regions from far away (very smooth), then add to the field at full resolution
+        den2 = ndimage.gaussian_filter(conf, sig * 4) + 1e-6
+        sx = np.where(den > 0.05, sx, ndimage.gaussian_filter(bx * conf, sig * 4) / den2)
+        sy = np.where(den > 0.05, sy, ndimage.gaussian_filter(by * conf, sig * 4) / den2)
+        dx = dx + ndimage.zoom(sx, (h / hs, w / ws), order=1)[:h, :w] * f
+        dy = dy + ndimage.zoom(sy, (h / hs, w / ws), order=1)[:h, :w] * f
+    if log:
+        log(f"絵とのずれ補正: 平均 {np.hypot(dx, dy)[ma].mean():.1f} 画素")
+    return dx, dy
