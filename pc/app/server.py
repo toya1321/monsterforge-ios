@@ -89,7 +89,10 @@ VIEWS = (("front.png", (0,), 1.0), ("back.png", (2,), 0.9), ("side.png", (1, 3),
 
 def pics(pid):
     d = pdir(pid)
-    return {k: os.path.join(d, k + ".png") for k in ("front", "back", "side", "side2") if os.path.exists(os.path.join(d, k + ".png"))}
+    out = {k: os.path.join(d, k + ".png") for k in ("front", "back", "side", "side2") if os.path.exists(os.path.join(d, k + ".png"))}
+    if "side" in out and "side2" in out and looks_mirrored(out["side"], out["side2"]):
+        out.pop("side2")          # a flipped copy of the other side would paint props onto the wrong hand
+    return out
 
 
 def model_for(pid, m, s):
@@ -98,7 +101,8 @@ def model_for(pid, m, s):
     turn can never paint the front picture onto the back."""
     d = pdir(pid)
     mesh = process.load_normalised(os.path.join(d, "raw.glb"), s["yaw"], s["up"], s["height"], s.get("mirror", False))
-    views = [(os.path.join(d, f), c, w) for f, c, w in VIEWS if os.path.exists(os.path.join(d, f))]
+    P = pics(pid)
+    views = [(os.path.join(d, f), c, w) for f, c, w in VIEWS if f[:-4] in P]
     if not s.get("paint", True) or not views or "yaw_auto" not in s or s.get("yaw_conf", 0) < 1.08:
         return mesh
     cdir = os.path.join(d, f"paint3_{s['yaw_auto']}_{int(bool(s.get('mirror_auto')))}_{s['up'].replace('-', 'n')}")
@@ -188,20 +192,21 @@ def generate(pid):
             def mirrored(path, tag):
                 im = ImageOps.mirror(Image.open(path)); b = io.BytesIO(); im.save(b, "PNG")
                 return COMFY.upload(b.getvalue(), f"mf_{pid}_{tag}_mirror.png")
+            if "side" in names and "side2" in names and looks_mirrored(views["side"], views["side2"]):
+                status(pid, log="「反対の横」は「横」を左右反転しただけの絵のようなので使いません(持ち物が両手に生えるのを防ぐため)")
+                names.pop("side2")
             if "side" in names or "back" in names or "side2" in names:
-                # Pixal3D multi-view slots: left = creature facing right, right = creature facing left
+                # Pixal3D multi-view slots: left = creature facing right, right = creature facing left.
+                # Only real drawings are used: a mirrored copy of one side would put a one-handed prop in both hands.
                 facing_right = g.get("side_facing", "right") == "right"
                 v = {"front": names["front"]}
                 if "back" in names:
                     v["back"] = names["back"]
                 a = names.get("side"); b = names.get("side2")
                 if a:
-                    if facing_right:
-                        v["left"] = a; v["right"] = b or mirrored(views["side"], "side")
-                    else:
-                        v["right"] = a; v["left"] = b or mirrored(views["side"], "side")
-                elif b:
-                    v["left" if not facing_right else "right"] = b
+                    v["left" if facing_right else "right"] = a
+                if b:
+                    v["right" if facing_right else "left"] = b
                 api = COMFY.graph_multi(v, g["faces"], g["texres"], g.get("seed"))
                 status(pid, log=f"多視点モード({', '.join(sorted(v))})")
             else:
@@ -218,6 +223,14 @@ def generate(pid):
             data = COMFY.run(api, on_status=lambda t: status(pid, msg="3Dモデル " + t))
             with open(os.path.join(d, "raw.glb"), "wb") as f:
                 f.write(data)
+            # a new model: forget the old orientation, painting and skin colour
+            m = load_meta(pid); s = settings_of(m)
+            for k in ("orient_v", "yaw_auto", "mirror_auto", "yaw_conf", "skin"):
+                s.pop(k, None)
+            s["yaw"] = 0; s["mirror"] = False; m.pop("markers", None); save_meta(pid, m)
+            for f in os.listdir(d):
+                if f.startswith("paint"):
+                    shutil.rmtree(os.path.join(d, f), ignore_errors=True)
             status(pid, log=f"3Dモデル完成 ({len(data) // 1024} KB, {int(time.time() - t0)} 秒)")
         prepare(pid)
     except Exception as e:
@@ -226,6 +239,19 @@ def generate(pid):
         if "out of memory" in msg.lower() or "allocation" in msg.lower():
             msg += "\n→ VRAM不足です。詳細設定でテクスチャを1024、ポリゴン数を5万〜10万にして再実行するか、config.json の comfy_args に --lowvram を入れてください"
         status(pid, "error", "失敗しました", log=f"エラー: {msg}", error=msg)
+
+
+def looks_mirrored(pa, pb):
+    """is picture b just picture a flipped left-right?"""
+    from PIL import Image, ImageOps
+    import numpy as np
+    def prep(im):
+        im = im.convert("RGBA"); bb = im.getchannel("A").getbbox() if im.getchannel("A").getextrema()[0] < 128 else None
+        if bb:
+            im = im.crop(bb)
+        return np.asarray(im.convert("RGB").resize((96, 128))).astype(float) / 255
+    A = prep(ImageOps.mirror(Image.open(pa))); B = prep(Image.open(pb))
+    return float(np.abs(A - B).mean()) < 0.06
 
 
 def run_bg(pid, fn, *a):

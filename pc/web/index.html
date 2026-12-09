@@ -70,7 +70,7 @@ a.dl{display:block;text-align:center;text-decoration:none}
   <div class="card" id="newcard">
     <h2><span class="n">1</span>画像から3Dモデルを作る</h2>
     <div class="slots" id="slots"></div>
-    <div class="hint">正面は必須。横・背面があると後ろ側まで正確になります(多視点モード)。背景はあってもOK(自動で切り抜き)。</div>
+    <div class="hint">正面は必須。横・背面があると後ろ側まで正確になります(多視点モード)。背景はあってもOK(自動で切り抜き)。<br>「反対の横」は実際に反対側から描いた絵だけ入れてください(横の絵を反転しただけのものは自動で使いません)。</div>
     <label class="row"><span>横画像の向き</span>
       <select id="facing"><option value="right">右を向いている</option><option value="left">左を向いている</option></select></label>
     <label class="row"><span>名前</span><input type="text" id="name" value="monster" style="width:180px"></label>
@@ -112,7 +112,7 @@ a.dl{display:block;text-align:center;text-decoration:none}
       <div class="hint">モデルの<b>顔が正面(青い矢印)</b>を向くように回してください。<br>
         3D画面の点(関節)をドラッグして体に合わせます。正面・横から見ると合わせやすいです。</div>
       <div class="checks"><label><input type="checkbox" id="paint2" checked>元の絵の色を焼き込む</label><label><input type="checkbox" id="sym" checked>左右対称に動かす</label><label><input type="checkbox" id="xray" checked>透かして表示</label></div>
-      <div class="btns"><button id="autobtn">関節を自動配置しなおす</button></div>
+      <div class="btns"><button id="autobtn">関節を自動配置しなおす</button><button id="regenbtn">3Dモデルを作り直す</button></div>
       <button class="main" id="rigbtn">ボーンとモーションを作成</button>
     </div>
     <div class="card hidden" id="donecard">
@@ -294,6 +294,7 @@ const UPS=['y','z','-z','-y'];$('upfix').onclick=()=>setSetting({up:UPS[(UPS.ind
 $('autobtn').onclick=async()=>{await post(`/api/project/${cur}/autoplace`);shown=null};
 $('rigbtn').onclick=async()=>{editMode=false;await post(`/api/project/${cur}/rig`,{markers});shown=null;tick()};
 $('editbtn').onclick=()=>{editMode=true;shown=null;tick()};
+$('regenbtn').onclick=async()=>{if(!confirm('同じ絵からAIで3Dモデルを作り直します(数分)。よろしいですか?'))return;await post(`/api/project/${cur}/regenerate`);shown=null;tick()};
 $('retrybtn').onclick=async()=>{await post(`/api/project/${cur}/regenerate`);tick()};
 $('delbtn').onclick=async()=>{if(!confirm('この作品を削除しますか?'))return;await post(`/api/project/${cur}/delete`);await refreshList();openProject('')};
 refreshStatus();refreshList();

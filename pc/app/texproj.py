@@ -247,9 +247,13 @@ def detect_yaw(model, pics, log=print, side_facing=None):
             votes[int(stats[1][0] > stats[0][0])] += 1
         if abs(stats[0][1] - stats[1][1]) > 0.002:
             votes[int(stats[1][1] < stats[0][1])] += 1
-    mir = votes[1] > votes[0]
-    conf_mir = max(votes) / max(sum(votes), 1)
-    conf = float(conf_yaw) if conf_mir >= 0.7 else 1.0
+    if votes[0] == votes[1]:          # tie: fall back to the overall score
+        mir = min((r for r in res if r[1] == k), key=lambda r: r[0])[2]
+    else:
+        mir = votes[1] > votes[0]
+    # an unsure mirror only matters for lopsided models, and then the local alignment and the clash test
+    # keep the painting safe, so only the facing direction has to be sure
+    conf = float(conf_yaw)
     log("向きの判定: " + ", ".join(f"{90 * kk}°={per_k[kk]:.2f}" for kk in range(4)) + f" → {90 * k}° (確信度 {conf_yaw:.2f})"
         + f" / 左右反転 {'あり' if mir else 'なし'} (票 {votes[1]}:{votes[0]})")
     return k, mir, conf
