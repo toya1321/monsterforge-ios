@@ -144,7 +144,11 @@ class Comfy:
         return self._api(g)
 
     def graph_multi(self, views, faces=150000, texres=2048, seed=None):
-        """views: {'front','left','back','right'} -> uploaded image names. left = the side where the creature faces right."""
+        """views: {'front','left','back','right'} -> uploaded names of pictures that are ALREADY framed together
+        (frame_views: same scale and the same body axis in every view, black background).
+        Slot convention of Pixal3DMultiViewConditioning (ComfyUI nodes_trellis2.py, Z-up orbit rig):
+        'left' = camera on the creature's left (it faces LEFT in the picture), 'right' = it faces RIGHT.
+        The views must not be cropped one by one: the node needs the same scale in every view."""
         L = lambda n, s=0: [str(n), s]
         g = self._shared(L(324, 0), L(324, 1), L(319), faces, texres, seed)
         g["319"] = ("UNETLoader", dict(unet_name="pixal3d_multiview_int8_convrot.safetensors", weight_dtype="default"))
@@ -153,13 +157,34 @@ class Comfy:
         for v in ("front", "left", "back", "right"):
             if not views.get(v):
                 continue
-            ld, rb, cm = str(nid), str(nid + 1), str(nid + 2); nid += 3
-            g[ld] = ("LoadImage", dict(image=views[v]))
-            g[rb] = ("RemoveBackground", dict(bg_removal_model=L(193), image=L(ld)))
-            g[cm] = ("ImageCropToMask", dict(background="#000000", grow_mask=0, height=1024, images=L(ld), masks=L(rb), pad_factor=1.1, width=1024))
-            cond[v] = L(cm)
+            g[str(nid)] = ("LoadImage", dict(image=views[v]))
+            cond[v] = L(nid); nid += 1
         g["324"] = ("Pixal3DMultiViewConditioning", cond)
         return self._api(g)
+
+    def remove_background(self, png_bytes, name, on_status=print):
+        """BiRefNet foreground mask for a picture without transparency -> PNG (white = creature)"""
+        up = self.upload(png_bytes, name)
+        api = {"1": {"class_type": "LoadImage", "inputs": {"image": up}},
+               "2": {"class_type": "LoadBackgroundRemovalModel", "inputs": {"bg_removal_name": "birefnet.safetensors"}},
+               "3": {"class_type": "RemoveBackground", "inputs": {"bg_removal_model": ["2", 0], "image": ["1", 0]}},
+               "4": {"class_type": "MaskToImage", "inputs": {"mask": ["3", 0]}},
+               "5": {"class_type": "SaveImage", "inputs": {"images": ["4", 0], "filename_prefix": "mf_mask"}}}
+        r = json.loads(self._req("/prompt", json.dumps({"prompt": api, "client_id": uuid.uuid4().hex}).encode()))
+        pid = r["prompt_id"]; t0 = time.time()
+        while time.time() - t0 < 600:
+            time.sleep(1)
+            h = json.loads(self._req(f"/history/{pid}"))
+            if pid not in h:
+                continue
+            st = h[pid].get("status", {})
+            if st.get("status_str") == "error":
+                raise ComfyError("背景の切り抜きに失敗しました")
+            for out in h[pid].get("outputs", {}).values():
+                for it in out.get("images", []):
+                    qs = urllib.parse.urlencode({"filename": it["filename"], "subfolder": it.get("subfolder", ""), "type": it.get("type", "output")})
+                    return self._req("/view?" + qs, timeout=120)
+        raise ComfyError("背景の切り抜きが時間切れ")
 
     # ------------------------------------------------------------ run
     def run(self, api, on_status=print, timeout=3600):

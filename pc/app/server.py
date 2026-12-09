@@ -196,17 +196,33 @@ def generate(pid):
                 status(pid, log="「反対の横」は「横」を左右反転しただけの絵のようなので使いません(持ち物が両手に生えるのを防ぐため)")
                 names.pop("side2")
             if "side" in names or "back" in names or "side2" in names:
-                # Pixal3D multi-view slots: left = creature facing right, right = creature facing left.
-                # Only real drawings are used: a mirrored copy of one side would put a one-handed prop in both hands.
+                # Pixal3D multi-view slots (ComfyUI nodes_trellis2.py): 'left' = the creature faces LEFT in the
+                # picture, 'right' = it faces RIGHT. Only real drawings are used, never a mirrored copy.
                 facing_right = g.get("side_facing", "right") == "right"
-                v = {"front": names["front"]}
+                use = {"front": "front"}
                 if "back" in names:
-                    v["back"] = names["back"]
-                a = names.get("side"); b = names.get("side2")
-                if a:
-                    v["left" if facing_right else "right"] = a
-                if b:
-                    v["right" if facing_right else "left"] = b
+                    use["back"] = "back"
+                if "side" in names:
+                    use["right" if facing_right else "left"] = "side"
+                if "side2" in names:
+                    use["left" if facing_right else "right"] = "side2"
+                # masks: the picture's own transparency, otherwise BiRefNet through ComfyUI
+                from PIL import Image
+                import numpy as np
+                masks = {}
+                for slot, k in use.items():
+                    al = np.asarray(Image.open(views[k]).convert("RGBA"))[..., 3]
+                    if al.min() < 128:
+                        masks[slot] = al > 127
+                    else:
+                        status(pid, msg=f"{k} の背景を切り抜き中")
+                        mk = COMFY.remove_background(open(views[k], "rb").read(), f"mf_{pid}_{k}_src.png")
+                        mm = np.asarray(Image.open(io.BytesIO(mk)).convert("L").resize(Image.open(views[k]).size)) > 127
+                        masks[slot] = mm
+                framed = frame_views({slot: views[k] for slot, k in use.items()}, masks)
+                for slot, data in framed.items():
+                    open(os.path.join(d, f"framed_{slot}.png"), "wb").write(data)
+                v = {slot: COMFY.upload(data, f"mf_{pid}_{slot}_framed.png") for slot, data in framed.items()}
                 api = COMFY.graph_multi(v, g["faces"], g["texres"], g.get("seed"))
                 status(pid, log=f"多視点モード({', '.join(sorted(v))})")
             else:
@@ -239,6 +255,42 @@ def generate(pid):
         if "out of memory" in msg.lower() or "allocation" in msg.lower():
             msg += "\n→ VRAM不足です。詳細設定でテクスチャを1024、ポリゴン数を5万〜10万にして再実行するか、config.json の comfy_args に --lowvram を入れてください"
         status(pid, "error", "失敗しました", log=f"エラー: {msg}", error=msg)
+
+
+def frame_views(paths, masks):
+    """Put every view in one shared 1024x1024 frame, the way Pixal3D's multi-view rig expects:
+    the creature has the SAME height in every picture, the body axis (centre of the lowest quarter: feet/skirt)
+    is in the middle, and the widest view fills 1/1.1 of the frame. Black background.
+    paths/masks: {view: path} / {view: bool array or None}"""
+    from PIL import Image
+    import numpy as np
+    info = {}
+    for k, p in paths.items():
+        im = Image.open(p).convert("RGBA"); a = np.asarray(im).astype(np.float32) / 255
+        m = masks.get(k)
+        if m is None:
+            m = a[..., 3] > 0.5
+        ys, xs = np.nonzero(m)
+        y0, y1 = ys.min(), ys.max() + 1
+        low = m[y1 - max(1, (y1 - y0) // 4):y1]
+        lx = np.nonzero(low.any(0))[0]
+        cx = (lx.min() + lx.max() + 1) / 2 if len(lx) else (xs.min() + xs.max() + 1) / 2
+        hw = max(cx - xs.min(), xs.max() + 1 - cx)
+        info[k] = dict(a=a, m=m, y0=y0, y1=y1, cx=cx, hw=hw, h=y1 - y0)
+    span = max(max(1.0, 2 * v["hw"] / v["h"]) for v in info.values())     # widest view, in heights
+    Hn = 1024 / 1.1 / span                                               # creature height in the frame
+    out = {}
+    for k, v in info.items():
+        s = Hn / v["h"]
+        rgb = v["a"][..., :3] * v["m"][..., None]
+        im = Image.fromarray((rgb * 255).astype(np.uint8))
+        W, H = im.size
+        im = im.resize((max(1, round(W * s)), max(1, round(H * s))), Image.LANCZOS)
+        canvas = Image.new("RGB", (1024, 1024), (0, 0, 0))
+        ox = round(512 - v["cx"] * s); oy = round(512 - (v["y0"] + v["y1"]) / 2 * s)
+        canvas.paste(im, (ox, oy))
+        b = io.BytesIO(); canvas.save(b, "PNG"); out[k] = b.getvalue()
+    return out
 
 
 def looks_mirrored(pa, pb):
