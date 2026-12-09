@@ -249,9 +249,10 @@ def looks_mirrored(pa, pb):
         im = im.convert("RGBA"); bb = im.getchannel("A").getbbox() if im.getchannel("A").getextrema()[0] < 128 else None
         if bb:
             im = im.crop(bb)
-        return np.asarray(im.convert("RGB").resize((96, 128))).astype(float) / 255
+        return np.asarray(im.convert("RGB").resize((192, 256))).astype(float) / 255
     A = prep(ImageOps.mirror(Image.open(pa))); B = prep(Image.open(pb))
-    return float(np.abs(A - B).mean()) < 0.06
+    # a real flipped copy differs only by resampling (~0.01); a genuine drawing of the other side differs far more
+    return float(np.abs(A - B).mean()) < 0.025
 
 
 def run_bg(pid, fn, *a):
