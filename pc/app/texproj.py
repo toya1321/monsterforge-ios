@@ -619,3 +619,184 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
     log(f"顔を高精細化しました({n} 面、元の絵 {int(x1 - x0)}x{int(y1 - y0)} 画素 → テクスチャ {side}x{side}"
         f"{'、AI拡大あり' if hi is not None else ''})")
     return True
+
+
+# ---------------------------------------------------------------- anime / toon look
+def _srgb2lab(c):
+    c = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    M = np.array([[0.4124, 0.3576, 0.1805], [0.2126, 0.7152, 0.0722], [0.0193, 0.1192, 0.9505]])
+    xyz = c @ M.T / np.array([0.9505, 1.0, 1.089])
+    f = np.where(xyz > 0.008856, np.cbrt(xyz), 7.787 * xyz + 16 / 116)
+    return np.stack([116 * f[..., 1] - 16, 500 * (f[..., 0] - f[..., 1]), 200 * (f[..., 1] - f[..., 2])], -1)
+
+
+def _lab2srgb(lab):
+    fy = (lab[..., 0] + 16) / 116; fx = fy + lab[..., 1] / 500; fz = fy - lab[..., 2] / 200
+    f = np.stack([fx, fy, fz], -1)
+    xyz = np.where(f ** 3 > 0.008856, f ** 3, (f - 16 / 116) / 7.787) * np.array([0.9505, 1.0, 1.089])
+    M = np.array([[3.2406, -1.5372, -0.4986], [-0.9689, 1.8758, 0.0415], [0.0557, -0.2040, 1.0570]])
+    c = np.clip(xyz @ M.T, 0, 1)
+    return np.where(c <= 0.0031308, 12.92 * c, 1.055 * np.power(c, 1 / 2.4) - 0.055)
+
+
+def _kmeans(X, k, iters=14, seed=0):
+    rng = np.random.default_rng(seed)
+    C = [X[rng.integers(len(X))]]
+    for _ in range(1, k):                       # k-means++ seeding
+        d = np.min(((X[:, None, :] - np.array(C)[None]) ** 2).sum(-1), 1)
+        C.append(X[rng.choice(len(X), p=d / max(d.sum(), 1e-12))])
+    C = np.array(C)
+    for _ in range(iters):
+        lab = np.argmin(((X[:, None, :] - C[None]) ** 2).sum(-1), 1)
+        for j in range(k):
+            sel = X[lab == j]
+            if len(sel):
+                C[j] = sel.mean(0)
+    return C
+
+
+def kuwahara(rgb, r=3):
+    """edge-preserving flattening: each pixel takes the mean of whichever of its 4 neighbouring squares is
+    the most uniform -> paper grain and pencil hatching vanish, edges stay sharp"""
+    n = r + 1
+    mean = np.stack([ndimage.uniform_filter(rgb[..., c], n) for c in range(3)], -1)
+    sq = ndimage.uniform_filter((rgb ** 2).sum(-1), n) - (mean ** 2).sum(-1)
+    best = None; out = None
+    for dy in (-r // 2, r // 2 + (r % 2)):
+        for dx in (-r // 2, r // 2 + (r % 2)):
+            v = np.roll(sq, (dy, dx), (0, 1)); m = np.roll(mean, (dy, dx), (0, 1))
+            if best is None:
+                best, out = v, m.copy()
+            else:
+                upd = v < best; best = np.where(upd, v, best); out[upd] = m[upd]
+    return out
+
+
+def toonify(rgb, valid=None, k=18, lines=True, merge=9.0, flat_r=4, skin=False):
+    """Turn a painted texture into anime-game colours: every colour family becomes one flat tone (the lit
+    side of it - baked pencil shadows and paper grain disappear, the 3D lighting / toon shader makes the
+    shadows instead), small speckles are voted away, and dark line art (eye outlines, lashes, brows, mouth)
+    stays crisp. rgb: (h,w,3) 0..1, valid: texels that belong to the model."""
+    h, w = rgb.shape[:2]
+    if valid is None:
+        valid = np.ones((h, w), bool)
+    flatimg = kuwahara(kuwahara(rgb.astype(np.float64), flat_r), 2)
+    lab0 = _srgb2lab(rgb.astype(np.float64))        # original: for the line art
+    lab = _srgb2lab(flatimg)
+    feat = lab * np.array([0.6, 1.0, 1.0])      # colour families: hue/chroma matter more than lightness
+    idx = np.flatnonzero(valid.ravel())
+    if len(idx) < 100:
+        return rgb
+    rng = np.random.default_rng(1)
+    samp = feat.reshape(-1, 3)[rng.choice(idx, size=min(40000, len(idx)), replace=False)]
+    C = _kmeans(samp, k)
+    F = feat.reshape(-1, 3)
+    labels = np.zeros(h * w, np.int32); best = np.full(h * w, np.inf)
+    for j in range(k):                           # memory-friendly nearest centre
+        d = ((F - C[j]) ** 2).sum(1); upd = d < best; best[upd] = d[upd]; labels[upd] = j
+    labels = labels.reshape(h, w)
+    # merge colour families that differ only by shading (skin and skin-in-shadow become one skin)
+    cnt = np.bincount(labels[valid].ravel(), minlength=k).astype(float)
+    cen = np.array([lab[labels == j].mean(0) if cnt[j] else C[j] / np.array([0.6, 1, 1]) for j in range(k)])
+    parent = list(range(k))
+    def root(a):
+        while parent[a] != a:
+            a = parent[a]
+        return a
+    while True:
+        roots = sorted({root(j) for j in range(k) if cnt[j] > 0})
+        best = None
+        for i_, a in enumerate(roots):
+            for b in roots[i_ + 1:]:
+                chroma = min(np.hypot(*cen[a][1:]), np.hypot(*cen[b][1:]))
+                wl = 0.3 if chroma > 8 else 0.9       # whites / greys are told apart by lightness
+                d = np.sqrt((((cen[a] - cen[b]) * [wl, 1, 1]) ** 2).sum())
+                if best is None or d < best[0]:
+                    best = (d, a, b)
+        if best is None or best[0] > merge or len(roots) <= 6:
+            break
+        _, a, b = best
+        cen[a] = (cen[a] * cnt[a] + cen[b] * cnt[b]) / (cnt[a] + cnt[b]); cnt[a] += cnt[b]; cnt[b] = 0; parent[b] = a
+    labels = np.vectorize(root)(np.arange(k))[labels]
+    if skin:
+        # a face: every shade of skin becomes ONE skin tone (anime faces are flat), eyes/lips/brows stay
+        rts = [j for j in range(k) if cnt[j] > 0]
+        sk = [j for j in rts if 2 < cen[j][1] < 32 and 4 < cen[j][2] < 38 and cen[j][0] > 55]
+        if sk:
+            s0 = max(sk, key=lambda j: cnt[j])
+            for j in rts:
+                if j != s0 and np.hypot(cen[j][1] - cen[s0][1], cen[j][2] - cen[s0][2]) < 11 and abs(cen[j][0] - cen[s0][0]) < 22:
+                    labels[labels == j] = s0
+    # majority vote removes pencil grain and single-texel noise, then tiny islands melt into their surroundings
+    ks = sorted(set(np.unique(labels[valid]).tolist()))
+    for win in (5, 5):
+        votes = np.stack([ndimage.uniform_filter((labels == j).astype(np.float32) * valid, win) for j in ks])
+        labels = np.array(ks)[np.argmax(votes, 0)]
+    keep = np.zeros((h, w), bool)
+    for j in ks:
+        cc, n = ndimage.label((labels == j) & valid)
+        if n:
+            sz = ndimage.sum(np.ones_like(cc), cc, range(1, n + 1))
+            keep |= np.isin(cc, 1 + np.where(sz >= max(20, h * w * 0.00003))[0])
+    if (~keep & valid).any() and keep.any():
+        _, ind = ndimage.distance_transform_edt(~keep, return_indices=True)
+        labels = np.where(keep, labels, labels[ind[0], ind[1]])
+    # flat colour of each family: its lit side
+    flat = np.zeros((k, 3))
+    for j in range(k):
+        m = (labels == j) & valid
+        if m.sum() < 5:
+            flat[j] = _lab2srgb(C[j] / np.array([0.6, 1.0, 1.0])); continue
+        v = lab[m]
+        flat[j] = _lab2srgb(np.array([np.percentile(v[:, 0], 60), np.median(v[:, 1]) * 1.08, np.median(v[:, 2]) * 1.08]))
+    out = flat[labels]
+    if lines:
+        # line art: clearly darker than what surrounds it -> a sharp dark stroke in the local hue
+        L = lab0[..., 0]
+        local = ndimage.maximum_filter(ndimage.uniform_filter(L, 5), 7)
+        ln = valid & (L < local - 22) & (L < 55)
+        ln = ndimage.binary_opening(ln, structure=np.ones((2, 2))) | (valid & (L < 25))
+        dark = _lab2srgb(np.stack([np.clip(L * 0.65, 5, 35), lab0[..., 1] * 0.7, lab0[..., 2] * 0.7], -1))
+        out = np.where(ln[..., None], dark, out)
+    # soften only the stair-steps of the boundaries (1 texel), keep the regions flat
+    soft = np.stack([ndimage.gaussian_filter(out[..., c], 0.7) for c in range(3)], -1)
+    out = np.where(valid[..., None], soft, rgb)
+    return out.astype(np.float32)
+
+
+def covered_texels(model, image_index, shape):
+    """which texels of an image are used by any triangle (atlas islands)"""
+    th, tw = shape
+    m = np.zeros((th, tw), bool)
+    for p in model.prims:
+        if _image_of(model, p) != image_index:
+            continue
+        tx = _texels(p, tw, th)
+        if tx is not None:
+            m[tx[0], tx[1]] = True
+    return ndimage.binary_dilation(m, iterations=2)
+
+
+def toonify_model(model, log=print, only=None, face=False):
+    """toon colours for every colour texture (or only the given image indices)"""
+    done = set()
+    for p in model.prims:
+        s = _image_of(model, p)
+        if s is None or s in done or (only is not None and s not in only):
+            continue
+        done.add(s)
+        T = np.asarray(Image.open(io.BytesIO(model.image_bytes[s])).convert("RGB")).astype(np.float32) / 255
+        valid = covered_texels(model, s, T.shape[:2])
+        T2 = toonify(T, valid, k=28 if face else 26, merge=9.0, flat_r=max(3, T.shape[0] // 280) if face else 4, skin=face)
+        b = io.BytesIO(); Image.fromarray((np.clip(T2, 0, 1) * 255 + 0.5).astype(np.uint8)).save(b, "PNG")
+        model.image_bytes[s] = b.getvalue(); model.images[s]["mimeType"] = "image/png"
+    strip_pbr(model)
+    log(f"アニメ調の色に変換しました(テクスチャ {len(done)} 枚)")
+
+
+def strip_pbr(model):
+    """toon shading wants matte colour only: drop the generator's bump / metal / AO maps"""
+    for mat in model.materials:
+        pb = mat.setdefault("pbrMetallicRoughness", {})
+        pb.pop("metallicRoughnessTexture", None); pb["metallicFactor"] = 0.0; pb["roughnessFactor"] = 1.0
+        mat.pop("normalTexture", None); mat.pop("occlusionTexture", None)

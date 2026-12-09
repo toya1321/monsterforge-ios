@@ -102,7 +102,7 @@ def model_for(pid, m, s):
     turn can never paint the front picture onto the back."""
     d = pdir(pid)
     mesh = process.smooth(process.load_normalised(os.path.join(d, "raw.glb"), s["yaw"], s["up"], s["height"], s.get("mirror", False)),
-                          s.get("smooth", 1))
+                          s.get("smooth", 2))
     P = pics(pid)
     views = [(os.path.join(d, f), c, w) for f, c, w in VIEWS if f[:-4] in P]
     if not s.get("paint", True) or not views or "yaw_auto" not in s or s.get("yaw_conf", 0) < 1.08:
@@ -112,15 +112,26 @@ def model_for(pid, m, s):
     if not (os.path.isdir(cdir) and all(os.path.exists(os.path.join(cdir, f"{i}.png")) for i in idxs)):
         status(pid, msg="元の絵の色をテクスチャに焼き込み中", log="元の絵の色をテクスチャに焼き込み(1〜2分)")
         pm = process.smooth(process.load_normalised(os.path.join(d, "raw.glb"), s["yaw_auto"], s["up"], s["height"],
-                                                    bool(s.get("mirror_auto"))), s.get("smooth", 1))
+                                                    bool(s.get("mirror_auto"))), s.get("smooth", 2))
         texproj.project_views(pm, views, log=lambda t: status(pid, log=t))
         os.makedirs(cdir, exist_ok=True)
         for i in idxs:
             open(os.path.join(cdir, f"{i}.png"), "wb").write(pm.image_bytes[i])
     if bool(s.get("mirror")) != bool(s.get("mirror_auto")):
         return mesh          # the user flipped the model by hand after painting: the painted texture no longer fits
+    toon = s.get("look", "toon") == "toon"
+    if toon and not all(os.path.exists(os.path.join(cdir, f"{i}_toon.png")) for i in idxs):
+        status(pid, msg="アニメ調の色に変換中", log="アニメ調の色に変換中")
+        tm = process.load_normalised(os.path.join(d, "raw.glb"), s["yaw"], s["up"], s["height"], s.get("mirror", False))
+        for i in idxs:
+            tm.image_bytes[i] = open(os.path.join(cdir, f"{i}.png"), "rb").read()
+        texproj.toonify_model(tm, log=lambda t: status(pid, log=t))
+        for i in idxs:
+            open(os.path.join(cdir, f"{i}_toon.png"), "wb").write(tm.image_bytes[i])
     for i in idxs:
-        mesh.image_bytes[i] = open(os.path.join(cdir, f"{i}.png"), "rb").read(); mesh.images[i]["mimeType"] = "image/png"
+        mesh.image_bytes[i] = open(os.path.join(cdir, f"{i}{'_toon' if toon else ''}.png"), "rb").read(); mesh.images[i]["mimeType"] = "image/png"
+    if toon:
+        texproj.strip_pbr(mesh)
     return mesh
 
 
@@ -132,6 +143,8 @@ def with_face(pid, mesh, m, s, markers):
             and bool(s.get("mirror")) == bool(s.get("mirror_auto"))):
         import numpy as np
         ht = np.array(markers["head_top"]); nk = np.array(markers["neck"])
+        if s.get("look", "toon") == "toon":      # a clean, round face surface for toon shading
+            process.smooth_region(mesh, nk + (ht - nk) * 0.55, 0.45 * np.linalg.norm(ht - nk), 12)
         try:
             hp = os.path.join(pdir(pid), "front_x4.png")
             if not os.path.exists(hp) and os.path.exists(os.path.join(CFG["comfy_dir"], "ComfyUI", "models", *comfy.UPSCALER[:2])) and COMFY.alive():
@@ -146,8 +159,11 @@ def with_face(pid, mesh, m, s, markers):
                     open(hp, "wb").write(COMFY.upscale(b.getvalue(), f"mf_{pid}_front_src.png"))
                 except Exception as e:
                     status(pid, log=f"AI拡大はスキップ: {e}")
+            n_img = len(mesh.images)
             texproj.face_decal(mesh, P["front"], nk + (ht - nk) * 0.5, 0.55 * np.linalg.norm(ht - nk), log=lambda t: status(pid, log=t),
                                hires_path=hp if os.path.exists(hp) else None)
+            if s.get("look", "toon") == "toon" and len(mesh.images) > n_img:
+                texproj.toonify_model(mesh, log=lambda t: None, only={len(mesh.images) - 1}, face=True)
         except Exception as e:
             status(pid, log=f"顔の高精細化をスキップ: {e}")
     return apply_edits(pid, mesh)
@@ -548,9 +564,9 @@ class H(BaseHTTPRequestHandler):
                 m = load_meta(pid); s = settings_of(m)
                 if act == "settings":
                     regrab = False; reprep = False
-                    for k in ("kind", "wings", "tail", "skirt", "yaw", "up", "height", "paint", "newlegs", "mirror", "smooth", "hiface"):
+                    for k in ("kind", "wings", "tail", "skirt", "yaw", "up", "height", "paint", "newlegs", "mirror", "smooth", "hiface", "look"):
                         if k in j and j[k] != s.get(k):
-                            if k in ("paint", "newlegs", "skirt", "smooth", "hiface"):
+                            if k in ("paint", "newlegs", "skirt", "smooth", "hiface", "look"):
                                 reprep = True
                             else:
                                 regrab = True

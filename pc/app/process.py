@@ -104,4 +104,45 @@ def smooth(m, level=1):
     newP = W[wid]
     for i, p in enumerate(m.prims):
         p.pos = newP[offs[i]:offs[i + 1]]
+    recompute_normals(m)
+    return m
+
+
+def recompute_normals(m):
+    """smooth vertex normals shared across UV seams (toon shading shows every normal kink)"""
+    P = np.concatenate([p.pos for p in m.prims]); offs = np.cumsum([0] + [len(p.pos) for p in m.prims])
+    F = np.concatenate([p.idx.reshape(-1, 3).astype(np.int64) + offs[i] for i, p in enumerate(m.prims)])
+    ext = (P.max(0) - P.min(0)).max()
+    _, wid = np.unique(np.round(P / (ext * 1e-5)).astype(np.int64), axis=0, return_inverse=True); wid = wid.reshape(-1)
+    fn = np.cross(P[F[:, 1]] - P[F[:, 0]], P[F[:, 2]] - P[F[:, 0]])
+    N = np.zeros((wid.max() + 1, 3))
+    for c in range(3):
+        np.add.at(N, wid[F[:, c]], fn)
+    N /= np.linalg.norm(N, axis=1, keepdims=True) + 1e-12
+    out = N[wid]
+    for i, p in enumerate(m.prims):
+        p.nrm = out[offs[i]:offs[i + 1]]
+    return m
+
+
+def smooth_region(m, centre, radius, iters=15):
+    """extra smoothing that fades out at the radius (a clean face surface for toon shading)"""
+    from scipy import sparse
+    P = np.concatenate([p.pos for p in m.prims]); offs = np.cumsum([0] + [len(p.pos) for p in m.prims])
+    F = np.concatenate([p.idx.reshape(-1, 3).astype(np.int64) + offs[i] for i, p in enumerate(m.prims)])
+    ext = (P.max(0) - P.min(0)).max()
+    _, wid = np.unique(np.round(P / (ext * 1e-5)).astype(np.int64), axis=0, return_inverse=True); wid = wid.reshape(-1)
+    n = wid.max() + 1
+    W = np.zeros((n, 3)); np.add.at(W, wid, P); W /= np.bincount(wid, minlength=n)[:, None]
+    e = np.concatenate([wid[F[:, [0, 1]]], wid[F[:, [1, 2]]], wid[F[:, [2, 0]]]])
+    A = sparse.coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(n, n)).tocsr(); A = ((A + A.T) > 0).astype(float)
+    deg = np.asarray(A.sum(1)).ravel(); deg[deg == 0] = 1
+    wgt = np.clip(1.5 - np.linalg.norm(W - np.asarray(centre), axis=1) / radius, 0, 1)[:, None]
+    for _ in range(iters):
+        for lam in (0.5, -0.53):
+            W = W + lam * wgt * ((A @ W) / deg[:, None] - W)
+    newP = W[wid]
+    for i, p in enumerate(m.prims):
+        p.pos = newP[offs[i]:offs[i + 1]]
+    recompute_normals(m)
     return m

@@ -112,7 +112,8 @@ a.dl{display:block;text-align:center;text-decoration:none}
       <label class="row"><span>高さ(m)</span><input type="number" id="height2" step="0.1" min="0.1"></label>
       <div class="hint">モデルの<b>顔が正面(青い矢印)</b>を向くように回してください。<br>
         3D画面の点(関節)をドラッグして体に合わせます。正面・横から見ると合わせやすいです。</div>
-      <label class="row"><span>表面のなめらかさ</span><select id="smooth2"><option value="0">なし</option><option value="1">弱</option><option value="2">中</option><option value="3">強</option></select></label>
+      <label class="row"><span>仕上がり</span><select id="look2"><option value="toon">アニメ調3D(トゥーン)</option><option value="paint">元の絵のタッチのまま</option></select></label>
+      <label class="row"><span>表面のなめらかさ</span><select id="smooth2"><option value="0">なし</option><option value="1">弱</option><option value="2">中(標準)</option><option value="3">強</option></select></label>
       <div class="checks"><label><input type="checkbox" id="hiface2" checked>顔を絵の解像度で作る</label></div>
       <div class="checks"><label><input type="checkbox" id="paint2" checked>元の絵の色を焼き込む</label><label><input type="checkbox" id="sym" checked>左右対称に動かす</label><label><input type="checkbox" id="xray" checked>透かして表示</label></div>
       <div class="btns"><button id="autobtn">関節を自動配置しなおす</button><button id="regenbtn">3Dモデルを作り直す</button></div>
@@ -145,7 +146,7 @@ a.dl{display:block;text-align:center;text-decoration:none}
   </div>
 </div>
 <div id="view">
-  <div id="topbar"><button id="vFront">正面</button><button id="vSide">横</button><button id="vBack">背面</button><button id="vFree">斜め</button><span class="sp"></span></div>
+  <div id="topbar"><button id="vFront">正面</button><button id="vSide">横</button><button id="vBack">背面</button><button id="vFree">斜め</button><span class="sp"></span><label class="chip" style="cursor:pointer;background:#252935"><input type="checkbox" id="outline" checked> 輪郭線</label></div>
   <div id="empty">左のパネルに画像を入れて「3Dモデルを生成」<br>またはGLBを読み込んでください</div>
   <div id="legend"></div>
   <div id="tip"></div>
@@ -159,6 +160,7 @@ a.dl{display:block;text-align:center;text-decoration:none}
 import * as THREE from 'three';
 import {OrbitControls} from '/vendor/OrbitControls.js';
 import {GLTFLoader} from '/vendor/GLTFLoader.js';
+import {OutlineEffect} from '/vendor/OutlineEffect.js';
 
 const $=id=>document.getElementById(id);
 const api=async(path,opt={})=>{const r=await fetch(path,opt);const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||r.statusText);return j};
@@ -178,16 +180,21 @@ const dl2=new THREE.DirectionalLight(0xbfd4ff,0.7);dl2.position.set(-3,2,-2);sce
 const grid=new THREE.GridHelper(4,20,0x3a4052,0x2a2f3c);scene.add(grid);
 const arrow=new THREE.ArrowHelper(new THREE.Vector3(0,0,1),new THREE.Vector3(0,0.002,0.15),0.5,0x4fb3ff,0.12,0.07);scene.add(arrow);
 const loader=new GLTFLoader();
+const effect=new OutlineEffect(renderer,{defaultThickness:0.0035,defaultColor:[0.16,0.1,0.12],defaultAlpha:1});
+let curLook='toon';
+const grad=(()=>{const d=new Uint8Array([90,90,90,255, 175,175,175,255, 255,255,255,255]);const t=new THREE.DataTexture(d,3,1);t.minFilter=t.magFilter=THREE.NearestFilter;t.needsUpdate=true;return t})();
+for(const o of [grid,arrow])o.traverse(x=>{if(x.material)x.material.userData.outlineParameters={visible:false}});
+function toToon(m){const t=new THREE.MeshToonMaterial({map:m.map||null,color:m.color?m.color.clone():0xffffff,gradientMap:grad,side:m.side,transparent:m.transparent,opacity:m.opacity});t.name=m.name;return t}
 let model=null,mixer=null,actions={},skelHelper=null,H=1.7;
 const clock=new THREE.Clock();
 function resize(){const w=view.clientWidth,h=view.clientHeight;renderer.setSize(w,h,false);camera.aspect=w/h;camera.updateProjectionMatrix()}
 addEventListener('resize',resize);resize();
-renderer.setAnimationLoop(()=>{const dt=clock.getDelta();if(mixer)mixer.update(dt*parseFloat($('speed').value));controls.update();renderer.render(scene,camera)});
+renderer.setAnimationLoop(()=>{const dt=clock.getDelta();if(mixer)mixer.update(dt*parseFloat($('speed').value));controls.update();if(curLook==='toon'&&$('outline').checked)effect.render(scene,camera);else renderer.render(scene,camera)});
 
 function clearModel(){if(model){scene.remove(model);model.traverse(o=>{o.geometry?.dispose?.()})}model=null;mixer=null;actions={};if(skelHelper){scene.remove(skelHelper);skelHelper=null}}
 function loadGLB(url,{xray=false,anim=false}={}){return new Promise((res,rej)=>loader.load(url+'?t='+Date.now(),g=>{
   clearModel();model=g.scene;scene.add(model);
-  model.traverse(o=>{if(o.isMesh){const as=g.parser.associations.get(o.material);o.userData.mi=as?as.materials:undefined;o.material=o.material.clone();o.material.transparent=xray;o.material.opacity=xray?0.45:1;o.material.depthWrite=!xray;o.frustumCulled=false}});
+  model.traverse(o=>{if(o.isMesh){const as=g.parser.associations.get(o.material);o.userData.mi=as?as.materials:undefined;o.material=curLook==='toon'?toToon(o.material):o.material.clone();o.material.transparent=xray;o.material.opacity=xray?0.45:1;o.material.depthWrite=!xray;o.frustumCulled=false}});
   if(anim&&g.animations.length){mixer=new THREE.AnimationMixer(model);for(const a of g.animations)actions[a.name]=mixer.clipAction(a)}
   $('empty').classList.add('hidden');res(g)},undefined,rej))}
 function setXray(on){if(!model)return;model.traverse(o=>{if(o.isMesh){o.material.transparent=on;o.material.opacity=on?0.45:1;o.material.depthWrite=!on;o.material.needsUpdate=true}})}
@@ -201,10 +208,10 @@ const mGroup=new THREE.Group();scene.add(mGroup);
 const colorOf=n=>n.endsWith('_L')?0x4fb3ff:n.endsWith('_R')?0xff6b8a:n.startsWith('wing')?0xb98bff:n.startsWith('tail')?0x7be0a0:0xffc247;
 function buildMarkers(){mGroup.clear();markerObjs={};
   const r=H*0.014;
-  for(const [n,p] of Object.entries(markers)){const s=new THREE.Mesh(new THREE.SphereGeometry(r,16,12),new THREE.MeshBasicMaterial({color:colorOf(n),depthTest:false}));
+  for(const [n,p] of Object.entries(markers)){const s=new THREE.Mesh(new THREE.SphereGeometry(r,16,12),(()=>{const mm=new THREE.MeshBasicMaterial({color:colorOf(n),depthTest:false});mm.userData.outlineParameters={visible:false};return mm})());
     s.renderOrder=10;s.position.set(...p);s.userData.name=n;mGroup.add(s);markerObjs[n]=s}
   const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(new Float32Array(bones.length*6),3));
-  boneLines=new THREE.LineSegments(g,new THREE.LineBasicMaterial({color:0xffffff,depthTest:false,transparent:true,opacity:0.8}));boneLines.renderOrder=9;mGroup.add(boneLines);updateLines()}
+  boneLines=new THREE.LineSegments(g,new THREE.LineBasicMaterial({color:0xffffff,depthTest:false,transparent:true,opacity:0.8}));boneLines.material.userData.outlineParameters={visible:false};boneLines.renderOrder=9;mGroup.add(boneLines);updateLines()}
 function updateLines(){if(!boneLines)return;const a=boneLines.geometry.attributes.position;let i=0;
   for(const [h,t] of bones){const P=markerPos(h),Q=markerPos(t);a.setXYZ(i++,...P);a.setXYZ(i++,...Q)}a.needsUpdate=true}
 function markerPos(n){if(markers[n])return markers[n];
@@ -282,9 +289,9 @@ async function tick(){if(!cur)return;let d;try{d=await api(`/api/project/${cur}`
   $('setcard').classList.toggle('hidden',!canEdit||(st==='done'&&!editMode));
   $('paintcard').classList.toggle('hidden',$('setcard').classList.contains('hidden'));$('donecard').classList.toggle('hidden',!(st==='done'&&d.files['rigged.glb']&&!editMode));
   if(!document.activeElement||!['kind2','height2'].includes(document.activeElement.id)){
-    $('kind2').value=s.kind||'humanoid';$('wings2').checked=!!s.wings;$('tail2').checked=!!s.tail;$('skirt2').checked=!!s.skirt;$('paint2').checked=s.paint!==false;$('smooth2').value=String(s.smooth??1);$('hiface2').checked=s.hiface!==false;$('newlegs2').checked=s.newlegs!==false;$('height2').value=s.height||1.7}
+    $('kind2').value=s.kind||'humanoid';$('wings2').checked=!!s.wings;$('tail2').checked=!!s.tail;$('skirt2').checked=!!s.skirt;$('paint2').checked=s.paint!==false;$('smooth2').value=String(s.smooth??2);$('look2').value=s.look||'toon';curLook=s.look||'toon';$('hiface2').checked=s.hiface!==false;$('newlegs2').checked=s.newlegs!==false;$('height2').value=s.height||1.7}
   const want=busy?null:(st==='done'&&!editMode&&d.files['rigged.glb'])?'rigged':(canEdit?'markers':null);
-  const key=want+':'+(m.rev||0)+':'+(m.markers?JSON.stringify(Object.keys(m.markers).length):'')+':'+[s.kind,s.wings,s.tail,s.skirt,s.newlegs,s.yaw,s.up,s.height,s.paint,s.mirror,s.smooth,s.hiface].join(',')+':'+(want==='rigged'?(m.clips||[]).join():'');
+  const key=want+':'+(m.rev||0)+':'+(m.markers?JSON.stringify(Object.keys(m.markers).length):'')+':'+[s.kind,s.wings,s.tail,s.skirt,s.newlegs,s.yaw,s.up,s.height,s.paint,s.mirror,s.smooth,s.hiface,s.look].join(',')+':'+(want==='rigged'?(m.clips||[]).join():'');
   if(want&&key!==shown){shown=key;
     if(want==='markers'){editing=true;await loadGLB(`/api/project/${cur}/file/norm.glb`,{xray:$('xray').checked});markers=JSON.parse(JSON.stringify(m.markers||{}));bones=d.bones;labels=d.labels;buildMarkers();setupPaint();
       mGroup.visible=!paint.on;$('legend').style.display='block';$('legend').innerHTML='<span style="color:#ffc247">●</span> 胴体 <span style="color:#4fb3ff">●</span> 左 <span style="color:#ff6b8a">●</span> 右 <span style="color:#b98bff">●</span> 翼 <span style="color:#7be0a0">●</span> 尻尾 ・ 点をドラッグして調整';
@@ -298,12 +305,13 @@ const CLIPJP={Idle:'待機',Walk:'歩く',Run:'走る',Jump:'ジャンプ',Attac
   Victory:'勝利',Dance:'ダンス',Fly:'飛ぶ',Roar:'吠える',Sit:'おすわり',Happy:'よろこぶ'};
 let editMode=false;
 function playClip(){if(!mixer)return;mixer.stopAllAction();const a=actions[$('clip').value];if(a){a.reset().play()}}
-function skelToggle(){if(skelHelper){scene.remove(skelHelper);skelHelper=null}if($('showskel').checked&&model){skelHelper=new THREE.SkeletonHelper(model);skelHelper.material.depthTest=false;scene.add(skelHelper)}}
+function skelToggle(){if(skelHelper){scene.remove(skelHelper);skelHelper=null}if($('showskel').checked&&model){skelHelper=new THREE.SkeletonHelper(model);skelHelper.material.depthTest=false;skelHelper.material.userData.outlineParameters={visible:false};scene.add(skelHelper)}}
 $('clip').onchange=playClip;$('showskel').onchange=skelToggle;
 $('xray').onchange=()=>setXray($('xray').checked);
 async function setSetting(o){await post(`/api/project/${cur}/settings`,o);shown=null;editMode=true;tick()}
 $('kind2').onchange=()=>setSetting({kind:$('kind2').value});$('wings2').onchange=()=>setSetting({wings:$('wings2').checked});
 $('tail2').onchange=()=>setSetting({tail:$('tail2').checked});$('skirt2').onchange=()=>setSetting({skirt:$('skirt2').checked});$('newlegs2').onchange=()=>setSetting({newlegs:$('newlegs2').checked});
+$('look2').onchange=()=>setSetting({look:$('look2').value});
 $('smooth2').onchange=()=>setSetting({smooth:+$('smooth2').value});$('hiface2').onchange=()=>setSetting({hiface:$('hiface2').checked});
 $('paint2').onchange=()=>setSetting({paint:$('paint2').checked});
 $('height2').onchange=()=>setSetting({height:+$('height2').value});
