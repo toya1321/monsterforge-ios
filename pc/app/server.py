@@ -107,13 +107,13 @@ def model_for(pid, m, s):
     views = [(os.path.join(d, f), c, w) for f, c, w in VIEWS if f[:-4] in P]
     if not s.get("paint", True) or not views or "yaw_auto" not in s or s.get("yaw_conf", 0) < 1.08:
         return mesh
-    cdir = os.path.join(d, f"paint4_{s['yaw_auto']}_{int(bool(s.get('mirror_auto')))}_{s['up'].replace('-', 'n')}_{s.get('smooth', 1)}")
+    cdir = os.path.join(d, f"paint5_{s['yaw_auto']}_{int(bool(s.get('mirror_auto')))}_{s['up'].replace('-', 'n')}_{s.get('smooth', 2)}_{s.get('paintmode', 'color')}")
     idxs = [i for i, b in enumerate(mesh.image_bytes) if b is not None]
     if not (os.path.isdir(cdir) and all(os.path.exists(os.path.join(cdir, f"{i}.png")) for i in idxs)):
         status(pid, msg="元の絵の色をテクスチャに焼き込み中", log="元の絵の色をテクスチャに焼き込み(1〜2分)")
         pm = process.smooth(process.load_normalised(os.path.join(d, "raw.glb"), s["yaw_auto"], s["up"], s["height"],
                                                     bool(s.get("mirror_auto"))), s.get("smooth", 2))
-        texproj.project_views(pm, views, log=lambda t: status(pid, log=t))
+        texproj.project_views(pm, views, log=lambda t: status(pid, log=t), mode=s.get("paintmode", "color"))
         os.makedirs(cdir, exist_ok=True)
         for i in idxs:
             open(os.path.join(cdir, f"{i}.png"), "wb").write(pm.image_bytes[i])
@@ -175,6 +175,41 @@ def anime_models_ok():
     return all(os.path.exists(os.path.join(base, d, f)) for d, f, _ in (comfy.ANIME_CKPT, comfy.ANIME_CN))
 
 
+def colour_tags(img):
+    """'pink hair, blue eyes'-style tags read from a face crop, so the redraw keeps the drawing's colours"""
+    import numpy as np, colorsys
+    a = np.asarray(img.convert("RGB")).astype(float) / 255
+    h, w = a.shape[:2]
+
+    def name(px):
+        if len(px) < 20:
+            return None
+        hsv = np.array([colorsys.rgb_to_hsv(*p) for p in px[np.random.default_rng(0).choice(len(px), min(3000, len(px)), replace=False)]])
+        sat = hsv[:, 1] > 0.25
+        if sat.mean() < 0.3:
+            v = np.median(hsv[:, 2])
+            return "white" if v > 0.8 else "grey" if v > 0.45 else "black"
+        hue = np.median(hsv[sat, 0]) * 360; v = np.median(hsv[sat, 2])
+        if hue < 15 or hue >= 340:
+            return "red" if v < 0.75 else "pink"
+        for lim, n in ((40, "orange"), (65, "blonde"), (160, "green"), (200, "aqua"), (255, "blue"), (290, "purple"), (340, "pink")):
+            if hue < lim:
+                return "brown" if (n in ("orange", "blonde") and v < 0.5) else n
+        return None
+    top = a[: h // 4].reshape(-1, 3)
+    top = top[(top.max(1) - top.min(1)) > 0.12]
+    hair = name(top)
+    mid = a[int(h * 0.35):int(h * 0.6), int(w * 0.25):int(w * 0.75)].reshape(-1, 3)
+    sat = mid[(mid.max(1) - mid.min(1)) > 0.25]
+    eyes = name(sat[np.abs(sat[:, 2] - sat[:, 0]) > 0.15]) if len(sat) else None
+    tags = []
+    if hair:
+        tags.append(f"{hair} hair")
+    if eyes and eyes != hair:
+        tags.append(f"{eyes} eyes")
+    return ", ".join(tags)
+
+
 def anime_face_fn(pid, s):
     """returns a function crop-image -> anime-game face (Animagine XL img2img + lineart ControlNet), cached per crop"""
     if not s.get("animeface", True) or not anime_models_ok():
@@ -184,7 +219,7 @@ def anime_face_fn(pid, s):
         import hashlib
         from PIL import Image
         b = io.BytesIO(); img.save(b, "PNG"); raw = b.getvalue()
-        den = float(s.get("face_denoise", 0.5)); seed = int(s.get("face_seed", 1))
+        den = float(s.get("face_denoise", 0.4)); seed = int(s.get("face_seed", 1))
         key = hashlib.sha1(raw + f"{den}:{seed}".encode()).hexdigest()[:16]
         cf = os.path.join(pdir(pid), f"animeface_{key}.png")
         if not os.path.exists(cf):
@@ -196,7 +231,8 @@ def anime_face_fn(pid, s):
             w8, h8 = max(64, int(W * k) // 64 * 64), max(64, int(H * k) // 64 * 64)
             src = img.resize((w8, h8), Image.LANCZOS)
             sb = io.BytesIO(); src.save(sb, "PNG"); lb = io.BytesIO(); texproj.lineart(src).save(lb, "PNG")
-            out = COMFY.anime_face(sb.getvalue(), lb.getvalue(), f"mf_{pid}_face_{key}", seed=seed, denoise=den)
+            out = COMFY.anime_face(sb.getvalue(), lb.getvalue(), f"mf_{pid}_face_{key}", seed=seed, denoise=den,
+                                   extra_tags=colour_tags(src))
             open(cf, "wb").write(out)
             status(pid, log="顔の描き直し完了")
         return Image.open(cf)
@@ -615,9 +651,9 @@ class H(BaseHTTPRequestHandler):
                 if act == "settings":
                     regrab = False; reprep = False
                     for k in ("kind", "wings", "tail", "skirt", "yaw", "up", "height", "paint", "newlegs", "mirror", "smooth", "hiface", "look",
-                              "animeface", "face_denoise", "face_seed"):
+                              "animeface", "face_denoise", "face_seed", "paintmode"):
                         if k in j and j[k] != s.get(k):
-                            if k in ("paint", "newlegs", "skirt", "smooth", "hiface", "look", "animeface", "face_denoise", "face_seed"):
+                            if k in ("paint", "newlegs", "skirt", "smooth", "hiface", "look", "animeface", "face_denoise", "face_seed", "paintmode"):
                                 reprep = True
                             else:
                                 regrab = True

@@ -387,7 +387,7 @@ def _lookup(pl, pos, eps=0.012, use_seams=True):
     return px, py, vis, seam
 
 
-def project_views(model, views, log=print):
+def project_views(model, views, log=print, mode="color"):
     """views: [(picture path, yaw candidates, weight)] e.g. front (0,), back (2,), side (1, 3).
     The model must already face +Z. Camera-facing texels take the picture colour."""
     Psamp, Nsamp, Csamp = sample_colours(model, 600000)
@@ -460,6 +460,38 @@ def project_views(model, views, log=print):
         np.add.at(A, (ty, txx), acc); np.add.at(Ws, (ty, txx), wsum); np.add.at(Wm, (ty, txx), np.minimum(wmax, 1)); np.add.at(cnt, (ty, txx), 1)
         newc = np.where(Ws[..., None] > 1e-6, A / np.maximum(Ws, 1e-9)[..., None], T)
         Wb = np.where(cnt > 0, Wm / np.maximum(cnt, 1), 0)[..., None]
+        if mode == "color":
+            # Colour match only: the generator's own texture stays (it is clean and seamless); every texel is
+            # shifted by how its AI colour differs from the drawing where both are reliable. Nothing from the
+            # pictures is pasted, so nothing can be pasted in the wrong place (a sleeve on the hair...).
+            good = (Wb[..., 0] > 0.85) & (cnt > 0)
+            if good.sum() < 500:
+                log("色合わせ: 合わせられる場所が少ないのでスキップ"); continue
+            from scipy.spatial import cKDTree
+            src = T[good]; dst = newc[good]
+            rng = np.random.default_rng(0)
+            pick = rng.choice(len(src), size=min(80000, len(src)), replace=False)
+            tree = cKDTree(src[pick]); delta = (dst - src)[pick]
+            flat = T.reshape(-1, 3)
+            # a smooth colour lookup table (17^3, trilinear) -> no banding between neighbouring colours
+            G = 17
+            g = np.linspace(0, 1, G)
+            grid = np.stack(np.meshgrid(g, g, g, indexing="ij"), -1).reshape(-1, 3)
+            dist, idx = tree.query(grid, k=48)
+            d = delta[idx]
+            med = np.median(d, 1)
+            spread = np.median(np.abs(d - med[:, None, :]), 1).mean(1)
+            conf = np.clip(1.3 - spread / 0.25, 0, 1) * np.clip(1.6 - dist.mean(1) / 0.12, 0, 1)
+            lut = (med * conf[:, None]).reshape(G, G, G, 3)
+            for c_ in range(3):
+                lut[..., c_] = ndimage.gaussian_filter(lut[..., c_], 0.8)
+            coords = (flat * (G - 1)).T
+            corr = np.stack([ndimage.map_coordinates(lut[..., c_], coords, order=1, mode="nearest") for c_ in range(3)], 1)
+            T2 = np.clip(flat + corr, 0, 1).reshape(T.shape)
+            b = io.BytesIO(); Image.fromarray((np.clip(T2, 0, 1) * 255 + 0.5).astype(np.uint8)).save(b, "PNG")
+            model.image_bytes[s] = b.getvalue(); model.images[s]["mimeType"] = "image/png"
+            log(f"テクスチャ {tw}x{th} の色を元の絵に合わせました(貼り付けなし)")
+            continue
         T2 = T * (1 - Wb) + newc * Wb
         # parts no picture shows (inner hair strands, under the arms...) get the same colour correction as
         # the painted texels of the same AI colour (the generator's red hair -> the drawing's pink hair)
@@ -786,6 +818,9 @@ def covered_texels(model, image_index, shape):
 
 
 def toonify_model(model, log=print, only=None, face=False):
+    if not face:          # the generator's own texture is already clean: toon = matte material + toon shading
+        strip_pbr(model)
+        return
     """toon colours for every colour texture (or only the given image indices)"""
     done = set()
     for p in model.prims:

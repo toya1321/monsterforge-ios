@@ -163,7 +163,8 @@ def guess_markers(P, F, kind, wings, tail):
         col = pts[(np.abs(pts[:, 0]) < 0.08 * Ht) & (pts[:, 1] > 0.3 * Ht) & (pts[:, 1] < 0.7 * Ht)]
         if len(col) > 100:
             zc = np.median(col[:, 2])
-            cand = pts[pts[:, 2] > zc - 0.03 * Ht]
+            # only above the waist: below it the back of a dress belongs to the body
+            cand = pts[(pts[:, 2] > zc - 0.03 * Ht) | (pts[:, 1] < 0.45 * Ht)]
             if len(cand) > 0.2 * len(pts):
                 body = cand
     V = Views(body); H = V.H; M = {}

@@ -150,16 +150,22 @@ def build_leg(hip, knee, ankle, toe, side):
 
 
 # ---------------------------------------------------------------- hidden-part removal
-def _visible_faces(cent, H, res=320):
-    """face centroids seen from front / back / left / right (orthographic, nearest-point depth test)"""
-    lo = cent.min(0); hi = cent.max(0); cs = (hi - lo).max() / res
+def _visible_faces(cent, H, res=400, surf=None):
+    """face centroids seen from front / back / left / right. The depth of each view comes from dense
+    surface samples (surf), so big triangles of the outer cloth leave no gaps to peek through."""
+    pts = surf if surf is not None else cent
+    lo = np.minimum(pts.min(0), cent.min(0)); hi = np.maximum(pts.max(0), cent.max(0)); cs = (hi - lo).max() / res
+    from scipy import ndimage
+    n = res + 3
     vis = np.zeros(len(cent), bool)
     for axis, sign in ((2, 1), (2, -1), (0, 1), (0, -1)):
         u = 0 if axis == 2 else 2
-        i = ((cent[:, u] - lo[u]) / cs).astype(int); j = ((cent[:, 1] - lo[1]) / cs).astype(int)
-        key = j * (res + 2) + i; d = cent[:, axis] * sign
-        best = np.full(key.max() + 1, -np.inf); np.maximum.at(best, key, d)
-        vis |= d >= best[key] - 0.015 * H
+        best = np.full((n, n), -np.inf)
+        i = ((pts[:, u] - lo[u]) / cs).astype(int); j = ((pts[:, 1] - lo[1]) / cs).astype(int)
+        np.maximum.at(best, (j, i), pts[:, axis] * sign)
+        best = ndimage.grey_dilation(np.where(np.isfinite(best), best, -1e9), size=3)
+        ci = ((cent[:, u] - lo[u]) / cs).astype(int); cj = ((cent[:, 1] - lo[1]) / cs).astype(int)
+        vis |= cent[:, axis] * sign >= best[cj, ci] - 0.012 * H
     return vis
 
 
@@ -179,13 +185,21 @@ def replace_hidden_legs(model, markers, skin_srgb, log=print):
     # 1. remove generated leg pieces that no picture can see
     removed = 0
     cents = [p.pos[p.idx.reshape(-1, 3)].mean(1) for p in model.prims]
-    vis = _visible_faces(np.concatenate(cents), H)
+    from .rig import sample_surface
+    Pall = np.concatenate([p.pos for p in model.prims]); offs = np.cumsum([0] + [len(p.pos) for p in model.prims])
+    Fall = np.concatenate([p.idx.reshape(-1, 3).astype(np.int64) + offs[i] for i, p in enumerate(model.prims)])
+    vis = _visible_faces(np.concatenate(cents), H, surf=sample_surface(Pall, Fall, 1500000))
     off = 0
     for p, c in zip(model.prims, cents):
         v = vis[off:off + len(c)]; off += len(c)
         # everything under the skirt that no picture can show: the guessed legs and the clutter inside the skirt
         # (the skirt itself stays, its material is double-sided)
         kill = ~v & (c[:, 1] < hip_y - 0.03 * H)
+        # the guessed feet that peek out under the hem go too (the new feet take their place)
+        near = np.zeros(len(c), bool)
+        for sd in ("L", "R"):
+            near |= _dist_to_polyline(c, [M["knee_" + sd], M["ankle_" + sd], M["toe_" + sd]]) < 0.22 * L
+        kill |= near & (c[:, 1] < 0.09 * H)
         if kill.any():
             if p.material is not None:
                 model.materials[p.material]["doubleSided"] = True
