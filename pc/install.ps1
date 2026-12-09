@@ -57,6 +57,11 @@ $ans = if (Test-Path (Join-Path $cu "ComfyUI\models\diffusion_models\pixal3d_int
 if ($ans -match '^[yY]') {
     $models += ,@("diffusion_models", "trellis_2_int8_convrot.safetensors", "$hf/TRELLIS.2/resolve/main/diffusion_models/trellis_2_int8_convrot.safetensors")
 }
+$ans2 = if (Test-Path (Join-Path $cu "ComfyUI\models\checkpoints\animagine-xl-4.0-opt.safetensors")) { "y" } else { Read-Host "顔をアニメ調3Dゲームの質感に描き直すAI (Animagine XL 4.0 + ControlNet, 約9.5GB) を入れますか? [Y/n]" }
+if ($ans2 -notmatch '^[nN]') {
+    $models += ,@("checkpoints", "animagine-xl-4.0-opt.safetensors", "https://huggingface.co/cagliostrolab/animagine-xl-4.0/resolve/main/animagine-xl-4.0-opt.safetensors")
+    $models += ,@("controlnet", "xinsir_union_promax.safetensors", "https://huggingface.co/xinsir/controlnet-union-sdxl-1.0/resolve/main/diffusion_pytorch_model_promax.safetensors")
+}
 foreach ($m in $models) {
     $dir = Join-Path $cu ("ComfyUI\models\" + $m[0])
     New-Item -ItemType Directory -Force $dir | Out-Null

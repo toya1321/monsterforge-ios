@@ -15,6 +15,15 @@ MODELS_SINGLE = [
 ]
 UPSCALER = ("upscale_models", "RealESRGAN_x4plus_anime_6B.pth",
             "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.2.4/RealESRGAN_x4plus_anime_6B.pth")
+ANIME_CKPT = ("checkpoints", "animagine-xl-4.0-opt.safetensors",
+              "https://huggingface.co/cagliostrolab/animagine-xl-4.0/resolve/main/animagine-xl-4.0-opt.safetensors")
+ANIME_CN = ("controlnet", "xinsir_union_promax.safetensors",
+            "https://huggingface.co/xinsir/controlnet-union-sdxl-1.0/resolve/main/diffusion_pytorch_model_promax.safetensors")
+FACE_POS = ("solo, portrait, face focus, looking at viewer, anime screenshot, anime coloring, cel shading, flat color, "
+            "clean lineart, 3d game character, game cg, smooth skin, simple shading, sharp eyes, detailed eyes, "
+            "masterpiece, high score, great score, absurdres")
+FACE_NEG = ("lowres, sketch, pencil, colored pencil, traditional media, watercolor, painting, paper texture, grain, noise, "
+            "hatching, blurry, jpeg artifacts, bad anatomy, extra eyes, deformed, worst quality, low quality, signature, text")
 MODELS_TRELLIS = [
     ("diffusion_models", "trellis_2_int8_convrot.safetensors", f"{HF}/TRELLIS.2/resolve/main/diffusion_models/trellis_2_int8_convrot.safetensors"),
 ]
@@ -188,6 +197,30 @@ class Comfy:
                "3": {"class_type": "ImageUpscaleWithModel", "inputs": {"upscale_model": ["2", 0], "image": ["1", 0]}},
                "4": {"class_type": "SaveImage", "inputs": {"images": ["3", 0], "filename_prefix": "mf_x4"}}}
         return self._run_image(api)
+
+    def anime_face(self, face_png, line_png, name, seed=1, denoise=0.5, extra_tags=""):
+        """img2img of the face crop with Animagine XL + anime-lineart ControlNet: same face, clean anime-game finish"""
+        a = self.upload(face_png, name + "_src.png"); b = self.upload(line_png, name + "_line.png")
+        pos = (extra_tags + ", " if extra_tags else "") + FACE_POS
+        api = {
+            "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ANIME_CKPT[1]}},
+            "2": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["1", 1], "text": pos}},
+            "3": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["1", 1], "text": FACE_NEG}},
+            "4": {"class_type": "LoadImage", "inputs": {"image": a}},
+            "5": {"class_type": "LoadImage", "inputs": {"image": b}},
+            "6": {"class_type": "ControlNetLoader", "inputs": {"control_net_name": ANIME_CN[1]}},
+            "7": {"class_type": "SetUnionControlNetType", "inputs": {"control_net": ["6", 0], "type": "canny/lineart/anime_lineart/mlsd"}},
+            "8": {"class_type": "ControlNetApplyAdvanced", "inputs": {"positive": ["2", 0], "negative": ["3", 0], "control_net": ["7", 0],
+                                                                       "image": ["5", 0], "strength": 0.8, "start_percent": 0.0,
+                                                                       "end_percent": 0.9, "vae": ["1", 2]}},
+            "9": {"class_type": "VAEEncode", "inputs": {"pixels": ["4", 0], "vae": ["1", 2]}},
+            "10": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "positive": ["8", 0], "negative": ["8", 1], "latent_image": ["9", 0],
+                                                        "seed": int(seed), "steps": 26, "cfg": 5.0, "sampler_name": "euler_ancestral",
+                                                        "scheduler": "normal", "denoise": float(denoise)}},
+            "11": {"class_type": "VAEDecode", "inputs": {"samples": ["10", 0], "vae": ["1", 2]}},
+            "12": {"class_type": "SaveImage", "inputs": {"images": ["11", 0], "filename_prefix": "mf_animeface"}},
+        }
+        return self._run_image(api, timeout=1800)
 
     def remove_background(self, png_bytes, name, on_status=print):
         """BiRefNet foreground mask for a picture without transparency -> PNG (white = creature)"""

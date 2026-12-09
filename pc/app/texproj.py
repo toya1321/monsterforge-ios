@@ -537,7 +537,7 @@ def flow(A, ma, B, mb, levels=(4, 2, 1), radius=(8, 4, 3), win=(9, 11, 13), log=
 
 
 # ---------------------------------------------------------------- face decal
-def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_path=None):
+def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_path=None, enhance=None):
     """The generator's texture atlas gives the face only a few dozen texels, so drawn eyes turn into blocks.
     Cut the camera-facing part of the head out into its own piece whose texture IS the drawing (upscaled),
     mapped through the same fitted + flow-corrected projection: the face keeps every pixel of the picture."""
@@ -592,6 +592,14 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
     img = img.resize((side, side), Image.LANCZOS)
     if hi is None:
         img = img.filter(ImageFilter.UnsharpMask(radius=2, percent=60, threshold=2))
+    model._face_enhanced = False
+    if enhance is not None:
+        try:
+            e = enhance(img)
+            if e is not None:
+                img = e.convert("RGB").resize((side, side), Image.LANCZOS); model._face_enhanced = True
+        except Exception as ex:
+            log(f"アニメ顔の描き直しはスキップ: {ex}")
     b = io.BytesIO(); img.save(b, "PNG")
     model.image_bytes.append(b.getvalue()); model.images.append({"mimeType": "image/png"})
     tex = {"source": len(model.images) - 1}
@@ -800,3 +808,14 @@ def strip_pbr(model):
         pb = mat.setdefault("pbrMetallicRoughness", {})
         pb.pop("metallicRoughnessTexture", None); pb["metallicFactor"] = 0.0; pb["roughnessFactor"] = 1.0
         mat.pop("normalTexture", None); mat.pop("occlusionTexture", None)
+
+
+
+def lineart(img):
+    """white-on-black line drawing of a picture (for the anime-lineart ControlNet)"""
+    a = np.asarray(img.convert("RGB")).astype(np.float64) / 255
+    L = _srgb2lab(a)[..., 0]
+    local = ndimage.maximum_filter(ndimage.uniform_filter(L, 5), 9)
+    ln = np.clip((local - L - 10) / 25, 0, 1)
+    ln = ndimage.gaussian_filter(ln, 0.8)
+    return Image.fromarray((np.clip(ln * 1.4, 0, 1) * 255).astype(np.uint8)).convert("RGB")

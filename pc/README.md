@@ -45,6 +45,7 @@
 - 仕上がり「アニメ調3D(トゥーン)」(標準):絵の鉛筆タッチ・紙の質感・描き込まれた影を消して、部分ごとに平らな色に塗り直します。肌は1色、目・眉・口の線はくっきり残します。影は3Dの光でトゥーン調に付き、画面では輪郭線も付きます。「元の絵のタッチのまま」にも切り替えられます
 
 - 元の絵の色の焼き込み(正面・背面・横の絵を、AIのモデルに部分ごとのずれを補正してから貼る)
+- 顔はAI(Animagine XL 4.0 + ControlNet)でアニメ調3Dゲームの質感に描き直す。元の絵の線画で形を固定するので、目・口・髪の位置や色は絵のまま、鉛筆のタッチだけが消えます。「元の絵に忠実 / 標準 / アニメ調を強く」と「別パターンで描き直す」で調整できます(約9.5GBのAIが必要。install.bat で選べます)
 - 顔は絵そのものの解像度で別に作る(AIで4倍に拡大した絵を使うので、目や線がにじまない)
 - 表面のなめらかさ(AIのモデルの細かいガタガタを、形を縮めずにならす。なし/弱/中/強)
 - スカートの中の素足(肌色を顔から拾って、指先まで)
@@ -80,5 +81,5 @@
 ## ライセンス・クレジット
 
 - 生成グラフは Comfy-Org の公式テンプレート「Pixal3D & TRELLIS.2: Image to Model」「Pixal3D: Multi Views to 3D」(MIT) をもとにしています
-- AI モデル(Pixal3D / TRELLIS.2 / MoGe / BiRefNet / DINOv3)はそれぞれの作者のライセンスに従います(Hugging Face の各ページを確認してください)
+- AI モデル(Pixal3D / TRELLIS.2 / MoGe / BiRefNet / DINOv3 / Animagine XL 4.0(CreativeML Open RAIL++-M)/ ControlNet Union ProMax(Apache-2.0)/ Real-ESRGAN)はそれぞれの作者のライセンスに従います(Hugging Face の各ページを確認してください)
 - 3D 表示: three.js(MIT, `web/vendor/LICENSE-three.txt`)

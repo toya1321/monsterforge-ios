@@ -114,7 +114,9 @@ a.dl{display:block;text-align:center;text-decoration:none}
         3D画面の点(関節)をドラッグして体に合わせます。正面・横から見ると合わせやすいです。</div>
       <label class="row"><span>仕上がり</span><select id="look2"><option value="toon">アニメ調3D(トゥーン)</option><option value="paint">元の絵のタッチのまま</option></select></label>
       <label class="row"><span>表面のなめらかさ</span><select id="smooth2"><option value="0">なし</option><option value="1">弱</option><option value="2">中(標準)</option><option value="3">強</option></select></label>
-      <div class="checks"><label><input type="checkbox" id="hiface2" checked>顔を絵の解像度で作る</label></div>
+      <div class="checks"><label><input type="checkbox" id="hiface2" checked>顔を絵の解像度で作る</label><label><input type="checkbox" id="animeface2" checked>顔をAIでアニメ調に描き直す</label></div>
+      <label class="row"><span>顔の描き直し方</span><select id="fden2"><option value="0.35">元の絵に忠実</option><option value="0.5">標準</option><option value="0.65">アニメ調を強く</option></select></label>
+      <div class="btns"><button id="faceseed">顔を別パターンで描き直す</button></div>
       <div class="checks"><label><input type="checkbox" id="paint2" checked>元の絵の色を焼き込む</label><label><input type="checkbox" id="sym" checked>左右対称に動かす</label><label><input type="checkbox" id="xray" checked>透かして表示</label></div>
       <div class="btns"><button id="autobtn">関節を自動配置しなおす</button><button id="regenbtn">3Dモデルを作り直す</button></div>
       <button class="main" id="rigbtn">ボーンとモーションを作成</button>
@@ -261,7 +263,7 @@ async function refreshStatus(){try{status=await api('/api/status')}catch(e){stat
   const c=$('chips');c.innerHTML='';const add=(t,cls)=>{const s=document.createElement('span');s.className='chip '+(cls||'');s.textContent=t;c.appendChild(s)};
   add(status.comfy?'ComfyUI 接続中':'ComfyUI 未接続',status.comfy?'ok':'bad');
   if(status.gpu?.name)add(status.gpu.name.replace(/^cuda:\d+\s*/,'').replace(/ : .*/,'').slice(0,32)+(status.gpu.vram?` ${(status.gpu.vram/2**30).toFixed(0)}GB`:''));
-  const m=status.models||{};add(m.common&&m.single?'1枚用AI ✓':'1枚用AI 未導入',m.common&&m.single?'ok':'bad');add(m.common&&m.multi?'多視点AI ✓':'多視点AI 未導入',m.common&&m.multi?'ok':'bad');
+  const m=status.models||{};add(m.common&&m.single?'1枚用AI ✓':'1枚用AI 未導入',m.common&&m.single?'ok':'bad');add(m.anime?'アニメ顔AI ✓':'アニメ顔AI 未導入',m.anime?'ok':'bad');add(m.common&&m.multi?'多視点AI ✓':'多視点AI 未導入',m.common&&m.multi?'ok':'bad');
   if(status.templates&&!$('kind').options.length)for(const sel of [$('kind'),$('kind2')])for(const [k,v] of Object.entries(status.templates)){const o=document.createElement('option');o.value=k;o.textContent=v.label;sel.appendChild(o)}
   checkGen()}
 setInterval(refreshStatus,5000);
@@ -289,9 +291,9 @@ async function tick(){if(!cur)return;let d;try{d=await api(`/api/project/${cur}`
   $('setcard').classList.toggle('hidden',!canEdit||(st==='done'&&!editMode));
   $('paintcard').classList.toggle('hidden',$('setcard').classList.contains('hidden'));$('donecard').classList.toggle('hidden',!(st==='done'&&d.files['rigged.glb']&&!editMode));
   if(!document.activeElement||!['kind2','height2'].includes(document.activeElement.id)){
-    $('kind2').value=s.kind||'humanoid';$('wings2').checked=!!s.wings;$('tail2').checked=!!s.tail;$('skirt2').checked=!!s.skirt;$('paint2').checked=s.paint!==false;$('smooth2').value=String(s.smooth??2);$('look2').value=s.look||'toon';curLook=s.look||'toon';$('hiface2').checked=s.hiface!==false;$('newlegs2').checked=s.newlegs!==false;$('height2').value=s.height||1.7}
+    $('kind2').value=s.kind||'humanoid';$('wings2').checked=!!s.wings;$('tail2').checked=!!s.tail;$('skirt2').checked=!!s.skirt;$('paint2').checked=s.paint!==false;$('smooth2').value=String(s.smooth??2);$('look2').value=s.look||'toon';$('animeface2').checked=s.animeface!==false;$('fden2').value=String(s.face_denoise??0.5);curLook=s.look||'toon';$('hiface2').checked=s.hiface!==false;$('newlegs2').checked=s.newlegs!==false;$('height2').value=s.height||1.7}
   const want=busy?null:(st==='done'&&!editMode&&d.files['rigged.glb'])?'rigged':(canEdit?'markers':null);
-  const key=want+':'+(m.rev||0)+':'+(m.markers?JSON.stringify(Object.keys(m.markers).length):'')+':'+[s.kind,s.wings,s.tail,s.skirt,s.newlegs,s.yaw,s.up,s.height,s.paint,s.mirror,s.smooth,s.hiface,s.look].join(',')+':'+(want==='rigged'?(m.clips||[]).join():'');
+  const key=want+':'+(m.rev||0)+':'+(m.markers?JSON.stringify(Object.keys(m.markers).length):'')+':'+[s.kind,s.wings,s.tail,s.skirt,s.newlegs,s.yaw,s.up,s.height,s.paint,s.mirror,s.smooth,s.hiface,s.look,s.animeface,s.face_denoise,s.face_seed].join(',')+':'+(want==='rigged'?(m.clips||[]).join():'');
   if(want&&key!==shown){shown=key;
     if(want==='markers'){editing=true;await loadGLB(`/api/project/${cur}/file/norm.glb`,{xray:$('xray').checked});markers=JSON.parse(JSON.stringify(m.markers||{}));bones=d.bones;labels=d.labels;buildMarkers();setupPaint();
       mGroup.visible=!paint.on;$('legend').style.display='block';$('legend').innerHTML='<span style="color:#ffc247">●</span> 胴体 <span style="color:#4fb3ff">●</span> 左 <span style="color:#ff6b8a">●</span> 右 <span style="color:#b98bff">●</span> 翼 <span style="color:#7be0a0">●</span> 尻尾 ・ 点をドラッグして調整';
@@ -311,6 +313,8 @@ $('xray').onchange=()=>setXray($('xray').checked);
 async function setSetting(o){await post(`/api/project/${cur}/settings`,o);shown=null;editMode=true;tick()}
 $('kind2').onchange=()=>setSetting({kind:$('kind2').value});$('wings2').onchange=()=>setSetting({wings:$('wings2').checked});
 $('tail2').onchange=()=>setSetting({tail:$('tail2').checked});$('skirt2').onchange=()=>setSetting({skirt:$('skirt2').checked});$('newlegs2').onchange=()=>setSetting({newlegs:$('newlegs2').checked});
+$('animeface2').onchange=()=>setSetting({animeface:$('animeface2').checked});$('fden2').onchange=()=>setSetting({face_denoise:+$('fden2').value});
+$('faceseed').onclick=()=>setSetting({face_seed:(curData.meta.settings.face_seed||1)+1});
 $('look2').onchange=()=>setSetting({look:$('look2').value});
 $('smooth2').onchange=()=>setSetting({smooth:+$('smooth2').value});$('hiface2').onchange=()=>setSetting({hiface:$('hiface2').checked});
 $('paint2').onchange=()=>setSetting({paint:$('paint2').checked});

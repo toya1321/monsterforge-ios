@@ -72,7 +72,7 @@ def models_status():
     base = os.path.join(CFG["comfy_dir"], "ComfyUI", "models")
     out = {}
     for group, lst in (("common", comfy.MODELS_COMMON), ("single", comfy.MODELS_SINGLE), ("multi", comfy.MODELS_MULTI),
-                       ("trellis", comfy.MODELS_TRELLIS), ("upscale", [comfy.UPSCALER])):
+                       ("trellis", comfy.MODELS_TRELLIS), ("upscale", [comfy.UPSCALER]), ("anime", [comfy.ANIME_CKPT, comfy.ANIME_CN])):
         out[group] = all(os.path.exists(os.path.join(base, d, f)) for d, f, _ in lst)
     return out
 
@@ -160,13 +160,47 @@ def with_face(pid, mesh, m, s, markers):
                 except Exception as e:
                     status(pid, log=f"AI拡大はスキップ: {e}")
             n_img = len(mesh.images)
+            enh = anime_face_fn(pid, s) if s.get("look", "toon") == "toon" else None
             texproj.face_decal(mesh, P["front"], nk + (ht - nk) * 0.5, 0.55 * np.linalg.norm(ht - nk), log=lambda t: status(pid, log=t),
-                               hires_path=hp if os.path.exists(hp) else None)
-            if s.get("look", "toon") == "toon" and len(mesh.images) > n_img:
+                               hires_path=hp if os.path.exists(hp) else None, enhance=enh)
+            if s.get("look", "toon") == "toon" and len(mesh.images) > n_img and not getattr(mesh, "_face_enhanced", False):
                 texproj.toonify_model(mesh, log=lambda t: None, only={len(mesh.images) - 1}, face=True)
         except Exception as e:
             status(pid, log=f"顔の高精細化をスキップ: {e}")
     return apply_edits(pid, mesh)
+
+
+def anime_models_ok():
+    base = os.path.join(CFG["comfy_dir"], "ComfyUI", "models")
+    return all(os.path.exists(os.path.join(base, d, f)) for d, f, _ in (comfy.ANIME_CKPT, comfy.ANIME_CN))
+
+
+def anime_face_fn(pid, s):
+    """returns a function crop-image -> anime-game face (Animagine XL img2img + lineart ControlNet), cached per crop"""
+    if not s.get("animeface", True) or not anime_models_ok():
+        return None
+
+    def run(img):
+        import hashlib
+        from PIL import Image
+        b = io.BytesIO(); img.save(b, "PNG"); raw = b.getvalue()
+        den = float(s.get("face_denoise", 0.5)); seed = int(s.get("face_seed", 1))
+        key = hashlib.sha1(raw + f"{den}:{seed}".encode()).hexdigest()[:16]
+        cf = os.path.join(pdir(pid), f"animeface_{key}.png")
+        if not os.path.exists(cf):
+            if not COMFY.alive():
+                status(pid, log="ComfyUIが起動していないので、アニメ顔の描き直しはスキップ")
+                return None
+            status(pid, msg="顔をアニメ調に描き直し中(AI、1分ほど)", log="顔をアニメ調に描き直し中(Animagine XL)")
+            W, H = img.size; k = 1024 / max(W, H)
+            w8, h8 = max(64, int(W * k) // 64 * 64), max(64, int(H * k) // 64 * 64)
+            src = img.resize((w8, h8), Image.LANCZOS)
+            sb = io.BytesIO(); src.save(sb, "PNG"); lb = io.BytesIO(); texproj.lineart(src).save(lb, "PNG")
+            out = COMFY.anime_face(sb.getvalue(), lb.getvalue(), f"mf_{pid}_face_{key}", seed=seed, denoise=den)
+            open(cf, "wb").write(out)
+            status(pid, log="顔の描き直し完了")
+        return Image.open(cf)
+    return run
 
 
 def tex_slots(mesh):
@@ -564,9 +598,10 @@ class H(BaseHTTPRequestHandler):
                 m = load_meta(pid); s = settings_of(m)
                 if act == "settings":
                     regrab = False; reprep = False
-                    for k in ("kind", "wings", "tail", "skirt", "yaw", "up", "height", "paint", "newlegs", "mirror", "smooth", "hiface", "look"):
+                    for k in ("kind", "wings", "tail", "skirt", "yaw", "up", "height", "paint", "newlegs", "mirror", "smooth", "hiface", "look",
+                              "animeface", "face_denoise", "face_seed"):
                         if k in j and j[k] != s.get(k):
-                            if k in ("paint", "newlegs", "skirt", "smooth", "hiface", "look"):
+                            if k in ("paint", "newlegs", "skirt", "smooth", "hiface", "look", "animeface", "face_denoise", "face_seed"):
                                 reprep = True
                             else:
                                 regrab = True
