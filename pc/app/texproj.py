@@ -376,7 +376,7 @@ def _make_plan(Psamp, Csamp, path, R, wt, rgb_s=None, mask_s=None):
                 fdx=fdx, fdy=fdy, fs=mask_s.shape[0] / rgb.shape[0], edge=edge, iou=iou, H=H)
 
 
-def _lookup(pl, pos, eps=0.012, use_seams=True):
+def _lookup(pl, pos, eps=0.012, use_seams=True, use_flow=True):
     """3D points (model space) -> picture pixel coords, visibility, seam flag"""
     p = pos @ pl["R"].T; rgb = pl["rgb"]
     px = (p[:, 0] - pl["lo"][0]) / pl["cs"]; py = (pl["lo"][1] - p[:, 1]) / pl["cs"]
@@ -386,8 +386,14 @@ def _lookup(pl, pos, eps=0.012, use_seams=True):
     seam = pl["edge"][hj, hi] if use_seams else np.zeros(len(p), bool)
     fs = pl["fs"]
     cx_, cy_ = px * fs, py * fs
-    px = px + ndimage.map_coordinates(pl["fdx"], [cy_, cx_], order=1, mode="nearest") / fs
-    py = py + ndimage.map_coordinates(pl["fdy"], [cy_, cx_], order=1, mode="nearest") / fs
+    if use_flow == "rigid" and "rigid" in pl:   # one shift + scale for the whole face: aligned, never distorted
+        sc_, mn_, mf_ = pl["rigid"]
+        px = mf_[0] + sc_ * (px - mn_[0]); py = mf_[1] + sc_ * (py - mn_[1])
+        cx_ = cy_ = None
+    elif not use_flow:          # plain projection: keeps the drawing's proportions exactly
+        cx_ = cy_ = None
+    px = px if cx_ is None else px + ndimage.map_coordinates(pl["fdx"], [cy_, cx_], order=1, mode="nearest") / fs
+    py = py if cx_ is None else py + ndimage.map_coordinates(pl["fdy"], [cy_, cx_], order=1, mode="nearest") / fs
     inb = (px >= 0) & (py >= 0) & (px < rgb.shape[1] - 1) & (py < rgb.shape[0] - 1)
     ii = np.clip(px.astype(int), 0, rgb.shape[1] - 1); jj = np.clip(py.astype(int), 0, rgb.shape[0] - 1)
     vis = inb & occl & pl["mask"][jj, ii]
@@ -586,6 +592,15 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
     pl = _make_plan(Psamp, Csamp, pic_path, R, 1.0)
     rgb_full = pl["rgb"]
     centre = np.asarray(centre, float)
+    # where the per-pixel alignment puts the face on average (position and size only)
+    fz = np.linalg.norm((Psamp - centre) * [1, 1, 0.7], axis=1) < radius * 0.8
+    if fz.sum() > 50:
+        ax, ay, _, _ = _lookup(pl, Psamp[fz], use_flow=False)
+        bx, by, _, _ = _lookup(pl, Psamp[fz])
+        A = np.stack([ax, ay], 1); B = np.stack([bx, by], 1)
+        mn, mf = A.mean(0), B.mean(0)
+        sc_ = float(np.clip(((A - mn) * (B - mf)).sum() / max(((A - mn) ** 2).sum(), 1e-9), 0.85, 1.15))
+        pl["rigid"] = (sc_, mn, mf)
     from scipy.spatial import cKDTree
     _ctree = cKDTree(Psamp)
     sel_all = []
@@ -598,12 +613,16 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
         fn /= np.linalg.norm(fn, axis=1, keepdims=True) + 1e-12
         near = np.linalg.norm((c - centre) * [1, 1, 0.7], axis=1) < radius
         # generous depth test: eye sockets and mouth sit a little behind the cheeks
-        px, py, vis, seam = _lookup(pl, c, eps=0.05, use_seams=False)
-        sel = near & (fn[:, 2] > 0.25) & vis
+        px, py, vis, seam = _lookup(pl, c, eps=0.05, use_seams=False, use_flow="rigid")
+        # the inner face takes every forward-ish face: creases at the eyes/nose must not leave slits that show
+        # the generator's own (different) eyes through the drawing
+        inner = np.linalg.norm((c - centre) * [1, 1, 0.7], axis=1) < radius * 0.62
+        sel = near & ((fn[:, 2] > 0.25) | (inner & (fn[:, 2] > -0.3))) & vis
         # towards the rim of the head the picture shows what is IN FRONT (hair over the ears): where the
         # drawing's colour there disagrees strongly with the model's own colour, keep the model's
         # only out at the sides of the head (ears), never across the eyes/brows
-        rim = sel & (np.abs(c[:, 0] - centre[0]) > 0.62 * radius)
+        # (ears face sideways; the corners of wide-set eyes face forwards and must keep the drawing)
+        rim = sel & (np.abs(c[:, 0] - centre[0]) > 0.62 * radius) & (np.abs(fn[:, 0]) > 0.55)
         if rim.any():
             ix = np.clip(np.round(py[rim]).astype(int), 0, rgb_full.shape[0] - 1)
             jx = np.clip(np.round(px[rim]).astype(int), 0, rgb_full.shape[1] - 1)
@@ -621,7 +640,7 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
     for p, sel in zip(model.prims, sel_all):
         if sel.any():
             v = np.unique(p.idx.reshape(-1, 3)[sel])
-            px, py, _, _ = _lookup(pl, p.pos[v]); pts.append(np.stack([px, py], 1))
+            px, py, _, _ = _lookup(pl, p.pos[v], use_flow="rigid"); pts.append(np.stack([px, py], 1))
     pts = np.concatenate(pts)
     x0, y0 = np.floor(pts.min(0)) - 4; x1, y1 = np.ceil(pts.max(0)) + 4
     x0 = max(0, x0); y0 = max(0, y0); x1 = min(rgb_full.shape[1], x1); y1 = min(rgb_full.shape[0], y1)
@@ -671,7 +690,7 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
         F = p.idx.reshape(-1, 3)
         Fs = F[sel]; v, inv = np.unique(Fs, return_inverse=True)
         q = _g.Prim(); q.pos = p.pos[v].copy(); q.nrm = None if p.nrm is None else p.nrm[v].copy()
-        px, py, _, _ = _lookup(pl, q.pos)
+        px, py, _, _ = _lookup(pl, q.pos, use_flow="rigid")
         q.uv = np.stack([(px - x0) / (x1 - x0), (py - y0) / (y1 - y0)], 1).astype(np.float32)
         q.idx = inv.reshape(-1).astype(np.uint32); q.material = mi
         new.append(q)
