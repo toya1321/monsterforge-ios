@@ -875,3 +875,66 @@ def lineart(img):
     ln = np.clip((local - L - 10) / 25, 0, 1)
     ln = ndimage.gaussian_filter(ln, 0.8)
     return Image.fromarray((np.clip(ln * 1.4, 0, 1) * 255).astype(np.uint8)).convert("RGB")
+
+
+def clean_skin(model, skin_srgb, hair_srgb, log=print, frac=0.62):
+    """stray hair-coloured specks and streaks on bare skin (chest, ears...): the generator paints them where
+    hair hangs nearby. A hair-coloured texel whose surroundings on the body are mostly skin becomes skin
+    (the local skin colour, so the shading stays). Real hair - big connected masses - is never touched."""
+    skin = _srgb2lab(np.clip(np.asarray(skin_srgb, float)[None], 0, 1))[0]
+    hair = _srgb2lab(np.clip(np.asarray(hair_srgb, float)[None], 0, 1))[0]
+    if np.linalg.norm(skin - hair) < 25:
+        return 0
+    allP = model.all_pos; H = allP[:, 1].max() - allP[:, 1].min()
+    cs = 0.008 * H; lo = allP.min(0) - cs; n = np.ceil((allP.max(0) - lo) / cs).astype(int) + 2
+    changed = 0
+    for s in {(_image_of(model, p)) for p in model.prims} - {None}:
+        prims = [p for p in model.prims if _image_of(model, p) == s and p.uv is not None
+                 and (model.materials[p.material].get("name") or "") != "mf_face"]
+        if not prims:
+            continue
+        img = np.asarray(Image.open(io.BytesIO(model.image_bytes[s])).convert("RGB")).astype(np.float32) / 255
+        th, tw = img.shape[:2]
+        Ys, Xs, Ps = [], [], []
+        for p in prims:
+            t = _texels(p, tw, th)
+            if t is None:
+                continue
+            ty, tx, tri, bary = t
+            F = p.idx.reshape(-1, 3)
+            Ps.append(np.einsum("nk,nkj->nj", bary, p.pos[F[tri]])); Ys.append(ty); Xs.append(tx)
+        if not Ps:
+            continue
+        ty = np.concatenate(Ys); tx = np.concatenate(Xs); X = np.concatenate(Ps)
+        col = img[ty, tx]; lab = _srgb2lab(col)
+        ds = np.linalg.norm(lab - skin, axis=1); dh = np.linalg.norm(lab - hair, axis=1)
+        is_skin = (ds < 22) & (ds < dh); is_hair = (dh < 30) & (dh < ds * 0.8)
+        ij = np.clip(((X - lo) / cs).astype(int), 0, n - 1)
+        S = np.zeros(n, np.float32); Hh = np.zeros(n, np.float32)
+        np.add.at(S, (ij[is_skin, 0], ij[is_skin, 1], ij[is_skin, 2]), 1)
+        np.add.at(Hh, (ij[is_hair, 0], ij[is_hair, 1], ij[is_hair, 2]), 1)
+        sc = np.zeros(n + [3], np.float32) if False else np.zeros(tuple(n) + (3,), np.float32)
+        for k in range(3):
+            np.add.at(sc[..., k], (ij[is_skin, 0], ij[is_skin, 1], ij[is_skin, 2]), col[is_skin, k])
+        from scipy import ndimage
+        Sb = ndimage.uniform_filter(S, 5); Hb = ndimage.uniform_filter(Hh, 5)
+        scb = np.stack([ndimage.uniform_filter(sc[..., k], 5) for k in range(3)], -1)
+        cell = (ij[:, 0], ij[:, 1], ij[:, 2])
+        fs = Sb[cell] / np.maximum(Sb[cell] + Hb[cell], 1e-6)
+        fix = is_hair & (fs > frac) & (Sb[cell] > 0)
+        # also the soft fringe of such a speck (between hair and skin colour)
+        if not fix.any():
+            continue
+        newc = scb[cell][fix] / np.maximum(Sb[cell][fix, None], 1e-6)
+        img[ty[fix], tx[fix]] = np.clip(newc, 0, 1)
+        # widen by one texel so no hair-coloured rim stays
+        m = np.zeros((th, tw), bool); m[ty[fix], tx[fix]] = True
+        ring = ndimage.binary_dilation(m, iterations=2) & ~m
+        if ring.any():
+            blur = ndimage.uniform_filter(img, (5, 5, 1))
+            img[ring] = 0.5 * img[ring] + 0.5 * blur[ring]
+        buf = io.BytesIO(); Image.fromarray((img * 255 + 0.5).astype(np.uint8)).save(buf, "PNG")
+        model.image_bytes[s] = buf.getvalue(); changed += int(fix.sum())
+    if changed:
+        log(f"肌に付いた髪の色を肌色に直しました({changed} 画素)")
+    return changed

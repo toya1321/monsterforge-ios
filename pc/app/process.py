@@ -106,9 +106,11 @@ def skirt_masks(m, skel, n_orig):
                 elif n.endswith("UpperLeg"):
                     mk[j] = 0.35
         else:
+            both = p.pos[:, 0].min() < -0.02 and p.pos[:, 0].max() > 0.02      # one mesh for both legs + crotch
             side = "Left" if p.pos[:, 0].mean() > 0 else "Right"
             for j, n in enumerate(names):
-                mk[j] = 1.0 if (n == "Hips" or (n.startswith(side) and n.endswith(("UpperLeg", "LowerLeg", "Foot")))) else 0.0
+                leg = n.endswith(("UpperLeg", "LowerLeg", "Foot", "Toes"))
+                mk[j] = 1.0 if (n == "Hips" or (leg and (both or n.startswith(side)))) else 0.0
         masks.append(mk)
     return masks
 

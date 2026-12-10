@@ -13,6 +13,14 @@ except ImportError as e:
     if not window:
         input()
     sys.exit(1)
+try:
+    import skimage  # noqa: F401  (smooth legs under skirts)
+except ImportError:
+    import subprocess, threading
+    # install it quietly in the background; until then the simpler legs are used
+    threading.Thread(target=lambda: subprocess.run([sys.executable, "-s", "-m", "pip", "install", "-q", "scikit-image"],
+                                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)), daemon=True).start()
 from app.server import main
 
 if __name__ == "__main__":

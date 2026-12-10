@@ -39,6 +39,8 @@ $py = Join-Path $cu "python_embeded\python.exe"
 Write-Host "`n[2/4] 部品の確認" -ForegroundColor Cyan
 & $py -s -c "import numpy, scipy, PIL" 2>$null
 if ($LASTEXITCODE -ne 0) { & $py -s -m pip install numpy scipy pillow }
+& $py -s -c "import skimage" 2>$null
+if ($LASTEXITCODE -ne 0) { & $py -s -m pip install scikit-image }
 
 # 3. models
 Write-Host "`n[3/4] AIモデルのダウンロード(合計 約15GB。途中で止まっても再実行で続きから)" -ForegroundColor Cyan

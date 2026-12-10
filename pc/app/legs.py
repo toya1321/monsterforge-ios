@@ -149,6 +149,93 @@ def build_leg(hip, knee, ankle, toe, side):
     return _merge(parts)
 
 
+# ---------------------------------------------------------------- smooth legs (implicit surface)
+def _rcone(P, a, b, ra, rb):
+    """distance to a round cone from a (radius ra) to b (radius rb), good enough for blending"""
+    ab = b - a; t = np.clip(((P - a) @ ab) / max(ab @ ab, 1e-12), 0, 1)
+    return np.linalg.norm(P - (a + t[:, None] * ab), axis=1) - (ra + t * (rb - ra))
+
+
+def _smin(a, b, k):
+    h = np.clip(0.5 + 0.5 * (b - a) / k, 0, 1)
+    return b * (1 - h) + a * h - k * h * (1 - h)
+
+
+def build_legs_smooth(M, top_y, voxel=None):
+    """both bare legs, the crotch and the feet with toes as ONE smooth surface (no seams, no facets).
+    Returns (V, N, F) or None when scikit-image is missing."""
+    try:
+        from skimage.measure import marching_cubes
+    except Exception:
+        return None
+    ul, ur = M["upleg_L"], M["upleg_R"]
+    L = np.linalg.norm(M["knee_L"] - ul) + np.linalg.norm(M["ankle_L"] - M["knee_L"])
+    vox = voxel or 0.011 * L
+    pts = np.array([M[k + s] for k in ("upleg_", "knee_", "ankle_", "toe_") for s in "LR"])
+    lo = pts.min(0) - 0.25 * L; hi = pts.max(0) + 0.25 * L
+    lo[1] = -2 * vox; hi[1] = top_y + 2 * vox
+    nx, ny, nz = np.ceil((hi - lo) / vox).astype(int) + 1
+    gx, gy, gz = np.meshgrid(lo[0] + np.arange(nx) * vox, lo[1] + np.arange(ny) * vox, lo[2] + np.arange(nz) * vox, indexing="ij")
+    P = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], 1)
+    up = np.array([0, 1.0, 0])
+    D = np.full(len(P), 1e9)
+    # crotch / hips: a soft wide capsule between the two hip joints
+    pel_c = (ul + ur) * 0.5 + up * 0.03 * L
+    D = _rcone(P, pel_c + (ul - pel_c) * 1.2, pel_c + (ur - pel_c) * 1.2, 0.115 * L, 0.115 * L)
+    for s, side in (("L", 1), ("R", -1)):
+        hip, knee, ankle, toe = (np.asarray(M[k + s], float) for k in ("upleg_", "knee_", "ankle_", "toe_"))
+        f = toe - ankle; f[1] = 0; f = f / (np.linalg.norm(f) + 1e-12) if np.linalg.norm(f) > 1e-6 else np.array([0, 0, 1.0])
+        lat = np.cross(up, f); inner = -lat * side
+        top = hip + (hip - knee) * 0.25
+        midt = hip + (knee - hip) * 0.45; calf = knee + (ankle - knee) * 0.3
+        # one tapered chain (plain min of segments that share end radii: no bulges where they meet)
+        chain = [(top, 0.112), (hip, 0.11), (midt, 0.09), (knee, 0.06), (calf, 0.064), (ankle, 0.04)]
+        d = np.full(len(P), 1e9)
+        for (a, ra), (b, rb) in zip(chain[:-1], chain[1:]):
+            d = np.minimum(d, _rcone(P, a, b, ra * L, rb * L))
+        # foot: a solid wedge - heel, a high instep under the ankle, down to the ball - then toes
+        Lf = 0.34 * L; g = 0.0
+        base = np.array([ankle[0], g, ankle[2]])
+        heel = base - f * 0.13 * Lf + up * 0.075 * Lf
+        inst = base + f * 0.2 * Lf + up * 0.17 * Lf
+        ball = base + f * 0.62 * Lf + inner * 0.03 * Lf + up * 0.075 * Lf
+        d = _smin(d, _rcone(P, ankle, base + up * 0.2 * Lf, 0.04 * L, 0.13 * Lf), 0.02 * L)
+        d = _smin(d, _rcone(P, heel, base + f * 0.05 * Lf + up * 0.12 * Lf, 0.085 * Lf, 0.14 * Lf), 0.02 * L)
+        d = _smin(d, _rcone(P, base + f * 0.05 * Lf + up * 0.12 * Lf, inst, 0.14 * Lf, 0.13 * Lf), 0.02 * L)
+        d = _smin(d, _rcone(P, inst, ball, 0.13 * Lf, 0.11 * Lf), 0.02 * L)
+        d = _smin(d, _rcone(P, heel + f * 0.1 * Lf, ball - inner * 0.1 * Lf, 0.08 * Lf, 0.09 * Lf), 0.02 * L)
+        for r, ln, off in ((0.055, 0.25, 0.11), (0.04, 0.22, 0.03), (0.037, 0.2, -0.035), (0.034, 0.18, -0.095), (0.031, 0.15, -0.15)):
+            b0 = ball + inner * off * Lf + f * 0.02 * Lf - up * 0.02 * Lf
+            tip = b0 + f * ln * Lf - up * 0.015 * Lf
+            d = _smin(d, _rcone(P, b0, tip, r * Lf, r * 0.85 * Lf), 0.012 * L)
+        D = _smin(D, d, 0.04 * L)
+    D = np.maximum(D, -P[:, 1])                     # flat soles
+    D = np.maximum(D, P[:, 1] - top_y)              # stop under the skirt lining
+    vol = D.reshape(nx, ny, nz)
+    if vol.min() > 0:
+        return None
+    from scipy import ndimage
+    vol = ndimage.gaussian_filter(vol, 0.8)          # no voxel steps
+    V, F, N, _ = marching_cubes(vol, 0.0, spacing=(vox, vox, vox))
+    V = V + lo
+    # Taubin smoothing (keeps the volume) and fresh normals
+    from scipy import sparse
+    n_ = len(V); E = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
+    A = sparse.coo_matrix((np.ones(len(E) * 2), (np.r_[E[:, 0], E[:, 1]], np.r_[E[:, 1], E[:, 0]])), shape=(n_, n_)).tocsr()
+    A.data[:] = 1; deg = np.asarray(A.sum(1)).ravel(); deg[deg == 0] = 1
+    flat = V[:, 1] < 0.004 * L
+    for lam in (0.5, -0.53) * 8:
+        D_ = (A @ V) / deg[:, None] - V
+        V = V + lam * D_
+        V[flat, 1] = 0.0
+    fn = np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]])
+    N = np.zeros_like(V)
+    for k in range(3):
+        np.add.at(N, F[:, k], fn)
+    N /= np.linalg.norm(N, axis=1, keepdims=True) + 1e-12
+    return V.astype(np.float32), N.astype(np.float32), F
+
+
 # ---------------------------------------------------------------- hidden-part removal
 def _visible_faces(cent, H, res=400, surf=None):
     """face centroids seen from front / back / left / right. The depth of each view comes from dense
@@ -280,22 +367,27 @@ def replace_hidden_legs(model, markers, skin_srgb, log=print, lining=None):
     model.materials.append({"name": "legs_skin", "pbrMetallicRoughness": {"baseColorFactor": [*map(float, lin), 1.0],
                                                                           "metallicFactor": 0.0, "roughnessFactor": 0.65}})
     mi = len(model.materials) - 1
-    for s, side in (("L", 1), ("R", -1)):
-        # start the thigh a little below the hip joint so it stays inside the skirt
-        top = M["upleg_" + s] + (M["upleg_" + s] - M["knee_" + s]) * 0.2   # up into the lining
-        V, N, F = build_leg(top, M["knee_" + s], M["ankle_" + s], M["toe_" + s], side)
-        F = fix_winding(V, N, F)
+    yd = 0.5 * (M["upleg_L"][1] + hip_y)
+    smooth = build_legs_smooth(M, yd + 0.015 * H)
+    if smooth is not None:
+        V, N, F = smooth
         pr = glb.Prim(); pr.pos = V; pr.nrm = N; pr.idx = F.reshape(-1).astype(np.uint32); pr.material = mi
         model.prims.append(pr)
-    # the crotch: a rounded pelvis joining the tops of the thighs (under the lining)
-    model.materials.append({"name": "legs_pelvis", "pbrMetallicRoughness": {"baseColorFactor": [*map(float, lin), 1.0],
-                                                                            "metallicFactor": 0.0, "roughnessFactor": 0.65}})
-    ul, ur = M["upleg_L"], M["upleg_R"]
-    pc = (ul + ur) * 0.5; half = abs(ul[0] - ur[0]) * 0.5
-    V, N, F = _ellipsoid(pc + [0, 0.01 * L, 0], np.eye(3), [half + 0.1 * L, 0.11 * L, 0.115 * L])
-    F = fix_winding(V, N, F)
-    pr = glb.Prim(); pr.pos = V; pr.nrm = N; pr.idx = F.reshape(-1).astype(np.uint32); pr.material = len(model.materials) - 1
-    model.prims.append(pr)
+    else:
+        for s, side in (("L", 1), ("R", -1)):
+            top = M["upleg_" + s] + (M["upleg_" + s] - M["knee_" + s]) * 0.2   # up into the lining
+            V, N, F = build_leg(top, M["knee_" + s], M["ankle_" + s], M["toe_" + s], side)
+            F = fix_winding(V, N, F)
+            pr = glb.Prim(); pr.pos = V; pr.nrm = N; pr.idx = F.reshape(-1).astype(np.uint32); pr.material = mi
+            model.prims.append(pr)
+        model.materials.append({"name": "legs_pelvis", "pbrMetallicRoughness": {"baseColorFactor": [*map(float, lin), 1.0],
+                                                                                "metallicFactor": 0.0, "roughnessFactor": 0.65}})
+        ul, ur = M["upleg_L"], M["upleg_R"]
+        pc = (ul + ur) * 0.5; half = abs(ul[0] - ur[0]) * 0.5
+        V, N, F = _ellipsoid(pc + [0, 0.01 * L, 0], np.eye(3), [half + 0.1 * L, 0.11 * L, 0.115 * L])
+        F = fix_winding(V, N, F)
+        pr = glb.Prim(); pr.pos = V; pr.nrm = N; pr.idx = F.reshape(-1).astype(np.uint32); pr.material = len(model.materials) - 1
+        model.prims.append(pr)
     # close the skirt above the thighs with a lining (a disc that fits the skirt's inside), so looking up the
     # skirt shows cloth and bare legs, not the hollow body
     yd = 0.5 * (M["upleg_L"][1] + hip_y)

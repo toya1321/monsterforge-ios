@@ -135,6 +135,33 @@ def model_for(pid, m, s):
     return mesh
 
 
+def clean_skin_cached(pid, mesh, s, ht, nk):
+    """hair-coloured specks on bare skin -> skin (cached per texture + colours)"""
+    import numpy as np, hashlib
+    hr = np.linalg.norm(ht - nk)
+    Pc, _, Cc = texproj.sample_colours(mesh, 200000)
+    sel = (np.linalg.norm(Pc - ht, axis=1) < 0.35 * hr) & (Pc[:, 1] > ht[1] - 0.25 * hr)
+    if sel.sum() < 50:
+        return
+    hair = np.median(Cc[sel], 0); skin = np.asarray(s.get("skin") or [1.0, 0.85, 0.75])
+    idxs = [i for i, b in enumerate(mesh.image_bytes) if b is not None]
+    h = hashlib.sha1(b"".join(mesh.image_bytes[i] for i in idxs) + np.round(np.r_[hair, skin], 2).tobytes()).hexdigest()[:16]
+    paths = {i: os.path.join(pdir(pid), f"clean_{h}_{i}.png") for i in idxs}
+    if all(os.path.exists(p) for p in paths.values()):
+        for i, p in paths.items():
+            mesh.image_bytes[i] = open(p, "rb").read()
+        return
+    texproj.clean_skin(mesh, skin, hair, log=lambda t: status(pid, log=t))
+    for f in os.listdir(pdir(pid)):
+        if f.startswith("clean_"):
+            try:
+                os.remove(os.path.join(pdir(pid), f))
+            except OSError:
+                pass
+    for i, p in paths.items():
+        open(p, "wb").write(mesh.image_bytes[i])
+
+
 def with_face(pid, mesh, m, s, markers):
     """drawn face at the picture's full resolution (its own small texture), then the user's own paint edits"""
     P = pics(pid)
@@ -143,6 +170,10 @@ def with_face(pid, mesh, m, s, markers):
             and bool(s.get("mirror")) == bool(s.get("mirror_auto"))):
         import numpy as np
         ht = np.array(markers["head_top"]); nk = np.array(markers["neck"])
+        try:
+            clean_skin_cached(pid, mesh, s, ht, nk)
+        except Exception as ex:
+            status(pid, log=f"(肌の掃除はスキップ: {ex})")
         if s.get("look", "toon") == "toon":      # a clean, round face surface for toon shading
             process.smooth_region(mesh, nk + (ht - nk) * 0.55, 0.45 * np.linalg.norm(ht - nk), 12)
         try:
