@@ -177,6 +177,16 @@ def _dist_to_polyline(P, pts):
     return d
 
 
+def fix_winding(V, N, F):
+    """make every triangle face the way its vertex normals point (three.js culls by winding: a leg wound
+    inside-out shows its far, unlit side - it looks black)"""
+    F = np.asarray(F).reshape(-1, 3).copy()
+    tri = V[F]; fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    flip = np.einsum("ij,ij->i", fn, N[F].sum(1)) < 0
+    F[flip] = F[flip][:, ::-1]
+    return F
+
+
 def _open_skirt(model, M, H, hip_y, log):
     from .rig import sample_surface
     Ps, owner = [], []
@@ -274,8 +284,18 @@ def replace_hidden_legs(model, markers, skin_srgb, log=print, lining=None):
         # start the thigh a little below the hip joint so it stays inside the skirt
         top = M["upleg_" + s] + (M["upleg_" + s] - M["knee_" + s]) * 0.2   # up into the lining
         V, N, F = build_leg(top, M["knee_" + s], M["ankle_" + s], M["toe_" + s], side)
+        F = fix_winding(V, N, F)
         pr = glb.Prim(); pr.pos = V; pr.nrm = N; pr.idx = F.reshape(-1).astype(np.uint32); pr.material = mi
         model.prims.append(pr)
+    # the crotch: a rounded pelvis joining the tops of the thighs (under the lining)
+    model.materials.append({"name": "legs_pelvis", "pbrMetallicRoughness": {"baseColorFactor": [*map(float, lin), 1.0],
+                                                                            "metallicFactor": 0.0, "roughnessFactor": 0.65}})
+    ul, ur = M["upleg_L"], M["upleg_R"]
+    pc = (ul + ur) * 0.5; half = abs(ul[0] - ur[0]) * 0.5
+    V, N, F = _ellipsoid(pc + [0, 0.01 * L, 0], np.eye(3), [half + 0.1 * L, 0.11 * L, 0.115 * L])
+    F = fix_winding(V, N, F)
+    pr = glb.Prim(); pr.pos = V; pr.nrm = N; pr.idx = F.reshape(-1).astype(np.uint32); pr.material = len(model.materials) - 1
+    model.prims.append(pr)
     # close the skirt above the thighs with a lining (a disc that fits the skirt's inside), so looking up the
     # skirt shows cloth and bare legs, not the hollow body
     yd = 0.5 * (M["upleg_L"][1] + hip_y)

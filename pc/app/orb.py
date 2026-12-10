@@ -61,39 +61,20 @@ def replace_orbs(model, markers, samples, log=print):
         if cov < 0.7 or np.linalg.norm(c - h) > r + 0.08 * H or any(np.linalg.norm(c - c2) < r for c2, _ in done):
             continue
         done.append((c, r))
-        # cut out the old orb surface
-        removed = 0
+        # round it off in place: the ball's own surface (on the sphere, facing out) is pulled onto the sphere.
+        # Nothing is cut out - fingers wrapped round it and its painted colours stay as generated.
+        moved = 0
         for p in model.prims:
-            F = p.idx.reshape(-1, 3)
-            if len(F) == 0:
-                continue
-            fc = p.pos[F].mean(1); dd = np.linalg.norm(fc - c, axis=1)
-            kill = dd < r + 2.5 * tol
-            # keep the fingers wrapped round it: only faces whose normal points away from the centre and that
-            # sit on the sphere, or anything inside it
-            fn = np.cross(p.pos[F[:, 1]] - p.pos[F[:, 0]], p.pos[F[:, 2]] - p.pos[F[:, 0]])
-            fn /= np.linalg.norm(fn, axis=1, keepdims=True) + 1e-12
-            on = np.abs(dd - r) < 2.5 * tol
-            kill &= ~on | (np.einsum("ij,ij->i", fn, (fc - c) / np.maximum(dd, 1e-9)[:, None]) > 0.6)
-            kill &= (dd < r - 2.5 * tol) | on
-            if kill.any():
-                p.idx = F[~kill].reshape(-1).astype(np.uint32); removed += int(kill.sum())
-        col = np.array([0.3, 0.6, 0.9])
-        if True:
-            near = np.abs(np.linalg.norm(Pc - c, axis=1) - r) < 2 * tol
-            if near.sum() > 30:
-                C = Cc[near]; lum = C @ [0.3, 0.59, 0.11]
-                sat = C.max(1) - C.min(1)
-                keep = (lum < np.percentile(lum, 85)) & (lum > np.percentile(lum, 10))   # drop baked highlights / dark specks
-                col = np.median(C[keep] if keep.sum() > 10 else C, axis=0)
-        lin = _srgb_to_linear(np.clip(col, 0, 1))
-        model.materials.append({"name": "mf_orb", "pbrMetallicRoughness": {
-            "baseColorFactor": [*map(float, lin), 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.12}})
-        V, N, F = _ellipsoid(c, np.eye(3), [r * 1.005] * 3, nu=48, nv=28)
-        pr = glb.Prim(); pr.pos = V; pr.nrm = N; pr.idx = F.reshape(-1).astype(np.uint32)
-        pr.material = len(model.materials) - 1
-        model.prims.append(pr)
-        log(f"手に持った玉をきれいな球に置き換えました(半径 {r / H * 100:.1f}%H、{removed} 面を置換)")
+            d = p.pos - c; dl = np.linalg.norm(d, axis=1); u = d / np.maximum(dl, 1e-9)[:, None]
+            on = np.abs(dl - r) < 1.5 * tol
+            if p.nrm is not None:
+                on &= np.einsum("ij,ij->i", p.nrm, u) > 0.7
+            if on.any():
+                p.pos = p.pos.copy(); p.pos[on] = c + u[on] * r
+                if p.nrm is not None:
+                    p.nrm = p.nrm.copy(); p.nrm[on] = u[on]
+                moved += int(on.sum())
+        log(f"手に持った玉の形を整えました(半径 {r / H * 100:.1f}%H、{moved} 点)")
     return model
 
 
