@@ -386,3 +386,64 @@ def harmonise(framed, model_file, log=print, max_shift=0.1):
     for m in msgs:
         log(m)
     return out, msgs
+
+
+# ---------------------------------------------------------------- common sense: a humanoid has two arms
+def expected_limbs(poses):
+    """what anyone sees in the front drawing: how many arms (and legs) the character has"""
+    f = poses.get("front")
+    if f is None:
+        return None
+    arms = sum(1 for s in "LR" if f["sc"][KP[f"shoulder_{s}"]] > 0.35 and
+               max(f["sc"][KP[f"elbow_{s}"]], f["sc"][KP[f"wrist_{s}"]]) > 0.35)
+    return {"arms": max(arms, 2) if arms else 2, "legs": 2}
+
+
+def extra_arm_score(P, C, poses, side_facing, masks, hair_rgb=None):
+    """Area of arm-like surface the drawings do not explain (0 = none): thin parts at arm height, beside the
+    body, that are neither on the drawn arms, nor hair, nor wings behind the back. A second copy of an arm
+    built by the generator shows up here; the real arms, bent or straight, do not."""
+    J = joints_3d(P, poses, side_facing, masks)
+    need = [f"{j}_{s}" for s in "LR" for j in ("shoulder", "elbow", "wrist")]
+    if any(k not in J or not J[k][3] for k in need):
+        return None
+    H = P[:, 1].max() - P[:, 1].min()
+    sh = {s: J[f"shoulder_{s}"][0] for s in "LR"}
+    chains = []
+    for s in "LR":
+        pts = [J[f"shoulder_{s}"][0], J[f"elbow_{s}"][0], J[f"wrist_{s}"][0]]
+        if f"hand_{s}" in J and J[f"hand_{s}"][3]:
+            pts.append(J[f"hand_{s}"][0])
+        else:
+            pts.append(pts[-1] + (pts[-1] - pts[-2]) * 0.4)
+        chains.append(np.array(pts))
+    top = max(sh["L"][1], sh["R"][1]) + 0.03 * H
+    waist = min(J["elbow_L"][0][1], J["elbow_R"][0][1]) - 0.05 * H     # the skirt/hips below are not arms
+    zc = 0.5 * (sh["L"][2] + sh["R"][2])
+    half = 0.5 * abs(sh["L"][0] - sh["R"][0])
+
+    def dist_chain(X, c):
+        d = np.full(len(X), np.inf)
+        for a, b in zip(c[:-1], c[1:]):
+            ab = b - a; t = np.clip(((X - a) @ ab) / max(ab @ ab, 1e-12), 0, 1)
+            d = np.minimum(d, np.linalg.norm(X - (a + t[:, None] * ab), axis=1))
+        return d
+    band = (P[:, 1] > waist) & (P[:, 1] < top) & (P[:, 2] > zc - 0.02 * H) & (np.abs(P[:, 0]) > 0.9 * half) \
+        & (np.abs(P[:, 0]) < half + 0.14 * H)        # beside the body, not out on the wings
+    if hair_rgb is not None:
+        band &= np.linalg.norm(C - np.asarray(hair_rgb), axis=1) > 0.18
+    X = P[band]
+    if len(X) == 0:
+        return 0.0
+    near = np.minimum(dist_chain(X, chains[0]), dist_chain(X, chains[1]))
+    # explained: on the drawn arms (or the hand and what it holds), or on the torso (close to the middle)
+    stray = near > 0.06 * H
+    # thin = a limb, not the torso or a skirt: few neighbours across
+    from scipy.spatial import cKDTree
+    Y = X[stray]
+    if len(Y) < 50:
+        return 0.0
+    tree = cKDTree(P)
+    cnt = np.array([len(i) for i in tree.query_ball_point(Y[::max(1, len(Y) // 4000)], 0.05 * H)])
+    thin_frac = float((cnt < np.percentile([len(i) for i in tree.query_ball_point(X[::max(1, len(X) // 4000)], 0.05 * H)], 40)).mean())
+    return float(len(Y) / max(len(P), 1) * thin_frac * 100)

@@ -485,13 +485,24 @@ def generate(pid):
             pics_for_score = {k: views[k] for k in ("front", "back", "side", "side2") if k in views}
             if "side2" in pics_for_score and "side2" not in names:
                 pics_for_score.pop("side2")
-            poses = None
+            poses = None; hair_rgb = None
             try:
                 poses = parts.read_pictures(pics_for_score, ROOT, g.get("side_facing", "right"), os.path.join(d, "poses.json"),
                                             log=lambda t: status(pid, log=t))
                 masks_ = {n: texproj.picture(pics_for_score[n], 512)[1] for n in poses}
                 for t in parts.consistency_warnings(poses, g.get("side_facing", "right"), masks_):
                     status(pid, log="⚠ " + t)
+                exp = parts.expected_limbs(poses)
+                if exp:
+                    status(pid, log=f"絵から判断: 腕 {exp['arms']} 本・足 {exp['legs']} 本の人型として作ります")
+                # hair colour (top of the head in the front picture) - hair locks are not arms
+                try:
+                    import numpy as np
+                    rgbf, mf_ = texproj.picture(pics_for_score["front"], 512)
+                    ys_ = np.nonzero(mf_.any(1))[0]; top_ = mf_[ys_.min():ys_.min() + max(3, (ys_.max() - ys_.min()) // 25)]
+                    hair_rgb = np.median(rgbf[ys_.min():ys_.min() + top_.shape[0]][top_], 0)
+                except Exception:
+                    hair_rgb = None
             except Exception as ex:
                 status(pid, log=f"部位認識はスキップ: {ex}"); poses = None
             best = None
@@ -524,6 +535,17 @@ def generate(pid):
                         if pe is not None:
                             status(pid, log=f"候補 {ci + 1}: 絵の関節とのずれ {pe * 100:.1f}%")
                             score += 8.0 * pe
+                        # common sense: the drawing shows two arms - an arm the drawings do not explain costs a lot
+                        try:
+                            Ps_, _, Cs_ = texproj.sample_colours(cm, 200000)
+                            if sc[1]:
+                                Ps_, _ = texproj._yaw(Ps_, sc[1])
+                            ex = parts.extra_arm_score(Ps_, Cs_, poses, g.get("side_facing", "right"), masks_, hair_rgb)
+                            if ex is not None:
+                                status(pid, log=f"候補 {ci + 1}: 絵にない腕らしき部分 {ex:.2f}")
+                                score += 3.0 * ex
+                        except Exception as ex_:
+                            status(pid, log=f"(腕の本数チェックはスキップ: {ex_})")
                 except Exception as ex:
                     status(pid, log=f"候補 {ci + 1} の採点をスキップ: {ex}"); score = 1e9
                 if best is None or score < best[0]:
