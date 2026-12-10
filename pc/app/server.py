@@ -446,6 +446,13 @@ def generate(pid):
                     if a[..., 3].min() >= 128:
                         a[..., 3] = (masks[slot] * 255).astype(np.uint8)
                         Image.fromarray(a).save(views[k])
+                # hand-drawn views never agree exactly: line the side/back joints up with the front picture
+                try:
+                    mf = parts.ensure_model(ROOT, log=lambda t: status(pid, log=t))
+                    status(pid, msg="絵どうしのずれを補正中")
+                    framed, _ = parts.harmonise(framed, mf, log=lambda t: status(pid, log=t))
+                except Exception as ex:
+                    status(pid, log=f"絵のずれ補正はスキップ: {ex}")
                 for slot, data in framed.items():
                     open(os.path.join(d, f"framed_{slot}.png"), "wb").write(data)
                 v = {slot: COMFY.upload(data, f"mf_{pid}_{slot}_framed.png") for slot, data in framed.items()}
@@ -490,7 +497,11 @@ def generate(pid):
             best = None
             for ci in range(ncand):
                 seed_i = base_seed + ci * 7919
-                if ci:
+                if multi and ncand >= 3 and ci == ncand - 1 and "front" in names:
+                    # a hedge: one candidate from the front picture alone (no disagreement between views possible)
+                    api = COMFY.graph_single(names["front"], "pixal3d", g["faces"], g["texres"], seed_i, g.get("quality", "careful"))
+                    status(pid, log=f"候補 {ci + 1} は正面の絵1枚だけから作ります(絵どうしのずれの影響を受けない候補)")
+                elif ci:
                     api = (COMFY.graph_multi(v, g["faces"], g["texres"], seed_i, g.get("quality", "careful")) if multi
                            else COMFY.graph_single(names["front"], g.get("engine", "pixal3d"), g["faces"], g["texres"], seed_i, g.get("quality", "careful")))
                 tag = f"候補 {ci + 1}/{ncand} " if ncand > 1 else ""

@@ -301,3 +301,88 @@ def consistency_warnings(poses, side_facing, masks):
                 msgs.append(f"「{'横' if name == 'side' else '反対の横'}」の絵の{label}の高さが正面の絵と合っていません"
                             f"(全身の {worst * 100:.0f}% ずれ)。腕や足が二重になる原因になります")
     return msgs
+
+
+# ---------------------------------------------------------------- making the views agree before generating
+def harmonise(framed, model_file, log=print, max_shift=0.1):
+    """The pictures are drawn by hand, so the side and back views never match the front exactly: an elbow a
+    little higher, a hand a little further out. The 3-D generator then tries to satisfy every view and builds
+    the limb twice. Here the side/back pictures are gently warped so that their joints sit where the front
+    picture puts them (the height for side views; height and mirrored position for the back view).
+    framed: {slot: png bytes} in the shared frame ('front', 'back', 'left', 'right'). Returns the same."""
+    import io
+    import tempfile
+    if "front" not in framed or len(framed) < 2:
+        return framed, []
+    tmpd = tempfile.mkdtemp(prefix="mf_pose_")
+    reads = {}
+    for slot, data in framed.items():
+        p = os.path.join(tmpd, slot + ".png"); open(p, "wb").write(data)
+        try:
+            r = detect(p, model_file, maxside=1024)
+        except Exception:
+            r = None
+        if r is not None:
+            reads[slot] = r
+    if "front" not in reads:
+        return framed, []
+    F = reads["front"]
+    msgs = []
+    out = dict(framed)
+    names = ("shoulder", "elbow", "wrist", "upleg", "knee", "ankle")
+    label = {"shoulder": "肩", "elbow": "肘", "wrist": "手首", "upleg": "腰", "knee": "膝", "ankle": "足首"}
+    for slot, r in reads.items():
+        if slot == "front":
+            continue
+        im = np.asarray(Image.open(io.BytesIO(framed[slot])).convert("RGB")).astype(np.float32)
+        h, w = im.shape[:2]
+        fg = im.max(-1) > 8
+        ys = np.nonzero(fg.any(1))[0]
+        if len(ys) < 10:
+            continue
+        Hc = ys.max() - ys.min()
+        src, dst, moved = [], [], []
+        for j in names:
+            for sd in "LR":
+                i = KP[f"{j}_{sd}"]
+                if r["sc"][i] < 0.45:
+                    continue
+                p = r["kp"][i].astype(float)
+                if slot == "back":
+                    fi = KP[f"{j}_{sd}"]
+                    if F["sc"][fi] < 0.45:
+                        continue
+                    t = np.array([w - F["kp"][fi][0], F["kp"][fi][1]])
+                else:
+                    cand = [F["kp"][KP[f"{j}_{s2}"]] for s2 in "LR" if F["sc"][KP[f"{j}_{s2}"]] >= 0.45]
+                    if not cand:
+                        continue
+                    fy = min((c[1] for c in cand), key=lambda y: abs(y - p[1]))
+                    t = np.array([p[0], fy])
+                d = np.linalg.norm(t - p)
+                if d < 0.012 * Hc or d > max_shift * Hc:
+                    continue
+                src.append(p); dst.append(t); moved.append(label[j])
+        if not src:
+            continue
+        # a local nudge around each joint only (a soft bump of displacement), the rest of the picture stays put
+        T = np.array(dst, float); Dk = np.array([sp - tp for sp, tp in zip(src, dst)], float)
+        sig = 0.055 * Hc
+        yy0, xx0 = np.mgrid[0:h:4, 0:w:4].astype(np.float32)
+        num = np.zeros(yy0.shape + (2,), np.float32); den = np.zeros(yy0.shape, np.float32)
+        for t, dk in zip(T, Dk):
+            g = np.exp(-((xx0 - t[0]) ** 2 + (yy0 - t[1]) ** 2) / (2 * sig * sig))
+            num += g[..., None] * dk; den += g
+        coarse = num / np.maximum(den, 1.0)[..., None]      # never more than the joint's own shift
+        dx = ndimage.zoom(coarse[..., 0], 4, order=1)[:h, :w]
+        dy = ndimage.zoom(coarse[..., 1], 4, order=1)[:h, :w]
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        warped = np.stack([ndimage.map_coordinates(im[..., c], [yy + dy, xx + dx], order=1, mode="constant", cval=0)
+                           for c in range(3)], -1)
+        b = io.BytesIO(); Image.fromarray(np.clip(warped, 0, 255).astype(np.uint8)).save(b, "PNG")
+        out[slot] = b.getvalue()
+        jp = {"back": "背面", "left": "左向き", "right": "右向き"}.get(slot, slot)
+        msgs.append(f"{jp}の絵の{'・'.join(sorted(set(moved)))}の位置を正面の絵に合わせて少し補正しました")
+    for m in msgs:
+        log(m)
+    return out, msgs
