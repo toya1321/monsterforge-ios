@@ -59,6 +59,12 @@ if (-not (Test-Path $dw)) {
     New-Item -ItemType Directory -Force -Path (Split-Path $dw) | Out-Null
     Get-File "https://huggingface.co/yzd-v/DWPose/resolve/main/dw-ll_ucoco_384.onnx" $dw
 }
+# what is in the picture (WD ViT Tagger v3, Apache-2.0)
+$wd = Join-Path $root "models\wdtagger"
+New-Item -ItemType Directory -Force -Path $wd | Out-Null
+foreach ($f in @("model.onnx", "selected_tags.csv")) {
+    Get-File "https://huggingface.co/SmilingWolf/wd-vit-tagger-v3/resolve/main/$f" (Join-Path $wd $f)
+}
 
 # 3. models
 Write-Host "`n[3/4] AIモデルのダウンロード(合計 約15GB。途中で止まっても再実行で続きから)" -ForegroundColor Cyan

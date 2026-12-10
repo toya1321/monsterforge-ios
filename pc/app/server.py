@@ -3,7 +3,7 @@ import base64, io, json, os, re, shutil, subprocess, sys, threading, time, trace
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import comfy, process, rig, texproj, legs, orb, parts
+from . import comfy, process, rig, texproj, legs, orb, parts, tagger
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB = os.path.join(ROOT, "web")
@@ -485,6 +485,22 @@ def generate(pid):
             pics_for_score = {k: views[k] for k in ("front", "back", "side", "side2") if k in views}
             if "side2" in pics_for_score and "side2" not in names:
                 pics_for_score.pop("side2")
+            # what anyone sees in the picture: humanoid? wings? a long skirt? two arms? something in the hand?
+            understood = None
+            try:
+                tg = tagger.tags(pics_for_score["front"], ROOT, log=lambda t: status(pid, log=t))
+                understood = tagger.understand(tg)
+                m = load_meta(pid); s_ = settings_of(m)
+                m["tags"] = sorted(tg, key=lambda k: -tg[k])[:40]; m["understood"] = understood
+                changed = []
+                for k in ("kind", "wings", "tail", "skirt"):
+                    if understood.get(k) is not None and k not in s_.get("user_set", []) and s_.get(k) != understood[k]:
+                        s_[k] = understood[k]; changed.append(k)
+                save_meta(pid, m)
+                status(pid, log="絵から認識: " + tagger.describe(understood) +
+                       (f"(設定を合わせました: {', '.join({'kind': '体のタイプ', 'wings': '翼', 'tail': '尻尾', 'skirt': 'スカート'}[c] for c in changed)})" if changed else ""))
+            except Exception as ex:
+                status(pid, log=f"絵の内容の認識はスキップ: {ex}")
             poses = None; hair_rgb = None
             try:
                 poses = parts.read_pictures(pics_for_score, ROOT, g.get("side_facing", "right"), os.path.join(d, "poses.json"),
@@ -493,8 +509,10 @@ def generate(pid):
                 for t in parts.consistency_warnings(poses, g.get("side_facing", "right"), masks_):
                     status(pid, log="⚠ " + t)
                 exp = parts.expected_limbs(poses)
+                if understood and understood.get("kind") == "humanoid":
+                    exp = {"arms": understood["arms"], "legs": understood["legs"]}
                 if exp:
-                    status(pid, log=f"絵から判断: 腕 {exp['arms']} 本・足 {exp['legs']} 本の人型として作ります")
+                    status(pid, log=f"腕 {exp['arms']} 本・足 {exp['legs']} 本として、候補を確かめます")
                 # hair colour (top of the head in the front picture) - hair locks are not arms
                 try:
                     import numpy as np
@@ -540,7 +558,8 @@ def generate(pid):
                             Ps_, _, Cs_ = texproj.sample_colours(cm, 200000)
                             if sc[1]:
                                 Ps_, _ = texproj._yaw(Ps_, sc[1])
-                            ex = parts.extra_arm_score(Ps_, Cs_, poses, g.get("side_facing", "right"), masks_, hair_rgb)
+                            ex = (parts.extra_arm_score(Ps_, Cs_, poses, g.get("side_facing", "right"), masks_, hair_rgb)
+                                  if not (understood and understood.get("arms", 2) != 2) else None)
                             if ex is not None:
                                 status(pid, log=f"候補 {ci + 1}: 絵にない腕らしき部分 {ex:.2f}")
                                 score += 3.0 * ex
@@ -825,6 +844,10 @@ class H(BaseHTTPRequestHandler):
                             else:
                                 regrab = True
                             s[k] = j[k]
+                            if k in ("kind", "wings", "tail", "skirt"):     # the user's own choice beats the picture reading
+                                s.setdefault("user_set", [])
+                                if k not in s["user_set"]:
+                                    s["user_set"].append(k)
                     if "yaw" in j or "mirror" in j:      # the user turned / flipped the model by hand: trust it for painting too
                         s["yaw_auto"] = s["yaw"]; s["mirror_auto"] = bool(s.get("mirror")); s["yaw_conf"] = 9.0; s.pop("skin", None)
                     if "name" in j:
