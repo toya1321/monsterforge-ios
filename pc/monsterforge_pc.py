@@ -13,12 +13,16 @@ except ImportError as e:
     if not window:
         input()
     sys.exit(1)
-try:
-    import skimage  # noqa: F401  (smooth legs under skirts)
-except ImportError:
+_missing = []
+for _mod, _pkg in (("skimage", "scikit-image"), ("onnxruntime", "onnxruntime")):   # smooth legs / body-part recognition
+    try:
+        __import__(_mod)
+    except ImportError:
+        _missing.append(_pkg)
+if _missing:
     import subprocess, threading
-    # install it quietly in the background; until then the simpler legs are used
-    threading.Thread(target=lambda: subprocess.run([sys.executable, "-s", "-m", "pip", "install", "-q", "scikit-image"],
+    # install quietly in the background; until then those steps fall back to the simpler methods
+    threading.Thread(target=lambda: subprocess.run([sys.executable, "-s", "-m", "pip", "install", "-q", *_missing],
                                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)), daemon=True).start()
 from app.server import main

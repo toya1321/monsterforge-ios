@@ -3,7 +3,7 @@ import base64, io, json, os, re, shutil, subprocess, sys, threading, time, trace
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import comfy, process, rig, texproj, legs, orb
+from . import comfy, process, rig, texproj, legs, orb, parts
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB = os.path.join(ROOT, "web")
@@ -334,6 +334,17 @@ def prepare(pid, regrab=True):
     if regrab or not m.get("markers"):
         m["markers"] = process.guess(mesh, s["kind"], s["wings"], s["tail"])
         s.pop("skin", None)
+        # joints read from the drawings themselves (head, arms, legs...), where the reading is confident
+        if (s["kind"] == "humanoid" and "front" in P and s.get("parts", True) and s["yaw"] == s.get("yaw_auto")
+                and bool(s.get("mirror")) == bool(s.get("mirror_auto"))):
+            try:
+                sf = (m.get("gen") or {}).get("side_facing", "right")
+                poses = parts.read_pictures(P, ROOT, sf, os.path.join(d, "poses.json"), log=lambda t: status(pid, log=t))
+                if poses:
+                    m["markers"], _ = parts.markers_from_pose(mesh, m["markers"], poses, sf, P, log=lambda t: status(pid, log=t),
+                                                              skip=("upleg", "knee", "ankle", "toe") if s.get("skirt") else ())
+            except Exception as ex:
+                status(pid, log=f"部位認識はスキップ(形から推測した関節を使います): {ex}")
     if "front" in P and s.get("kind") == "humanoid" and "skin" not in s:
         mk = m["markers"]
         s["skin"] = texproj.skin_colour(mesh, P["front"], mk.get("head_top", [0, 1, 0])[1], mk.get("neck", [0, 0.8, 0])[1],
@@ -467,6 +478,15 @@ def generate(pid):
             pics_for_score = {k: views[k] for k in ("front", "back", "side", "side2") if k in views}
             if "side2" in pics_for_score and "side2" not in names:
                 pics_for_score.pop("side2")
+            poses = None
+            try:
+                poses = parts.read_pictures(pics_for_score, ROOT, g.get("side_facing", "right"), os.path.join(d, "poses.json"),
+                                            log=lambda t: status(pid, log=t))
+                masks_ = {n: texproj.picture(pics_for_score[n], 512)[1] for n in poses}
+                for t in parts.consistency_warnings(poses, g.get("side_facing", "right"), masks_):
+                    status(pid, log="⚠ " + t)
+            except Exception as ex:
+                status(pid, log=f"部位認識はスキップ: {ex}"); poses = None
             best = None
             for ci in range(ncand):
                 seed_i = base_seed + ci * 7919
@@ -484,6 +504,15 @@ def generate(pid):
                     sc = texproj.match_score(cm, pics_for_score, g.get("side_facing", "right"))
                     status(pid, log=f"候補 {ci + 1}: 絵との一致 " + ", ".join(f"{k} {v:.2f}" for k, v in sc[2].items()) + f"(ずれ {sc[0]:.3f})")
                     score = sc[0]
+                    if poses:
+                        import numpy as np
+                        Pm = np.concatenate([p_.pos for p_ in cm.prims])
+                        if sc[1]:
+                            Pm, _ = texproj._yaw(Pm, sc[1])
+                        pe = parts.pose_score(Pm, poses, g.get("side_facing", "right"), masks_, Pm[:, 1].max() - Pm[:, 1].min())
+                        if pe is not None:
+                            status(pid, log=f"候補 {ci + 1}: 絵の関節とのずれ {pe * 100:.1f}%")
+                            score += 8.0 * pe
                 except Exception as ex:
                     status(pid, log=f"候補 {ci + 1} の採点をスキップ: {ex}"); score = 1e9
                 if best is None or score < best[0]:

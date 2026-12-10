@@ -41,6 +41,14 @@ Write-Host "`n[2/4] 部品の確認" -ForegroundColor Cyan
 if ($LASTEXITCODE -ne 0) { & $py -s -m pip install numpy scipy pillow }
 & $py -s -c "import skimage" 2>$null
 if ($LASTEXITCODE -ne 0) { & $py -s -m pip install scikit-image }
+& $py -s -c "import onnxruntime" 2>$null
+if ($LASTEXITCODE -ne 0) { & $py -s -m pip install onnxruntime }
+# body-part recognition (DWPose, Apache-2.0)
+$dw = Join-Path $root "models\dwpose\dw-ll_ucoco_384.onnx"
+if (-not (Test-Path $dw)) {
+    New-Item -ItemType Directory -Force -Path (Split-Path $dw) | Out-Null
+    Get-File "https://huggingface.co/yzd-v/DWPose/resolve/main/dw-ll_ucoco_384.onnx" $dw
+}
 
 # 3. models
 Write-Host "`n[3/4] AIモデルのダウンロード(合計 約15GB。途中で止まっても再実行で続きから)" -ForegroundColor Cyan

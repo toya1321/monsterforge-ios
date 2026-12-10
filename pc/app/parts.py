@@ -1,0 +1,303 @@
+"""Body-part recognition from the drawings (humanoids).
+
+DWPose (whole-body keypoint model, ONNX, runs locally on the CPU) reads the head, shoulders, elbows, wrists,
+hips, knees, ankles and toes in every picture. The pictures share one frame, so the 2-D points of the front
+and side views pin each joint in 3-D. That is used for:
+  * the joints of the skeleton (instead of guessing them from the mesh shape alone),
+  * judging generated candidates (an arm the drawings do not have, or one in the wrong place, scores badly),
+  * a check before generating: a limb drawn at a different height in the side view than in the front view.
+If the model is missing or a picture cannot be read (non-humanoid monsters), everything falls back to the
+shape-based guess - nothing gets worse than before.
+"""
+import json
+import os
+import urllib.request
+
+import numpy as np
+from PIL import Image
+from scipy import ndimage
+
+from . import texproj
+
+MODEL_NAME = "dw-ll_ucoco_384.onnx"
+MODEL_URL = "https://huggingface.co/yzd-v/DWPose/resolve/main/dw-ll_ucoco_384.onnx"
+INPUT_W, INPUT_H = 288, 384
+SPLIT = 2.0
+
+# COCO-WholeBody indices ("L" = the character's own left)
+KP = {"nose": 0, "eye_L": 1, "eye_R": 2, "ear_L": 3, "ear_R": 4, "shoulder_L": 5, "shoulder_R": 6, "elbow_L": 7,
+      "elbow_R": 8, "wrist_L": 9, "wrist_R": 10, "upleg_L": 11, "upleg_R": 12, "knee_L": 13, "knee_R": 14,
+      "ankle_L": 15, "ankle_R": 16, "toe_L": 17, "toe_R": 20}
+HAND_L = range(91, 112)
+HAND_R = range(112, 133)
+LIMBS = ("shoulder", "elbow", "wrist", "upleg", "knee", "ankle", "toe")
+
+
+def model_path(root):
+    return os.path.join(root, "models", "dwpose", MODEL_NAME)
+
+
+def ensure_model(root, log=print):
+    p = model_path(root)
+    if os.path.exists(p) and os.path.getsize(p) > 1_000_000:
+        return p
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    log("部位認識AI(DWPose)をダウンロード中(約130MB、初回だけ)")
+    tmp = p + ".part"
+    urllib.request.urlretrieve(MODEL_URL, tmp)
+    os.replace(tmp, p)
+    return p
+
+
+_SESS = {}
+
+
+def _session(path):
+    if path not in _SESS:
+        import onnxruntime as ort
+        _SESS[path] = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+    return _SESS[path]
+
+
+def detect(path, model_file, maxside=512):
+    """keypoints of one picture in the pixel frame of texproj.picture(path, maxside).
+    returns {'kp': (133,2), 'sc': (133,), 'shape': (h,w)} or None"""
+    rgb, mask = texproj.picture(path, maxside)
+    if mask.sum() < 100:
+        return None
+    h, w = mask.shape
+    ys, xs = np.nonzero(mask)
+    x0, x1, y0, y1 = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    bw, bh = (x1 - x0) * 1.25, (y1 - y0) * 1.25
+    asp = INPUT_W / INPUT_H
+    if bw > bh * asp:
+        bh = bw / asp
+    else:
+        bw = bh * asp
+    # the drawing on white (the cut-out keeps stray background out of the crop)
+    img = np.where(mask[..., None], rgb, 1.0)
+    im = Image.fromarray((img * 255).astype(np.uint8))
+    crop = im.transform((INPUT_W, INPUT_H), Image.AFFINE,
+                        (bw / INPUT_W, 0, cx - bw / 2, 0, bh / INPUT_H, cy - bh / 2),
+                        resample=Image.BILINEAR, fillcolor=(255, 255, 255))
+    x = np.asarray(crop).astype(np.float32)
+    x = (x - np.array([123.675, 116.28, 103.53], np.float32)) / np.array([58.395, 57.12, 57.375], np.float32)
+    x = x.transpose(2, 0, 1)[None]
+    sess = _session(model_file)
+    out = sess.run(None, {sess.get_inputs()[0].name: x})
+    sx, sy = out[0][0], out[1][0]                  # (K, W*2), (K, H*2)
+    lx = sx.argmax(1); ly = sy.argmax(1)
+    vx = sx.max(1); vy = sy.max(1)
+    sc = np.minimum(vx, vy)
+    kp = np.stack([lx, ly], 1).astype(np.float32) / SPLIT
+    kp[:, 0] = kp[:, 0] / INPUT_W * bw + cx - bw / 2
+    kp[:, 1] = kp[:, 1] / INPUT_H * bh + cy - bh / 2
+    return {"kp": kp, "sc": sc, "shape": (h, w)}
+
+
+def view_turn(name, side_facing):
+    """quarter turns that bring the model into the view of that picture (as in texproj.detect_yaw)"""
+    if name == "front":
+        return 0
+    if name == "back":
+        return 2
+    if side_facing in ("right", "left"):
+        return 1 if (side_facing == "right") == (name == "side") else 3
+    return None
+
+
+def read_pictures(pics, root, side_facing, cache_path=None, log=print):
+    """pose of every picture (cached per picture file)"""
+    cache = {}
+    if cache_path and os.path.exists(cache_path):
+        try:
+            cache = json.load(open(cache_path))
+        except Exception:
+            cache = {}
+    out = {}
+    mf = None
+    for name, path in pics.items():
+        if view_turn(name, side_facing) is None:
+            continue
+        key = f"{name}:{os.path.getmtime(path):.0f}:{os.path.getsize(path)}"
+        if key in cache:
+            c = cache[key]
+            out[name] = {"kp": np.array(c["kp"]), "sc": np.array(c["sc"]), "shape": tuple(c["shape"])} if c else None
+            continue
+        if mf is None:
+            mf = ensure_model(root, log)
+        try:
+            r = detect(path, mf)
+        except Exception as ex:
+            log(f"部位認識: {name} の絵を読めませんでした ({ex})")
+            r = None
+        out[name] = r
+        cache[key] = {"kp": r["kp"].tolist(), "sc": r["sc"].tolist(), "shape": list(r["shape"])} if r else None
+    if cache_path:
+        try:
+            json.dump(cache, open(cache_path, "w"))
+        except Exception:
+            pass
+    return {k: v for k, v in out.items() if v is not None}
+
+
+def _point(r, name):
+    if name == "hand_L" or name == "hand_R":
+        idx = list(HAND_L if name == "hand_L" else HAND_R)
+        s = r["sc"][idx]
+        good = s > 0.35
+        if good.sum() >= 5:
+            return r["kp"][idx][good].mean(0), float(np.median(s[good]))
+        return None, 0.0
+    i = KP[name]
+    return r["kp"][i], float(r["sc"][i])
+
+
+def joints_3d(P, poses, side_facing, pics_shape_mask, min_score=0.35):
+    """3-D position of each joint from the 2-D points of all pictures (least squares over the views).
+    P: points of the model as it stands (facing +Z, like the front picture).
+    pics_shape_mask: {name: mask at the pose's resolution} for the frame fit.
+    returns {joint: (xyz, n_views, mean score)}"""
+    fits = {}
+    for name in poses:
+        ex = view_turn(name, side_facing)
+        Q, R = texproj._yaw(P, ex)
+        lo, cs, iou = texproj.fit(Q, pics_shape_mask[name])
+        if iou < 0.6:
+            continue
+        fits[name] = (R, lo, cs)
+    out = {}
+    names = list(KP) + ["hand_L", "hand_R"]
+    for j in names:
+        A = []; b = []; ws = []; sc_all = []
+        for name, (R, lo, cs) in fits.items():
+            r = poses[name]
+            pt, s = _point(r, j)
+            if pt is None or s < min_score:
+                continue
+            # character's left/right are mirrored in the back view; the side view only shows one side reliably
+            if name == "back":
+                continue
+            w = 2.0 if name == "front" else 1.0
+            qx = lo[0] + pt[0] * cs; qy = lo[1] - pt[1] * cs
+            A.append(R[0]); b.append(qx); ws.append(w * s)
+            A.append(R[1]); b.append(qy); ws.append(w * s)
+            sc_all.append(s)
+        if len(A) < 2:
+            continue
+        A = np.array(A); b = np.array(b); W = np.sqrt(np.array(ws))
+        # depth unknown with the front view alone: keep it out of the solve (filled from the mesh later)
+        has_depth = np.abs(A[:, 2]).max() > 0.5
+        if has_depth:
+            X, *_ = np.linalg.lstsq(A * W[:, None], b * W, rcond=None)
+        else:
+            X2, *_ = np.linalg.lstsq((A * W[:, None])[:, :2], b * W, rcond=None)
+            X = np.array([X2[0], X2[1], np.nan])
+        out[j] = (X, len(sc_all), float(np.mean(sc_all)), has_depth)
+    return out
+
+
+def _depth_from_mesh(P, x, y, H):
+    near = P[(np.abs(P[:, 0] - x) < 0.015 * H) & (np.abs(P[:, 1] - y) < 0.015 * H)]
+    if len(near) < 3:
+        return None
+    return 0.5 * (near[:, 2].min() + near[:, 2].max())
+
+
+def markers_from_pose(mesh, guess, poses, side_facing, pics, log=print, skip=()):
+    """replace the limb joints of the shape-based guess by the joints read from the drawings, where they are
+    read with confidence and fall inside the model"""
+    P = np.concatenate([p.pos[np.unique(p.idx)] for p in mesh.prims if len(p.idx)])
+    H = P[:, 1].max() - P[:, 1].min()
+    masks = {n: texproj.picture(pics[n], 512)[1] for n in poses}
+    J = joints_3d(P, poses, side_facing, masks)
+    if not J:
+        return guess, 0
+    # inside test with a voxel solid of the model
+    solid = None
+    try:
+        allF = []; off = 0; Ps = []
+        for p in mesh.prims:
+            if len(p.idx):
+                allF.append(p.idx.reshape(-1, 3).astype(np.int64) + off); Ps.append(p.pos); off += len(p.pos)
+        from .rig import voxelize as vox
+        solid, lo, cs = vox(np.concatenate(Ps), np.concatenate(allF), res=120)
+        dist_out, idx_in = ndimage.distance_transform_edt(~solid, return_indices=True)
+    except Exception:
+        solid = None
+    mk = {k: list(v) for k, v in guess.items()}
+    used = 0
+    for j, (X, nv, s, has_depth) in J.items():
+        if j not in mk or j.startswith(("nose", "eye", "ear")) or j.startswith(tuple(skip)):
+            continue
+        X = X.copy()
+        if not has_depth:
+            z = _depth_from_mesh(P, X[0], X[1], H)
+            if z is None:
+                continue
+            X[2] = z
+        if solid is not None:
+            c = np.clip(((X - lo) / cs).astype(int), 0, np.array(solid.shape) - 1)
+            d_out = dist_out[c[0], c[1], c[2]] * cs
+            if d_out > 0.04 * H:            # far outside the model: the drawing and the model disagree here
+                continue
+            if d_out > 0:
+                ci = idx_in[:, c[0], c[1], c[2]]
+                X = (ci + 0.5) * cs + lo
+        # a joint read from the drawing should not jump to another body part
+        if np.linalg.norm(X - np.asarray(guess[j])) > 0.2 * H:
+            continue
+        mk[j] = [float(v) for v in X]; used += 1
+    # the hand points from the wrist to the palm
+    for sd in ("L", "R"):
+        if f"wrist_{sd}" in mk and f"elbow_{sd}" in mk and f"hand_{sd}" not in J:
+            w = np.asarray(mk[f"wrist_{sd}"]); e = np.asarray(mk[f"elbow_{sd}"])
+            if np.linalg.norm(np.asarray(mk[f"hand_{sd}"]) - w) > 0.08 * H:
+                mk[f"hand_{sd}"] = [float(v) for v in w + (w - e) * 0.35]
+    if used:
+        log(f"部位認識: 絵から読んだ関節 {used} か所を使いました")
+    return mk, used
+
+
+def pose_score(mesh_points, poses, side_facing, masks, H):
+    """how far the joints read from the drawings lie outside a generated model (0 = all inside).
+    An arm the model puts somewhere else leaves the drawing's elbow/wrist hanging in the air."""
+    J = joints_3d(mesh_points, poses, side_facing, masks)
+    if not J:
+        return None
+    from scipy.spatial import cKDTree
+    tree = cKDTree(mesh_points)
+    errs = []
+    for j, (X, nv, s, has_depth) in J.items():
+        if not has_depth or not j.startswith(("elbow", "wrist", "hand", "knee", "ankle", "shoulder")):
+            continue
+        d, _ = tree.query(X)
+        errs.append(min(d / H, 0.15))
+    return float(np.mean(errs)) if errs else None
+
+
+def consistency_warnings(poses, side_facing, masks):
+    """limbs drawn at a different height in the side views than in the front view"""
+    msgs = []
+    if "front" not in poses:
+        return msgs
+    def norm_y(name, pt):
+        m = masks[name]; ys = np.nonzero(m)[0]
+        return (pt[1] - ys.min()) / max(ys.max() - ys.min(), 1)
+    f = poses["front"]
+    for name in ("side", "side2"):
+        if name not in poses:
+            continue
+        r = poses[name]
+        for j, label in (("elbow", "肘"), ("wrist", "手首"), ("knee", "膝")):
+            ys_f = [norm_y("front", f["kp"][KP[f"{j}_{s}"]]) for s in "LR" if f["sc"][KP[f"{j}_{s}"]] > 0.4]
+            ys_s = [norm_y(name, r["kp"][KP[f"{j}_{s}"]]) for s in "LR" if r["sc"][KP[f"{j}_{s}"]] > 0.4]
+            if not ys_f or not ys_s:
+                continue
+            # every height seen in the side view should match one in the front view
+            worst = max(min(abs(a - b) for b in ys_f) for a in ys_s)
+            if worst > 0.06:
+                msgs.append(f"「{'横' if name == 'side' else '反対の横'}」の絵の{label}の高さが正面の絵と合っていません"
+                            f"(全身の {worst * 100:.0f}% ずれ)。腕や足が二重になる原因になります")
+    return msgs
