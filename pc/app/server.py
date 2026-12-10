@@ -176,6 +176,8 @@ def with_face(pid, mesh, m, s, markers):
             status(pid, log=f"(肌の掃除はスキップ: {ex})")
         if s.get("look", "toon") == "toon":      # a clean, round face surface for toon shading
             process.smooth_region(mesh, nk + (ht - nk) * 0.55, 0.45 * np.linalg.norm(ht - nk), 12)
+        if s.get("animeface", True) or s.get("hiface", True):    # the drawn nose replaces the generated bump
+            process.flatten_nose(mesh, nk + (ht - nk) * 0.5, 0.68 * np.linalg.norm(ht - nk))
         try:
             hp = os.path.join(pdir(pid), "front_x4.png")
             if not os.path.exists(hp) and os.path.exists(os.path.join(CFG["comfy_dir"], "ComfyUI", "models", *comfy.UPSCALER[:2])) and COMFY.alive():

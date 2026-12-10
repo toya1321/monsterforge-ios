@@ -186,7 +186,23 @@ def recompute_normals(m):
     return m
 
 
-def smooth_region(m, centre, radius, iters=15):
+def flatten_nose(m, head_centre, head_r, strength=40):
+    """The generator gives the face its own nose bump, which never sits exactly under the nose of the drawing
+    painted over it (the drawn nose ends up beside the bump). Anime faces carry the nose in the drawing, so
+    the bump is pressed down to a gentle rise."""
+    P = np.concatenate([p.pos for p in m.prims])
+    c = np.asarray(head_centre, float)
+    # below the eyes and above the mouth, near the middle (the fringe above must not be taken for it)
+    box = (np.abs(P[:, 0] - c[0]) < 0.15 * head_r) & (P[:, 1] < c[1] - 0.4 * head_r) & (P[:, 1] > c[1] - 0.8 * head_r) \
+        & (P[:, 2] > c[2])
+    if box.sum() < 20:
+        return None
+    tip = P[box][np.argmax(P[box][:, 2])]
+    smooth_region(m, tip, 0.22 * head_r, strength, shrink=True)
+    return tip
+
+
+def smooth_region(m, centre, radius, iters=15, shrink=False):
     """extra smoothing that fades out at the radius (a clean face surface for toon shading)"""
     from scipy import sparse
     P = np.concatenate([p.pos for p in m.prims]); offs = np.cumsum([0] + [len(p.pos) for p in m.prims])
@@ -200,7 +216,7 @@ def smooth_region(m, centre, radius, iters=15):
     deg = np.asarray(A.sum(1)).ravel(); deg[deg == 0] = 1
     wgt = np.clip(1.5 - np.linalg.norm(W - np.asarray(centre), axis=1) / radius, 0, 1)[:, None]
     for _ in range(iters):
-        for lam in (0.5, -0.53):
+        for lam in ((0.5,) if shrink else (0.5, -0.53)):     # shrink: plain Laplacian, flattens bumps
             W = W + lam * wgt * ((A @ W) / deg[:, None] - W)
     newP = W[wid]
     for i, p in enumerate(m.prims):
