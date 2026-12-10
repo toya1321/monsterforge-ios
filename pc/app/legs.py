@@ -194,7 +194,11 @@ def replace_hidden_legs(model, markers, skin_srgb, log=print):
         v = vis[off:off + len(c)]; off += len(c)
         # everything under the skirt that no picture can show: the guessed legs and the clutter inside the skirt
         # (the skirt itself stays, its material is double-sided)
-        kill = ~v & (c[:, 1] < hip_y - 0.03 * H)
+        # only the hidden pieces around the legs - hidden folds of the skirt itself must stay, or it gets holes
+        legzone = np.zeros(len(c), bool)
+        for sd in ("L", "R"):
+            legzone |= _dist_to_polyline(c, [M["upleg_" + sd], M["knee_" + sd], M["ankle_" + sd], M["toe_" + sd]]) < 0.2 * L
+        kill = ~v & (c[:, 1] < hip_y - 0.03 * H) & legzone
         # the guessed feet that peek out under the hem go too (the new feet take their place)
         near = np.zeros(len(c), bool)
         for sd in ("L", "R"):
@@ -212,9 +216,17 @@ def replace_hidden_legs(model, markers, skin_srgb, log=print):
     mi = len(model.materials) - 1
     for s, side in (("L", 1), ("R", -1)):
         # start the thigh a little below the hip joint so it stays inside the skirt
-        top = M["upleg_" + s] + (M["knee_" + s] - M["upleg_" + s]) * 0.18
+        top = M["upleg_" + s] + (M["upleg_" + s] - M["knee_" + s]) * 0.08
         V, N, F = build_leg(top, M["knee_" + s], M["ankle_" + s], M["toe_" + s], side)
         pr = glb.Prim(); pr.pos = V; pr.nrm = N; pr.idx = F.reshape(-1).astype(np.uint32); pr.material = mi
         model.prims.append(pr)
+    # close the inside of the skirt above the thighs (otherwise you look up into a hollow body)
+    model.materials.append({"name": "legs_under", "pbrMetallicRoughness": {"baseColorFactor": [0.85, 0.83, 0.83, 1.0],
+                                                                           "metallicFactor": 0.0, "roughnessFactor": 0.8}})
+    w = abs(M["upleg_L"][0] - M["upleg_R"][0]) * 0.5 + 0.11 * L
+    c = (M["upleg_L"] + M["upleg_R"]) * 0.5; c[1] = 0.5 * (c[1] + hip_y)
+    V, N, F = _ellipsoid(c, np.eye(3), [w, 0.12 * L, w * 0.85])
+    pr = glb.Prim(); pr.pos = V; pr.nrm = N; pr.idx = F.reshape(-1).astype(np.uint32); pr.material = len(model.materials) - 1
+    model.prims.append(pr)
     log(f"スカートの中の足を作り直しました(見えない部分 {removed} 面を削除、素足+指先まで)")
     return model

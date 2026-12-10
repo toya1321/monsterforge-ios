@@ -313,7 +313,124 @@ def guess_markers(P, F, kind, wings, tail):
         tip = cand[np.argmax(d)]
         base = _P(0, hip[1], hip[2] - 0.08 * H if kind != "blob" else hip[2] - 0.1 * H)
         M["tail1"] = base; M["tail3"] = tip.astype(float); M["tail2"] = (base + tip) / 2
+    if kind == "humanoid":
+        try:
+            refine_arms(P, F, M, H)
+        except Exception:
+            pass
     return {k: [float(v) for v in p] for k, p in M.items()}
+
+
+def voxelize(P, F, res=110):
+    lo = P.min(0); hi = P.max(0); cs = (hi - lo).max() / res; lo = lo - 2 * cs
+    n = np.ceil((hi - lo) / cs).astype(int) + 3
+    pts = sample_surface(P, F, int(min(2_000_000, 40 * res * res)))
+    ij = np.clip(((pts - lo) / cs).astype(int), 0, n - 1)
+    shell = np.zeros(n, bool); shell[ij[:, 0], ij[:, 1], ij[:, 2]] = True
+    return ndimage.binary_fill_holes(shell), lo, cs
+
+
+def refine_arms(P, F, M, H):
+    """Follow each arm through the body volume from the shoulder to the hand, preferring thin parts
+    (a limb) over thick ones (the torso), and put the elbow where that path bends the most.
+    A bent arm (holding something at the chest) otherwise gets a straight shoulder-hand guess, and the
+    real upper arm ends up skinned to the forearm - it then splits in two when it moves."""
+    solid, lo, cs = voxelize(P, F)
+    dt = ndimage.distance_transform_edt(solid)
+    idx = -np.ones(solid.shape, np.int64); cells = np.argwhere(solid); idx[solid] = np.arange(len(cells))
+    n = np.array(solid.shape); rows = []; cols = []; ws = []
+    arm_r = max(2.0, 0.03 * H / cs)
+    # local thickness: the deepest point nearby (near the surface of the torso is still torso)
+    k = max(3, int(round(0.045 * H / cs)) * 2 + 1)
+    thick = ndimage.maximum_filter(dt, size=k) * solid
+    cost_c = 1 + (thick / arm_r) ** 2                    # thick parts = expensive
+    for dx in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                if (dx, dy, dz) <= (0, 0, 0):
+                    continue
+                sa = tuple(slice(max(0, -d), n[i] - max(0, d)) for i, d in enumerate((dx, dy, dz)))
+                sb = tuple(slice(max(0, d), n[i] - max(0, -d) or None) for i, d in enumerate((dx, dy, dz)))
+                both = solid[sa] & solid[sb]
+                ln = np.sqrt(dx * dx + dy * dy + dz * dz)
+                rows.append(idx[sa][both]); cols.append(idx[sb][both])
+                ws.append(ln * 0.5 * (cost_c[sa][both] + cost_c[sb][both]))
+    G = sparse.coo_matrix((np.concatenate(ws), (np.concatenate(rows), np.concatenate(cols))), shape=(len(cells),) * 2).tocsr()
+    _, nearest = ndimage.distance_transform_edt(~solid, return_indices=True)
+
+    def cell(x):
+        c = np.clip(((np.asarray(x) - lo) / cs).astype(int), 0, n - 1)
+        c = nearest[:, c[0], c[1], c[2]]
+        return idx[c[0], c[1], c[2]]
+    for side in ("L", "R"):
+        sh, hd = M["shoulder_" + side], M["hand_" + side]
+        a, b = cell(sh), cell(hd)
+        dist, pred = dijkstra(G, directed=False, indices=a, return_predecessors=True)
+        if not np.isfinite(dist[b]):
+            continue
+        path = [b]
+        while path[-1] != a and pred[path[-1]] >= 0 and len(path) < 5000:
+            path.append(pred[path[-1]])
+        path = (cells[np.array(path[::-1])] + 0.5) * cs + lo
+        if len(path) < 6:
+            continue
+        seg = np.cumsum(np.r_[0, np.linalg.norm(np.diff(path, axis=0), axis=1)]); L = seg[-1]
+        ab = hd - sh; t = np.clip(((path - sh) @ ab) / max(ab @ ab, 1e-12), 0, 1)
+        off = np.linalg.norm(path - (sh + t[:, None] * ab), axis=1)
+        k = int(np.argmax(off))
+        if off[k] > max(0.18 * np.linalg.norm(ab), 0.04 * H) and 0.2 * L < seg[k] < 0.85 * L:
+            M["elbow_" + side] = path[k]
+            j = int(np.searchsorted(seg, seg[k] + 0.85 * (L - seg[k])))
+            M["wrist_" + side] = path[min(j, len(path) - 1)]
+            continue
+        # straight path but the hand is up near the chest/shoulder: the arm is folded and its elbow hangs
+        # below the shoulder - take the lowest thin (limb-like) part beside the body within an upper arm's reach
+        if hd[1] > sh[1] - 0.12 * H:
+            sgn = 1 if side == "L" else -1
+            ce = cells * cs + lo + 0.5 * cs
+            thin = thick[solid] <= 1.8 * arm_r
+            sel = thin & (ce[:, 0] * sgn > abs(sh[0]) * 0.75) & (ce[:, 1] < sh[1] - 0.05 * H) & (ce[:, 1] > sh[1] - 0.3 * H) \
+                & (np.abs(ce[:, 2] - sh[2]) < 0.14 * H)
+            o = "R" if side == "L" else "L"
+            ref = np.linalg.norm(np.asarray(M["elbow_" + o]) - M["shoulder_" + o])
+            ref = ref if 0.07 * H < ref < 0.16 * H else 0.115 * H
+            dd = np.linalg.norm(ce - sh, axis=1)
+            sel &= (dd > 0.7 * ref) & (dd < 1.15 * ref) & (np.abs(ce[:, 0] - sh[0]) < 0.07 * H)
+            if sel.sum() > 5:
+                c = ce[sel]; low = c[c[:, 1] <= np.percentile(c[:, 1], 5)]
+                el = low.mean(0)
+                if sh[1] - el[1] > 0.07 * H:
+                    M["elbow_" + side] = el
+                    M["wrist_" + side] = el + (hd - el) * 0.8
+    # the forearm is rarely straight from the elbow to the marked hand (that may sit on the thumb or on a held
+    # object): put the wrist on the forearm itself, following it through the body from the elbow
+    for side in ("L", "R"):
+        el, hd = np.asarray(M["elbow_" + side], float), np.asarray(M["hand_" + side], float)
+        a, b = cell(el), cell(hd)
+        dist, pred = dijkstra(G, directed=False, indices=a, return_predecessors=True)
+        if not np.isfinite(dist[b]):
+            continue
+        path = [b]
+        while path[-1] != a and pred[path[-1]] >= 0 and len(path) < 5000:
+            path.append(pred[path[-1]])
+        path = (cells[np.array(path[::-1])] + 0.5) * cs + lo
+        seg = np.cumsum(np.r_[0, np.linalg.norm(np.diff(path, axis=0), axis=1)])
+        if len(path) < 4 or seg[-1] > 2.2 * np.linalg.norm(hd - el):
+            continue
+        w = path[int(np.searchsorted(seg, 0.78 * seg[-1]))]
+        # the hand: the forearm continued a little past the wrist, not the far edge of the fingers/object
+        M["wrist_" + side] = w
+        # the hand points from the wrist to the middle of the palm/fingers (the marked hand is often the
+        # thumb or the outer edge of the fist)
+        fdir = w - path[int(np.searchsorted(seg, 0.45 * seg[-1]))]; fdir /= np.linalg.norm(fdir) + 1e-12
+        V = P[np.unique(F)]
+        q = V[(np.linalg.norm(V - w, axis=1) < 0.075 * H) & (((V - w) @ fdir) > 0.012 * H)]
+        if len(q) > 20:
+            g = q.mean(0) - w; L_ = np.linalg.norm(g)
+            if L_ > 0.01 * H:
+                M["hand_" + side] = w + g / L_ * min(max(L_ * 1.3, 0.035 * H), 0.06 * H)
+        elif np.linalg.norm(hd - w) > 0.06 * H:
+            M["hand_" + side] = w + (hd - w) / np.linalg.norm(hd - w) * 0.05 * H
 
 
 def symmetrize(M):
@@ -433,7 +550,7 @@ def skin_weights(prims, skel, res=96, log=print, prim_masks=None):
         for i, pm in enumerate(prim_masks):
             if pm is not None:
                 allow[offs[i]:offs[i + 1]] *= np.asarray(pm)[None, :]
-    D = D + (1 - allow) * 10 * H
+    D = D + np.where(allow <= 0.02, 10.0, (1 - allow) ** 2) * H   # far from a limb bone = pushed away, gently near its edge
     tau = 0.018 * H
     dmin = D.min(1, keepdims=True)
     W = np.exp(-(D - dmin) / tau)
@@ -450,7 +567,9 @@ def skin_weights(prims, skel, res=96, log=print, prim_masks=None):
     for _ in range(3):
         Ww = 0.5 * Ww + 0.5 * (A @ Ww) / deg[:, None]
     W = Ww[wid] * allow
-    W[W.sum(1) == 0] = 1.0 / nb
+    z = W.sum(1) == 0
+    if z.any():                      # nothing allowed: the geodesically nearest bone takes it
+        W[z] = 0; W[np.where(z)[0], D[z].argmin(1)] = 1.0
     if nb < 4:
         W = np.concatenate([W, np.zeros((len(W), 4 - nb))], 1)
     top = np.argsort(-W, axis=1)[:, :4]

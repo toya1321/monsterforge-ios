@@ -586,6 +586,8 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
     pl = _make_plan(Psamp, Csamp, pic_path, R, 1.0)
     rgb_full = pl["rgb"]
     centre = np.asarray(centre, float)
+    from scipy.spatial import cKDTree
+    _ctree = cKDTree(Psamp)
     sel_all = []
     for p in model.prims:
         F = p.idx.reshape(-1, 3)
@@ -597,7 +599,18 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
         near = np.linalg.norm((c - centre) * [1, 1, 0.7], axis=1) < radius
         # generous depth test: eye sockets and mouth sit a little behind the cheeks
         px, py, vis, seam = _lookup(pl, c, eps=0.05, use_seams=False)
-        sel_all.append(near & (fn[:, 2] > 0.25) & vis)
+        sel = near & (fn[:, 2] > 0.25) & vis
+        # towards the rim of the head the picture shows what is IN FRONT (hair over the ears): where the
+        # drawing's colour there disagrees strongly with the model's own colour, keep the model's
+        rim = sel & (np.linalg.norm((c - centre)[:, :2], axis=1) > 0.45 * radius)
+        if rim.any():
+            ix = np.clip(np.round(py[rim]).astype(int), 0, rgb_full.shape[0] - 1)
+            jx = np.clip(np.round(px[rim]).astype(int), 0, rgb_full.shape[1] - 1)
+            pc = rgb_full[ix, jx]
+            _, nn = _ctree.query(c[rim]); bc = Csamp[nn]
+            de = np.linalg.norm(_srgb2lab(np.clip(pc, 0, 1)) - _srgb2lab(np.clip(bc, 0, 1)), axis=1)
+            r_idx = np.where(rim)[0]; sel[r_idx[de > 28]] = False
+        sel_all.append(sel)
     n = int(sum(x.sum() for x in sel_all))
     if n < 50:
         log("顔の高精細化: 顔が見つからないのでスキップ")

@@ -39,7 +39,23 @@ def guess(m, kind, wings, tail):
     prims = tris(m)
     P = np.concatenate([p for p, _ in prims]); offs = np.cumsum([0] + [len(p) for p, _ in prims])
     F = np.concatenate([f + offs[i] for i, (_, f) in enumerate(prims)])
-    return rig.symmetrize(rig.guess_markers(P, F, kind, wings, tail))
+    mk = rig.symmetrize(rig.guess_markers(P, F, kind, wings, tail))
+    if kind == "humanoid":
+        # a ball held in a hand looks like the end of the arm: guess again without it
+        try:
+            from . import orb
+            balls = orb.detect_in_mesh(P, F, mk)
+            if balls:
+                fc = P[F].mean(1); keep = np.ones(len(F), bool); H = P[:, 1].max() - P[:, 1].min()
+                for c, r in balls:
+                    keep &= np.linalg.norm(fc - c, axis=1) > r + 0.008 * H
+                mk2 = rig.symmetrize(rig.guess_markers(P, F[keep], kind, wings, tail))
+                for k in mk2:
+                    if k.startswith(("shoulder_", "elbow_", "wrist_", "hand_")):
+                        mk[k] = mk2[k]
+        except Exception:
+            pass
+    return mk
 
 
 def skirt_masks(m, skel, n_orig):
@@ -47,7 +63,13 @@ def skirt_masks(m, skel, n_orig):
     names = [b["name"] for b in skel]; masks = []
     for i, p in enumerate(m.prims):
         mk = np.ones(len(skel))
-        if i < n_orig:
+        mname = m.materials[p.material].get("name") if p.material is not None and p.material < len(m.materials) else None
+        if mname == "mf_orb":
+            pass
+        elif mname == "legs_under":
+            for j, n in enumerate(names):
+                mk[j] = 1.0 if n in ("Hips", "Spine") else (0.3 if n.endswith("UpperLeg") else 0.0)
+        elif mname != "legs_skin":
             for j, n in enumerate(names):
                 if n.endswith(("LowerLeg", "Foot")):
                     mk[j] = 0.0
@@ -66,7 +88,36 @@ def build(m, markers, kind, wings, tail, out_path, height, log=print, res=96, sk
     skel = rig.build_skeleton(markers, kind, wings, tail)
     log(f"骨 {len(skel)} 本")
     masks = skirt_masks(m, skel, n_orig if n_orig is not None else len(m.prims)) if (skirt and kind == "humanoid") else None
-    W = rig.skin_weights(tris(m), skel, res=res, log=log, prim_masks=masks)
+    T = tris(m)
+    for i, p in enumerate(m.prims):          # a held ball must not glue the hand to the chest in the voxel grid
+        if p.material is not None and m.materials[p.material].get("name") == "mf_orb":
+            T[i] = (T[i][0], T[i][1][:0])
+    W = rig.skin_weights(T, skel, res=res, log=log, prim_masks=masks)
+    names = [b["name"] for b in skel]
+    for i, p in enumerate(m.prims):          # a held ball moves rigidly with its hand
+        if p.material is not None and m.materials[p.material].get("name") == "mf_orb":
+            side = "Left" if p.pos[:, 0].mean() > 0 else "Right"
+            if side + "Hand" in names:
+                J = np.zeros((len(p.pos), 4), np.uint16); J[:, 0] = names.index(side + "Hand")
+                Wt = np.zeros((len(p.pos), 4), np.float32); Wt[:, 0] = 1
+                W[i] = (J, Wt)
+                # the fingers wrapped round the ball sit between the hand and the chest; whatever the voxel
+                # distances say, the part of them on the open side of the ball belongs to the hand
+                c = p.pos.mean(0); r = np.linalg.norm(p.pos - c, axis=1).mean()
+                H = m.all_pos[:, 1].max() - m.all_pos[:, 1].min(); hb = names.index(side + "Hand")
+                body = [names.index(n) for n in ("Chest", "Spine", "Neck", "Hips") if n in names]
+                for k, q in enumerate(m.prims):
+                    if k == i:
+                        continue
+                    d = q.pos - c; dl = np.linalg.norm(d, axis=1)
+                    near = (dl < r + 0.035 * H) & (d[:, 2] / np.maximum(dl, 1e-9) > -0.35)
+                    Jk, Wk = W[k]
+                    dom = Jk[np.arange(len(Jk)), Wk.argmax(1)]
+                    fix = near & np.isin(dom, body)
+                    if fix.any():
+                        Jk = Jk.copy(); Wk = Wk.copy()
+                        Jk[fix] = 0; Wk[fix] = 0; Jk[fix, 0] = hb; Wk[fix, 0] = 1
+                        W[k] = (Jk, Wk)
     log(f"ウェイト計算 {time.time() - t0:.1f} 秒")
     clips = anims.make_clips(skel, kind, wings, tail, height, skirt)
     glb.write_glb(out_path, m, skel, W, clips)

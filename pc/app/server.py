@@ -3,7 +3,7 @@ import base64, io, json, os, re, shutil, subprocess, sys, threading, time, trace
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import comfy, process, rig, texproj, legs
+from . import comfy, process, rig, texproj, legs, orb
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB = os.path.join(ROOT, "web")
@@ -219,7 +219,7 @@ def anime_face_fn(pid, s):
         import hashlib
         from PIL import Image
         b = io.BytesIO(); img.save(b, "PNG"); raw = b.getvalue()
-        den = float(s.get("face_denoise", 0.4)); seed = int(s.get("face_seed", 1))
+        den = float(s.get("face_denoise", 0.3)); seed = int(s.get("face_seed", 1))
         key = hashlib.sha1(raw + f"{den}:{seed}".encode()).hexdigest()[:16]
         cf = os.path.join(pdir(pid), f"animeface_{key}.png")
         if not os.path.exists(cf):
@@ -263,6 +263,11 @@ def with_legs(pid, mesh, m, s, markers):
     if s.get("kind") == "humanoid" and s.get("skirt") and s.get("newlegs", True) and all(
             k in markers for k in ("hips", "upleg_L", "knee_L", "ankle_L", "toe_L", "upleg_R", "knee_R", "ankle_R", "toe_R")):
         legs.replace_hidden_legs(mesh, markers, s.get("skin") or [1.0, 0.85, 0.75], log=lambda t: status(pid, log=t))
+    if s.get("kind") == "humanoid" and s.get("orb", True) and any(k.startswith("hand_") for k in markers):
+        try:
+            orb.replace_orbs(mesh, markers, texproj.sample_colours(mesh, 400000), log=lambda t: status(pid, log=t))
+        except Exception as ex:
+            status(pid, log=f"玉の置き換えはスキップ: {ex}")
     return mesh
 
 
@@ -670,9 +675,9 @@ class H(BaseHTTPRequestHandler):
                 if act == "settings":
                     regrab = False; reprep = False
                     for k in ("kind", "wings", "tail", "skirt", "yaw", "up", "height", "paint", "newlegs", "mirror", "smooth", "hiface", "look",
-                              "animeface", "face_denoise", "face_seed", "paintmode"):
+                              "animeface", "face_denoise", "face_seed", "paintmode", "orb"):
                         if k in j and j[k] != s.get(k):
-                            if k in ("paint", "newlegs", "skirt", "smooth", "hiface", "look", "animeface", "face_denoise", "face_seed", "paintmode"):
+                            if k in ("paint", "newlegs", "skirt", "smooth", "hiface", "look", "animeface", "face_denoise", "face_seed", "paintmode", "orb"):
                                 reprep = True
                             else:
                                 regrab = True
