@@ -173,7 +173,10 @@ def guess_markers(P, F, kind, wings, tail):
         ny = V.n[1]
         # neck: narrowest central run in the top part
         best = None
-        for j in range(int(ny * 0.62), int(ny * 0.93)):
+        # (between 77% and 89% of the height: lower, a slim waist under long hair is narrower than a
+        #  hair-covered neck; higher, the rounded crown of the head is)
+        top_j = max(np.where(V.front.any(1))[0]) if V.front.any() else ny - 1
+        for j in range(int(top_j * 0.77), int(top_j * 0.89)):
             r = V.center_run(j)
             if r is None:
                 continue

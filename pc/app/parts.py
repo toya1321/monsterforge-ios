@@ -249,6 +249,16 @@ def markers_from_pose(mesh, guess, poses, side_facing, pics, log=print, skip=())
         if np.linalg.norm(X - np.asarray(guess[j])) > 0.2 * H:
             continue
         mk[j] = [float(v) for v in X]; used += 1
+    # neck and trunk from the shoulders read in the drawing (long hair hides the neck from the shape guess)
+    if "shoulder_L" in J and "shoulder_R" in J and J["shoulder_L"][2] > 0.45 and J["shoulder_R"][2] > 0.45:
+        sy = 0.5 * (J["shoulder_L"][0][1] + J["shoulder_R"][0][1])
+        ny_ = sy + 0.035 * H
+        if abs(ny_ - guess["neck"][1]) > 0.04 * H and ny_ < guess["head_top"][1] - 0.08 * H:
+            mk["neck"] = [guess["neck"][0], float(ny_), guess["neck"][2]]
+            hp = np.asarray(mk["hips"]); nk = np.asarray(mk["neck"])
+            mk["spine"] = list(map(float, hp + (nk - hp) * 0.33)); mk["chest"] = list(map(float, hp + (nk - hp) * 0.66))
+            ht = np.asarray(mk["head_top"]); mk["head"] = list(map(float, nk + (ht - nk) * 0.125))
+            log("部位認識: 首の高さを絵の肩の位置から決めました")
     # the hand points from the wrist to the palm
     for sd in ("L", "R"):
         if f"wrist_{sd}" in mk and f"elbow_{sd}" in mk and f"hand_{sd}" not in J:

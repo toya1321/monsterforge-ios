@@ -501,6 +501,21 @@ def project_views(model, views, log=print, mode="color"):
             coords = (flat * (G - 1)).T
             corr = np.stack([ndimage.map_coordinates(lut[..., c_], coords, order=1, mode="nearest") for c_ in range(3)], 1)
             T2 = np.clip(flat + corr, 0, 1).reshape(T.shape)
+            # the table works by colour alone, so a dark reflection on a ball can be taken for dark hair and
+            # turn pink. Where a picture shows the spot and the AI's own colour was closer to the drawing than
+            # the corrected one, keep the AI's colour (the correction must never make a spot less like the drawing)
+            L0 = _srgb2lab(T.reshape(-1, 3)).reshape(T.shape); L2 = _srgb2lab(T2.reshape(-1, 3)).reshape(T.shape)
+            Ln = _srgb2lab(np.clip(newc, 0, 1).reshape(-1, 3)).reshape(T.shape)
+            d2 = np.linalg.norm(L2 - Ln, axis=-1); d0 = np.linalg.norm(L0 - Ln, axis=-1)
+            # only a real change of hue counts (blue -> pink); brightening grey feathers to white is the point
+            h0 = np.arctan2(L0[..., 2], L0[..., 1]); h2 = np.arctan2(L2[..., 2], L2[..., 1])
+            dh = np.abs((h2 - h0 + np.pi) % (2 * np.pi) - np.pi)
+            chroma = np.minimum(np.hypot(L0[..., 1], L0[..., 2]), np.hypot(L2[..., 1], L2[..., 2]))
+            worse = good & (d2 > 25) & (d0 + 8 < d2) & (dh > 1.0) & (chroma > 12)
+            worse = ndimage.binary_dilation(worse, iterations=2) & (cnt > 0)
+            if worse.any():
+                T2[worse] = T[worse]
+                log(f"色合わせで絵から離れる {int(worse.sum())} 画素は元の色のままにしました")
             b = io.BytesIO(); Image.fromarray((np.clip(T2, 0, 1) * 255 + 0.5).astype(np.uint8)).save(b, "PNG")
             model.image_bytes[s] = b.getvalue(); model.images[s]["mimeType"] = "image/png"
             log(f"テクスチャ {tw}x{th} の色を元の絵に合わせました(貼り付けなし)")
@@ -592,6 +607,8 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
     pl = _make_plan(Psamp, Csamp, pic_path, R, 1.0)
     rgb_full = pl["rgb"]
     centre = np.asarray(centre, float)
+    hz = (np.linalg.norm((Psamp - centre)[:, :2], axis=1) < 0.45 * radius) & (np.abs(Psamp[:, 2] - centre[2]) < 1.2 * radius)
+    face_front = np.percentile(Psamp[hz, 2], 97) if hz.sum() > 20 else centre[2] + radius
     # where the per-pixel alignment puts the face on average (position and size only)
     fz = np.linalg.norm((Psamp - centre) * [1, 1, 0.7], axis=1) < radius * 0.8
     if fz.sum() > 50:
@@ -612,12 +629,15 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
         fn = np.cross(p.pos[F[:, 1]] - p.pos[F[:, 0]], p.pos[F[:, 2]] - p.pos[F[:, 0]])
         fn /= np.linalg.norm(fn, axis=1, keepdims=True) + 1e-12
         near = np.linalg.norm((c - centre) * [1, 1, 0.7], axis=1) < radius
+        # the head only: nothing in front of the face (a held ball, a hand) and nothing below the chin (chest)
+        near &= (c[:, 2] < face_front + 0.15 * radius) & (c[:, 1] > centre[1] - 0.9 * radius)
         # generous depth test: eye sockets and mouth sit a little behind the cheeks
         px, py, vis, seam = _lookup(pl, c, eps=0.05, use_seams=False, use_flow="rigid")
         # the inner face takes every forward-ish face: creases at the eyes/nose must not leave slits that show
         # the generator's own (different) eyes through the drawing
-        inner = np.linalg.norm((c - centre) * [1, 1, 0.7], axis=1) < radius * 0.62
-        sel = near & ((fn[:, 2] > 0.25) | (inner & (fn[:, 2] > -0.3))) & vis
+        inner = np.linalg.norm((c - centre)[:, :2], axis=1) < radius * 0.62
+        # (in the inner face anything seen from the front counts, even folded little flaps facing away)
+        sel = near & ((fn[:, 2] > 0.25) | inner) & vis
         # towards the rim of the head the picture shows what is IN FRONT (hair over the ears): where the
         # drawing's colour there disagrees strongly with the model's own colour, keep the model's
         # only out at the sides of the head (ears), never across the eyes/brows

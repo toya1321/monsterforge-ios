@@ -192,7 +192,7 @@ def with_face(pid, mesh, m, s, markers):
                     status(pid, log=f"AI拡大はスキップ: {e}")
             n_img = len(mesh.images)
             enh = anime_face_fn(pid, s) if s.get("look", "toon") == "toon" else None
-            texproj.face_decal(mesh, P["front"], nk + (ht - nk) * 0.5, 0.55 * np.linalg.norm(ht - nk), log=lambda t: status(pid, log=t),
+            texproj.face_decal(mesh, P["front"], nk + (ht - nk) * 0.5, 0.68 * np.linalg.norm(ht - nk), log=lambda t: status(pid, log=t),
                                hires_path=hp if os.path.exists(hp) else None, enhance=enh)
             if s.get("look", "toon") == "toon" and len(mesh.images) > n_img and not getattr(mesh, "_face_enhanced", False):
                 texproj.toonify_model(mesh, log=lambda t: None, only={len(mesh.images) - 1}, face=True)
