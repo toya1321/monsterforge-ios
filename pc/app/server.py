@@ -311,7 +311,8 @@ def with_legs(pid, mesh, m, s, markers):
     # a ball held in a hand: decided automatically (replaced only when a clear sphere sits at a hand)
     if s.get("kind") == "humanoid" and any(k.startswith("hand_") for k in markers):
         try:
-            orb.replace_orbs(mesh, markers, texproj.sample_colours(mesh, 400000), log=lambda t: status(pid, log=t))
+            orb.replace_orbs(mesh, markers, texproj.sample_colours(mesh, 400000), log=lambda t: status(pid, log=t),
+                             pic_path=pics(pid).get("front"))
         except Exception as ex:
             status(pid, log=f"玉の置き換えはスキップ: {ex}")
     return mesh

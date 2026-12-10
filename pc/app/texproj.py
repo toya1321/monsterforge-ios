@@ -635,14 +635,19 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
         px, py, vis, seam = _lookup(pl, c, eps=0.05, use_seams=False, use_flow="rigid")
         # the inner face takes every forward-ish face: creases at the eyes/nose must not leave slits that show
         # the generator's own (different) eyes through the drawing
-        inner = np.linalg.norm((c - centre)[:, :2], axis=1) < radius * 0.62
+        # the face proper (eyes, nose, mouth) sits in the lower part of the head circle
+        fcen = centre + np.array([0.0, -0.35 * radius, 0.0])
+        inner = np.linalg.norm((c - fcen)[:, :2], axis=1) < radius * 0.62
         # (in the inner face anything seen from the front counts, even folded little flaps facing away)
         sel = near & ((fn[:, 2] > 0.25) | inner) & vis
         # towards the rim of the head the picture shows what is IN FRONT (hair over the ears): where the
         # drawing's colour there disagrees strongly with the model's own colour, keep the model's
         # only out at the sides of the head (ears), never across the eyes/brows
         # (ears face sideways; the corners of wide-set eyes face forwards and must keep the drawing)
-        rim = sel & (np.abs(c[:, 0] - centre[0]) > 0.62 * radius) & (np.abs(fn[:, 0]) > 0.55)
+        # outside the inner face (eyes, nose, mouth) the drawing may show things that hang IN FRONT of the
+        # model there: hair over the ears, earrings beside the jaw. Where the drawing and the model disagree
+        # strongly in colour, the model keeps its own.
+        rim = sel & ~inner & ((np.abs(c[:, 0] - centre[0]) > 0.55 * radius) | (c[:, 1] < fcen[1] - 0.45 * radius))
         if rim.any():
             ix = np.clip(np.round(py[rim]).astype(int), 0, rgb_full.shape[0] - 1)
             jx = np.clip(np.round(px[rim]).astype(int), 0, rgb_full.shape[1] - 1)
@@ -1002,3 +1007,81 @@ def match_score(model, pics, side_facing=None):
         if wsum and (best is None or tot / wsum < best[0]):
             best = (tot / wsum, k, ious)
     return best
+
+
+def part_colour_transfer(model, inside, pic_path, log=print, name="部品", circle=None):
+    """Give one part (e.g. a held orb) the colours the drawing gives it: the part's texels keep their own
+    light and shade but their colour statistics (Lab mean / spread) are moved to those of the same part in
+    the front picture. inside(points, face_normals) -> bool mask selects the part's surface in 3-D.
+    circle=(centre, radius): read the drawing's colour inside this sphere's outline (away from its rim)."""
+    Psamp, Nsamp, Csamp = sample_colours(model, 300000)
+    rgb, mask = picture(pic_path, 512)
+    Q, R = _yaw(Psamp, 0)
+    lo, cs, iou = fit(Q, mask)
+    if iou < 0.6:
+        return 0
+    if circle is not None:
+        c0, r0 = circle
+        cx, cy = (c0[0] - lo[0]) / cs, (lo[1] - c0[1]) / cs; rr = r0 / cs
+        # the drawn ball is near, not exactly at, the projected spot: find its outline (strongest edge circle)
+        g = _gray(rgb)
+        gm = np.hypot(ndimage.sobel(g, 0), ndimage.sobel(g, 1))
+        ang = np.linspace(0, 2 * np.pi, 64, endpoint=False)
+        best = (-1, cx, cy, rr)
+        for sr in (0.85, 1.0, 1.15):
+            for dy in np.arange(-rr, rr + 0.1, max(1.0, rr / 8)):
+                for dx in np.arange(-rr, rr + 0.1, max(1.0, rr / 8)):
+                    xs_ = np.clip((cx + dx + sr * rr * np.cos(ang)).astype(int), 0, g.shape[1] - 1)
+                    ys_ = np.clip((cy + dy + sr * rr * np.sin(ang)).astype(int), 0, g.shape[0] - 1)
+                    v = gm[ys_, xs_].mean()
+                    if v > best[0]:
+                        best = (v, cx + dx, cy + dy, sr * rr)
+        _, cx, cy, rr = best
+        yy, xx = np.mgrid[0:mask.shape[0], 0:mask.shape[1]]
+        reg = (np.hypot(xx - cx, yy - cy) < 0.65 * rr) & mask
+        tgt = _srgb2lab(rgb[reg]) if reg.sum() > 20 else None
+    else:
+        tgt = None
+    if tgt is None:
+        return 0
+    med = np.median(tgt, 0)
+    keep = np.linalg.norm(tgt[:, 1:] - med[1:], axis=1) < 18
+    if keep.sum() > 20:
+        tgt = tgt[keep]
+    mu_t, sd_t = tgt.mean(0), tgt.std(0) + 1e-3
+    changed = 0
+    from scipy import ndimage as _nd
+    for s in {(_image_of(model, p)) for p in model.prims} - {None}:
+        prims = [p for p in model.prims if _image_of(model, p) == s and p.uv is not None]
+        img = np.asarray(Image.open(io.BytesIO(model.image_bytes[s])).convert("RGB")).astype(np.float32) / 255
+        th, tw = img.shape[:2]
+        allm = np.zeros((th, tw), bool)
+        stats = []
+        for p in prims:
+            t = _texels(p, tw, th)
+            if t is None:
+                continue
+            ty, tx, tri, bary = t
+            F = p.idx.reshape(-1, 3)
+            X = np.einsum("nk,nkj->nj", bary, p.pos[F[tri]])
+            fn = np.cross(p.pos[F[:, 1]] - p.pos[F[:, 0]], p.pos[F[:, 2]] - p.pos[F[:, 0]])
+            fn /= np.linalg.norm(fn, axis=1, keepdims=True) + 1e-12
+            m = inside(X, fn[tri])
+            if m.sum() < 10:
+                continue
+            allm[ty[m], tx[m]] = True
+        if not allm.any():
+            continue
+        # also the texels at the edges of those patches (seams would keep the old colour as thin lines)
+        grown = _nd.binary_dilation(allm, iterations=1)
+        L = _srgb2lab(img[allm])
+        mu_s, sd_s = L.mean(0), L.std(0) + 1e-3
+        ratio = np.clip(sd_t / sd_s, 0.5, 1.0); ratio[1:] = np.minimum(ratio[1:], 0.2)   # one clean colour, own shading
+        Lg = _srgb2lab(img[grown])
+        img[grown] = np.clip(_lab2srgb((Lg - mu_s) * ratio + mu_t), 0, 1)
+        changed += int(grown.sum())
+        b = io.BytesIO(); Image.fromarray((img * 255 + 0.5).astype(np.uint8)).save(b, "PNG")
+        model.image_bytes[s] = b.getvalue()
+    if changed:
+        log(f"{name}の色を元の絵に合わせました({changed} 画素)")
+    return changed

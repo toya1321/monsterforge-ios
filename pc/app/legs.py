@@ -315,7 +315,10 @@ def _open_skirt(model, M, H, hip_y, log):
         first = c[:, 1] <= colmin[cij[:, 0], cij[:, 1]] + 0.012 * H
         r = np.hypot(c[:, 0] - cx, c[:, 2] - cz)
         inside = r < 0.97 * hem[ang_of(c)]
-        lid = first & inside & (c[:, 1] < hip_y - 0.04 * H) & (c[:, 1] > 0.0 * H - 1)
+        # the lid looks DOWN; a thin cloth wall (inside and outside surfaces close together) must survive
+        fn = np.cross(p.pos[F[:, 1]] - p.pos[F[:, 0]], p.pos[F[:, 2]] - p.pos[F[:, 0]])
+        fn = fn / (np.linalg.norm(fn, axis=1, keepdims=True) + 1e-12)
+        lid = first & inside & (c[:, 1] < hip_y - 0.04 * H) & (fn[:, 1] < -0.5)
         if lid.any():
             if p.material is not None:
                 model.materials[p.material]["doubleSided"] = True

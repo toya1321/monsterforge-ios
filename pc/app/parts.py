@@ -120,7 +120,8 @@ def read_pictures(pics, root, side_facing, cache_path=None, log=print):
     for name, path in pics.items():
         if view_turn(name, side_facing) is None:
             continue
-        key = f"{name}:{os.path.getmtime(path):.0f}:{os.path.getsize(path)}"
+        import hashlib
+        key = f"{name}:{hashlib.sha1(open(path, 'rb').read()).hexdigest()[:16]}"
         if key in cache:
             c = cache[key]
             out[name] = {"kp": np.array(c["kp"]), "sc": np.array(c["sc"]), "shape": tuple(c["shape"])} if c else None
@@ -211,7 +212,7 @@ def markers_from_pose(mesh, guess, poses, side_facing, pics, log=print, skip=())
     P = np.concatenate([p.pos[np.unique(p.idx)] for p in mesh.prims if len(p.idx)])
     H = P[:, 1].max() - P[:, 1].min()
     masks = {n: texproj.picture(pics[n], 512)[1] for n in poses}
-    J = joints_3d(P, poses, side_facing, masks)
+    J = joints_3d(P, poses, side_facing, masks, min_score=0.3)
     if not J:
         return guess, 0
     # inside test with a voxel solid of the model
@@ -228,7 +229,65 @@ def markers_from_pose(mesh, guess, poses, side_facing, pics, log=print, skip=())
         solid = None
     mk = {k: list(v) for k, v in guess.items()}
     used = 0
+    snapped = {}
+
+    def place(j):
+        """3-D point of joint j from the drawings, pulled inside the model; None if it is not credible"""
+        if j in snapped:
+            return snapped[j]
+        if j not in J:
+            return None
+        X, nv, s, has_depth = J[j]; X = X.copy()
+        if not has_depth:
+            z = _depth_from_mesh(P, X[0], X[1], H)
+            if z is None:
+                snapped[j] = None; return None
+            X[2] = z
+        if solid is not None:
+            c = np.clip(((X - lo) / cs).astype(int), 0, np.array(solid.shape) - 1)
+            if dist_out[c[0], c[1], c[2]] * cs > 0.04 * H:
+                snapped[j] = None; return None
+            if dist_out[c[0], c[1], c[2]] > 0:
+                ci = idx_in[:, c[0], c[1], c[2]]; X = (ci + 0.5) * cs + lo
+        snapped[j] = X
+        return X
+    # a whole arm read from the drawing (shoulder, elbow, wrist all credible, sensible lengths) beats the shape
+    # guess even when that guess is far off (an arm folded in front of the body, holding something)
+    whole = set()
+    for sd in "LR":
+        ch = [place(f"{n}_{sd}") for n in ("shoulder", "elbow", "wrist")]
+        ok = all(c_ is not None for c_ in ch)
+        l1 = np.linalg.norm(ch[1] - ch[0]) if ok else 0; l2 = np.linalg.norm(ch[2] - ch[1]) if ok else 1
+        if ok and 0.07 * H < l1 < 0.25 * H and 0.06 * H < l2 < 0.25 * H and 0.5 < l1 / max(l2, 1e-6) < 2.0:
+            for n, c_ in zip(("shoulder", "elbow", "wrist"), ch):
+                mk[f"{n}_{sd}"] = [float(v) for v in c_]; whole.add(f"{n}_{sd}"); used += 1
+            hj = place(f"hand_{sd}")
+            hd = hj if hj is not None and np.linalg.norm(hj - ch[2]) < 0.1 * H else ch[2] + (ch[2] - ch[1]) * 0.35
+            mk[f"hand_{sd}"] = [float(v) for v in hd]; whole.add(f"hand_{sd}"); whole.add(sd + "_done")
+        # elbow unreadable (an arm bent in front of the body often is): shoulder and hand from the drawing,
+        # the elbow found by following that arm through the model
+        if sd + "_done" not in whole and ch[0] is not None and ch[2] is not None:
+            hj = place(f"hand_{sd}")
+            if np.linalg.norm(ch[2] - ch[0]) < 0.35 * H:
+                try:
+                    from .rig import refine_arms
+                    M2 = {k: np.asarray(v, float) for k, v in mk.items()}
+                    M2[f"shoulder_{sd}"] = ch[0]; M2[f"wrist_{sd}"] = ch[2]
+                    M2[f"hand_{sd}"] = hj if hj is not None else ch[2] + (ch[2] - ch[0]) * 0.15
+                    M2[f"elbow_{sd}"] = 0.5 * (ch[0] + ch[2])
+                    allF = []; off = 0; Ps = []
+                    for p_ in mesh.prims:
+                        if len(p_.idx):
+                            allF.append(p_.idx.reshape(-1, 3).astype(np.int64) + off); Ps.append(p_.pos); off += len(p_.pos)
+                    refine_arms(np.concatenate(Ps), np.concatenate(allF), M2, H)
+                    for n in ("shoulder", "elbow", "wrist", "hand"):
+                        mk[f"{n}_{sd}"] = [float(v) for v in M2[f"{n}_{sd}"]]; whole.add(f"{n}_{sd}")
+                    used += 3
+                except Exception:
+                    pass
     for j, (X, nv, s, has_depth) in J.items():
+        if j in whole:
+            continue
         if j not in mk or j.startswith(("nose", "eye", "ear")) or j.startswith(tuple(skip)):
             continue
         X = X.copy()
