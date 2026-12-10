@@ -37,12 +37,22 @@ $py = Join-Path $cu "python_embeded\python.exe"
 
 # 2. python packages the rigger needs (normally already included)
 Write-Host "`n[2/4] 部品の確認" -ForegroundColor Cyan
-& $py -s -c "import numpy, scipy, PIL" 2>$null
-if ($LASTEXITCODE -ne 0) { & $py -s -m pip install numpy scipy pillow }
-& $py -s -c "import skimage" 2>$null
-if ($LASTEXITCODE -ne 0) { & $py -s -m pip install scikit-image }
-& $py -s -c "import onnxruntime" 2>$null
-if ($LASTEXITCODE -ne 0) { & $py -s -m pip install onnxruntime }
+# Windows PowerShell treats anything a program writes to stderr as an error under "Stop" (a failed import,
+# pip's warnings): run these checks with errors allowed and look at the exit code only
+function Ensure-Py($mod, $pkg) {
+    $old = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+    & $py -s -c "import $mod" 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "  インストール: $pkg"
+        & $py -s -m pip install $pkg.Split(" ") 2>&1 | ForEach-Object { "$_" } | Select-String -NotMatch "^WARNING|^\[notice\]" | Out-Host
+        & $py -s -c "import $mod" 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { Write-Host "  !! $pkg を入れられませんでした(その機能は簡易版で動きます)" -ForegroundColor Yellow }
+    } else { Write-Host "  済み: $pkg" }
+    $ErrorActionPreference = $old
+}
+Ensure-Py "numpy, scipy, PIL" "numpy scipy pillow"
+Ensure-Py "skimage" "scikit-image"
+Ensure-Py "onnxruntime" "onnxruntime"
 # body-part recognition (DWPose, Apache-2.0)
 $dw = Join-Path $root "models\dwpose\dw-ll_ucoco_384.onnx"
 if (-not (Test-Path $dw)) {
