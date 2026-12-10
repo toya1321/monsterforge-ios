@@ -80,9 +80,13 @@ a.dl{display:block;text-align:center;text-decoration:none}
       <label><input type="checkbox" id="skirt">スカート・ローブ</label></div>
     <details><summary class="hint" style="cursor:pointer">詳細設定</summary>
       <label class="row"><span>ポリゴン数</span><select id="faces"><option value="50000">5万(軽い)</option><option value="100000">10万</option>
-        <option value="150000" selected>15万(標準)</option><option value="300000">30万(精細)</option></select></label>
+        <option value="150000">15万</option><option value="200000" selected>20万(標準)</option><option value="300000">30万(精細)</option></select></label>
       <label class="row"><span>テクスチャ</span><select id="texres"><option value="1024">1024</option><option value="2048" selected>2048</option>
         <option value="4096">4096(VRAM多め)</option></select></label>
+      <label class="row"><span>候補の数</span><select id="cands"><option value="1">1(速い)</option><option value="2">2</option>
+        <option value="3" selected>3(標準・絵に一番近いものを自動で選ぶ)</option><option value="4">4</option></select></label>
+      <label class="row"><span>生成の丁寧さ</span><select id="quality"><option value="careful" selected>丁寧(標準)</option>
+        <option value="fast">速さ優先</option></select></label>
       <label class="row"><span>正面1枚のときのAI</span><select id="engine"><option value="pixal3d">Pixal3D(絵に忠実・おすすめ)</option>
         <option value="trellis2">TRELLIS.2</option></select></label>
       <label class="row"><span>高さ(m)</span><input type="number" id="height" value="1.7" step="0.1" min="0.1"></label>
@@ -253,7 +257,7 @@ function checkGen(){$('genbtn').disabled=!(imgs.front&&status.comfy);
   $('genbtn').textContent=!status.comfy?'ComfyUIの起動を待っています…':(imgs.side||imgs.back||imgs.side2)?'3Dモデルを生成(多視点)':'3Dモデルを生成'}
 $('genbtn').onclick=async()=>{$('genbtn').disabled=true;
   try{const j=await post('/api/generate',{...imgs,name:$('name').value,kind:$('kind').value,wings:$('wings').checked,tail:$('tail').checked,skirt:$('skirt').checked,
-    faces:+$('faces').value,texres:+$('texres').value,engine:$('engine').value,side_facing:$('facing').value,height:+$('height').value});
+    faces:+$('faces').value,texres:+$('texres').value,candidates:+$('cands').value,quality:$('quality').value,engine:$('engine').value,side_facing:$('facing').value,height:+$('height').value});
     await refreshList();openProject(j.id)}catch(e){alert(e.message)}finally{checkGen()}};
 $('impbtn').onclick=()=>$('impfile').click();
 $('impfile').onchange=async()=>{const f=$('impfile').files[0];if(!f)return;const b=await f.arrayBuffer();

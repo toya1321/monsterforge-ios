@@ -438,10 +438,10 @@ def generate(pid):
                 for slot, data in framed.items():
                     open(os.path.join(d, f"framed_{slot}.png"), "wb").write(data)
                 v = {slot: COMFY.upload(data, f"mf_{pid}_{slot}_framed.png") for slot, data in framed.items()}
-                api = COMFY.graph_multi(v, g["faces"], g["texres"], g.get("seed"))
+                api = COMFY.graph_multi(v, g["faces"], g["texres"], g.get("seed"), g.get("quality", "careful")); multi = True
                 status(pid, log=f"多視点モード({', '.join(sorted(v))})")
             else:
-                api = COMFY.graph_single(names["front"], g.get("engine", "pixal3d"), g["faces"], g["texres"], g.get("seed"))
+                api = COMFY.graph_single(names["front"], g.get("engine", "pixal3d"), g["faces"], g["texres"], g.get("seed"), g.get("quality", "careful")); multi = False
                 try:      # cut-out for the later painting steps when the picture has a plain background
                     from PIL import Image
                     import numpy as np
@@ -461,9 +461,43 @@ def generate(pid):
                 raise comfy.ComfyError("ComfyUIにノードがありません: " + ", ".join(miss) +
                                        "\nComfyUIを最新版に更新してください(update_comfyui.bat をダブルクリック)")
             t0 = time.time()
-            data = COMFY.run(api, on_status=lambda t: status(pid, msg="3Dモデル " + t))
+            # careful by default: several candidates (different seeds), keep the one that matches the drawings best
+            ncand = max(1, int(g.get("candidates", 3)))
+            base_seed = int(g.get("seed") or 0)
+            pics_for_score = {k: views[k] for k in ("front", "back", "side", "side2") if k in views}
+            if "side2" in pics_for_score and "side2" not in names:
+                pics_for_score.pop("side2")
+            best = None
+            for ci in range(ncand):
+                seed_i = base_seed + ci * 7919
+                if ci:
+                    api = (COMFY.graph_multi(v, g["faces"], g["texres"], seed_i, g.get("quality", "careful")) if multi
+                           else COMFY.graph_single(names["front"], g.get("engine", "pixal3d"), g["faces"], g["texres"], seed_i, g.get("quality", "careful")))
+                tag = f"候補 {ci + 1}/{ncand} " if ncand > 1 else ""
+                data = COMFY.run(api, on_status=lambda t, tag=tag: status(pid, msg="3Dモデル " + tag + t))
+                cpath = os.path.join(d, f"cand_{ci}.glb")
+                open(cpath, "wb").write(data)
+                if ncand == 1:
+                    best = (0, ci, data); break
+                try:
+                    cm = process.load_normalised(cpath, 0, "y", 1.7)
+                    sc = texproj.match_score(cm, pics_for_score, g.get("side_facing", "right"))
+                    status(pid, log=f"候補 {ci + 1}: 絵との一致 " + ", ".join(f"{k} {v:.2f}" for k, v in sc[2].items()) + f"(ずれ {sc[0]:.3f})")
+                    score = sc[0]
+                except Exception as ex:
+                    status(pid, log=f"候補 {ci + 1} の採点をスキップ: {ex}"); score = 1e9
+                if best is None or score < best[0]:
+                    best = (score, ci, data)
+            data = best[2]
+            if ncand > 1:
+                status(pid, log=f"→ 絵に一番近い 候補 {best[1] + 1} を使います")
             with open(os.path.join(d, "raw.glb"), "wb") as f:
                 f.write(data)
+            for ci in range(ncand):
+                try:
+                    os.remove(os.path.join(d, f"cand_{ci}.glb"))
+                except OSError:
+                    pass
             # a new model: forget the old orientation, painting and skin colour
             m = load_meta(pid); s = settings_of(m)
             for k in ("orient_v", "yaw_auto", "mirror_auto", "yaw_conf", "skin"):
@@ -660,8 +694,9 @@ class H(BaseHTTPRequestHandler):
                 for k in ("front", "side", "back", "side2"):
                     if j.get(k):
                         open(os.path.join(pdir(pid), k + ".png"), "wb").write(decode_image(j[k]))
-                m["gen"] = {"engine": j.get("engine", "pixal3d"), "faces": int(j.get("faces", 150000)), "texres": int(j.get("texres", 2048)),
-                            "side_facing": j.get("side_facing", "right"), "seed": j.get("seed")}
+                m["gen"] = {"engine": j.get("engine", "pixal3d"), "faces": int(j.get("faces", 200000)), "texres": int(j.get("texres", 2048)),
+                            "side_facing": j.get("side_facing", "right"), "seed": j.get("seed"),
+                            "candidates": int(j.get("candidates", 3)), "quality": j.get("quality", "careful")}
                 m["settings"] = {"kind": j.get("kind", "humanoid"), "wings": bool(j.get("wings")), "tail": bool(j.get("tail")),
                                  "skirt": bool(j.get("skirt")), "yaw": 0, "up": "y", "height": float(j.get("height", 1.7))}
                 m["stage"] = "generate"; save_meta(pid, m)

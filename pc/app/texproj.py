@@ -938,3 +938,28 @@ def clean_skin(model, skin_srgb, hair_srgb, log=print, frac=0.62):
     if changed:
         log(f"肌に付いた髪の色を肌色に直しました({changed} 画素)")
     return changed
+
+
+def match_score(model, pics, side_facing=None):
+    """how well a generated model agrees with the drawings: the outline and colours in every view, at the
+    turn that fits best (lower = better). Used to pick the best of several generations."""
+    P, N, C = sample_colours(model, 200000)
+    data = {k: picture(v, 320) for k, v in pics.items() if v}
+    best = None
+    for k in (0, 2):              # the generator outputs the model facing the front picture (or, rarely, reversed)
+        tot = 0.0; wsum = 0.0; ious = {}
+        for name, (rgb, mask) in data.items():
+            if name == "front":
+                ex, w = 0, 2.0
+            elif name == "back":
+                ex, w = 2, 1.0
+            elif side_facing in ("right", "left"):
+                ex, w = (1 if (side_facing == "right") == (name == "side") else 3), 1.0
+            else:
+                continue
+            Q, _ = _yaw(P, k + ex)
+            e, iou = _view_err(Q, C, rgb, mask)
+            tot += w * e; wsum += w; ious[name] = iou
+        if wsum and (best is None or tot / wsum < best[0]):
+            best = (tot / wsum, k, ious)
+    return best

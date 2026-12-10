@@ -72,21 +72,26 @@ class Comfy:
 
     # ------------------------------------------------------------ graphs (API format of the official templates
     #   "Pixal3D & TRELLIS.2: Image to Model" and "Pixal3D: Multi Views to 3D", Comfy-Org/workflow_templates, MIT)
+    # sampling steps: (structure, shape, upsample, texture). The templates use the fast set; the default here
+    # is the careful one (more steps = cleaner, more stable shapes - limbs in the right place - at ~2x the time)
+    STEPS = {"fast": (12, 20, 12, 12), "careful": (24, 32, 20, 20)}
+
     @staticmethod
-    def _shared(cond_pos, cond_neg, model_for_tex, faces, texres, seed):
+    def _shared(cond_pos, cond_neg, model_for_tex, faces, texres, seed, quality="careful"):
         def L(n, s=0):
             return [str(n), s]
         sd = int(seed or 0)
+        st_struct, st_shape, st_up, st_tex = Comfy.STEPS.get(quality, Comfy.STEPS["careful"])
         g = {
             "3": ("KSampler", dict(cfg=7.5, denoise=1, latent_image=L(87), model=L(108), negative=cond_neg, positive=cond_pos,
-                                   sampler_name="euler", scheduler="normal", seed=56 + sd, steps=12)),
+                                   sampler_name="euler", scheduler="normal", seed=56 + sd, steps=st_struct)),
             "12": ("KSampler", dict(cfg=1, denoise=1, latent_image=L(98, 2), model=model_for_tex, negative=L(98, 1), positive=L(98, 0),
-                                    sampler_name="euler", scheduler="normal", seed=43 + sd, steps=12)),
+                                    sampler_name="euler", scheduler="normal", seed=43 + sd, steps=st_tex)),
             "15": ("CLIPVisionLoader", dict(clip_name="dino_v3_L_naf_fp32.safetensors")),
             "18": ("KSampler", dict(cfg=7.5, denoise=1, latent_image=L(91, 2), model=L(126), negative=L(91, 1), positive=L(91, 0),
-                                    sampler_name="euler", scheduler="normal", seed=42 + sd, steps=20)),
+                                    sampler_name="euler", scheduler="normal", seed=42 + sd, steps=st_shape)),
             "23": ("KSampler", dict(cfg=7.5, denoise=1, latent_image=L(94, 2), model=L(126), negative=L(94, 1), positive=L(94, 0),
-                                    sampler_name="euler", scheduler="simple", seed=42 + sd, steps=12)),
+                                    sampler_name="euler", scheduler="simple", seed=42 + sd, steps=st_up)),
             "87": ("EmptyTrellis2LatentStructure", dict(batch_size=1)),
             "91": ("Trellis2ShapeStage", dict(negative=cond_neg, positive=cond_pos, voxel=L(119))),
             "92": ("VaeDecodeShapeTrellis", dict(samples=L(23), vae=L(117))),
@@ -129,9 +134,9 @@ class Comfy:
     def _api(g):
         return {k: {"class_type": c, "inputs": ins, "_meta": {"title": c}} for k, (c, ins) in g.items()}
 
-    def graph_single(self, image_name, engine="pixal3d", faces=150000, texres=2048, seed=None):
+    def graph_single(self, image_name, engine="pixal3d", faces=150000, texres=2048, seed=None, quality="careful"):
         L = lambda n, s=0: [str(n), s]
-        g = self._shared(L(314), L(315), L(318), faces, texres, seed)
+        g = self._shared(L(314), L(315), L(318), faces, texres, seed, quality)
         g.update({
             "40": ("UNETLoader", dict(unet_name="trellis_2_int8_convrot.safetensors", weight_dtype="default")),
             "55": ("LoadMoGeModel", dict(model_name="moge_2_vitl_normal_fp16.safetensors")),
@@ -154,14 +159,14 @@ class Comfy:
         })
         return self._api(g)
 
-    def graph_multi(self, views, faces=150000, texres=2048, seed=None):
+    def graph_multi(self, views, faces=150000, texres=2048, seed=None, quality="careful"):
         """views: {'front','left','back','right'} -> uploaded names of pictures that are ALREADY framed together
         (frame_views: same scale and the same body axis in every view, black background).
         Slot convention of Pixal3DMultiViewConditioning (ComfyUI nodes_trellis2.py, Z-up orbit rig):
         'left' = camera on the creature's left (it faces LEFT in the picture), 'right' = it faces RIGHT.
         The views must not be cropped one by one: the node needs the same scale in every view."""
         L = lambda n, s=0: [str(n), s]
-        g = self._shared(L(324, 0), L(324, 1), L(319), faces, texres, seed)
+        g = self._shared(L(324, 0), L(324, 1), L(319), faces, texres, seed, quality)
         g["319"] = ("UNETLoader", dict(unet_name="pixal3d_multiview_int8_convrot.safetensors", weight_dtype="default"))
         cond = {"clip_vision_model": L(15), "fov": 20}
         nid = 400
