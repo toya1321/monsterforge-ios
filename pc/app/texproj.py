@@ -389,6 +389,9 @@ def _lookup(pl, pos, eps=0.012, use_seams=True, use_flow=True):
     if use_flow == "rigid" and "rigid" in pl:   # one shift + scale for the whole face: aligned, never distorted
         sc_, mn_, mf_ = pl["rigid"]
         px = mf_[0] + sc_ * (px - mn_[0]); py = mf_[1] + sc_ * (py - mn_[1])
+        if "chin" in pl:                        # stretch below the eyes so the drawn chin meets the model's
+            ey, k = pl["chin"]
+            py = np.where(py > ey, ey + (py - ey) * k, py)
         cx_ = cy_ = None
     elif not use_flow:          # plain projection: keeps the drawing's proportions exactly
         cx_ = cy_ = None
@@ -637,6 +640,40 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
         mn, mf = A.mean(0), B.mean(0)
         sc_ = float(np.clip(((A - mn) * (B - mf)).sum() / max(((A - mn) ** 2).sum(), 1e-9), 0.85, 1.15))
         pl["rigid"] = (sc_, mn, mf)
+    # where is the chin in the DRAWING? the dark outline below the mouth in the middle of the face.
+    cut_y = chin_y
+    try:
+        # the chin's outline as seen from the front: going down the middle of the face, where the surface
+        # turns from facing forward to facing down
+        colp = (np.abs(Psamp[:, 0] - centre[0]) < 0.06 * radius)
+        edge_y, edge_z = chin_y, None
+        for y_ in np.arange(centre[1] - 0.6 * radius, chin_y - 0.01 * radius, -0.02 * radius):
+            b_ = colp & (np.abs(Psamp[:, 1] - y_) < 0.02 * radius)
+            if b_.sum() < 3:
+                continue
+            k_ = np.where(b_)[0][np.argmax(Psamp[b_, 2])]
+            if Nsamp[k_, 2] < 0.45:
+                edge_y, edge_z = y_, Psamp[k_, 2]; break
+        zf0 = edge_z if edge_z is not None else np.percentile(Psamp[np.abs(Psamp[:, 1] - chin_y) < 0.03 * radius][:, 2], 95)
+        eye = np.array([[centre[0], centre[1] - 0.3 * radius, face_front]])
+        chm = np.array([[centre[0], edge_y, zf0]])
+        ex_, ey_, _, _ = _lookup(pl, eye, use_flow="rigid")
+        cx_m, cy_m, _, _ = _lookup(pl, chm, use_flow="rigid")
+        ey_, cy_m, cx_m = float(ey_[0]), float(cy_m[0]), float(cx_m[0])
+        g = _gray(pl["rgb"])
+        x0_ = int(np.clip(cx_m, 2, g.shape[1] - 3))
+        span = cy_m - ey_
+        rows = np.arange(int(ey_ + 0.55 * span), int(min(g.shape[0] - 1, ey_ + 1.4 * span)))
+        if span > 4 and len(rows) > 3:
+            prof = g[rows][:, x0_ - 2:x0_ + 3].mean(1)
+            dark = np.where(prof < np.median(prof) - 0.12)[0]   # real lines, not shading
+            j_ = int(dark[0]) if len(dark) else -1                # the FIRST line under the mouth = the chin
+            if j_ >= 0:
+                k = float(np.clip((rows[j_] - ey_) / span, 0.8, 1.35))
+                # (measured only: stretching the drawing to it lengthened the face - left as a check)
+                pl["_chin_k"] = k
+    except Exception:
+        pass
     from scipy.spatial import cKDTree
     _ctree = cKDTree(Psamp)
     sel_all = []
@@ -650,7 +687,7 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
         dv = (c - centre) * [1, 1, 0.7]; dv[:, 1] *= np.where(dv[:, 1] < 0, 0.8, 1.0)   # reach down to the chin
         near = np.linalg.norm(dv, axis=1) < radius
         # the head only: nothing in front of the face (a held ball, a hand) and nothing below the chin (chest)
-        near &= (c[:, 2] < face_front + 0.15 * radius) & (c[:, 1] > chin_y)
+        near &= (c[:, 2] < face_front + 0.15 * radius) & (c[:, 1] > cut_y)
         # generous depth test: eye sockets and mouth sit a little behind the cheeks
         px, py, vis, seam = _lookup(pl, c, eps=0.05, use_seams=False, use_flow="rigid")
         # the inner face takes every forward-ish face: creases at the eyes/nose must not leave slits that show
@@ -758,6 +795,20 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
         new.append(q)
         p.idx = F[~sel].reshape(-1).astype(np.uint32)
     model.prims += new
+    # under the chin the model keeps its own (often grey, shadowy) colour: give it the face's skin, a shade darker
+    try:
+        cz = (np.linalg.norm((Psamp - (centre + np.array([0, -0.35 * radius, 0])))[:, :2], axis=1) < 0.4 * radius) & (Nsamp[:, 2] > 0.6)
+        if hair_lab is not None:
+            cz &= np.linalg.norm(_srgb2lab(np.clip(Csamp, 0, 1)) - hair_lab, axis=1) > 25
+        if cz.sum() > 30:
+            skin_rgb = np.median(Csamp[cz], 0) * 0.9
+
+            def under_chin(X, fnr):
+                return (X[:, 1] < chin_y + 0.12 * radius) & (X[:, 1] > chin_y - 0.35 * radius) & \
+                    (np.abs(X[:, 0] - centre[0]) < 0.55 * radius) & (fnr[:, 1] < -0.3) & (X[:, 2] > centre[2] - 0.2 * radius)
+            paint_region(model, under_chin, skin_rgb, avoid_lab=hair_lab)
+    except Exception:
+        pass
     log(f"顔を高精細化しました({n} 面、元の絵 {int(x1 - x0)}x{int(y1 - y0)} 画素 → テクスチャ {side}x{side}"
         f"{'、AI拡大あり' if hi is not None else ''})")
     return True
@@ -1122,3 +1173,40 @@ def part_colour_transfer(model, inside, pic_path, log=print, name="部品", circ
     if changed:
         log(f"{name}の色を元の絵に合わせました({changed} 画素)")
     return changed
+
+
+
+def paint_region(model, inside, rgb, avoid_lab=None, keep_shading=0.35):
+    """flat-colour the texels of a region (inside(points, face normals) -> mask), keeping a little of their
+    own light and shade; texels close to avoid_lab (e.g. hair) are left alone"""
+    target = _srgb2lab(np.clip(np.asarray(rgb, float)[None], 0, 1))[0]
+    n = 0
+    for s in {(_image_of(model, p)) for p in model.prims} - {None}:
+        prims = [p for p in model.prims if _image_of(model, p) == s and p.uv is not None
+                 and (model.materials[p.material].get("name") or "") != "mf_face"]
+        img = np.asarray(Image.open(io.BytesIO(model.image_bytes[s])).convert("RGB")).astype(np.float32) / 255
+        th, tw = img.shape[:2]
+        m_all = np.zeros((th, tw), bool)
+        for p in prims:
+            t = _texels(p, tw, th)
+            if t is None:
+                continue
+            ty, tx, tri, bary = t
+            F = p.idx.reshape(-1, 3)
+            X = np.einsum("nk,nkj->nj", bary, p.pos[F[tri]])
+            fn = np.cross(p.pos[F[:, 1]] - p.pos[F[:, 0]], p.pos[F[:, 2]] - p.pos[F[:, 0]])
+            fn /= np.linalg.norm(fn, axis=1, keepdims=True) + 1e-12
+            m = inside(X, fn[tri])
+            if avoid_lab is not None and m.any():
+                L = _srgb2lab(img[ty[m], tx[m]])
+                mi = np.where(m)[0]; m[mi[np.linalg.norm(L - avoid_lab, axis=1) < 22]] = False
+            m_all[ty[m], tx[m]] = True
+        if not m_all.any():
+            continue
+        L = _srgb2lab(img[m_all])
+        L2 = target + keep_shading * (L - L.mean(0)) * np.array([1, 0.3, 0.3])
+        img[m_all] = np.clip(_lab2srgb(L2), 0, 1)
+        n += int(m_all.sum())
+        b = io.BytesIO(); Image.fromarray((img * 255 + 0.5).astype(np.uint8)).save(b, "PNG")
+        model.image_bytes[s] = b.getvalue()
+    return n
