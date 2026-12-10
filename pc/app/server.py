@@ -260,10 +260,25 @@ def apply_edits(pid, mesh):
 
 
 def with_legs(pid, mesh, m, s, markers):
+    samples = None
     if s.get("kind") == "humanoid" and s.get("skirt") and s.get("newlegs", True) and all(
             k in markers for k in ("hips", "upleg_L", "knee_L", "ankle_L", "toe_L", "upleg_R", "knee_R", "ankle_R", "toe_R")):
-        legs.replace_hidden_legs(mesh, markers, s.get("skin") or [1.0, 0.85, 0.75], log=lambda t: status(pid, log=t))
-    if s.get("kind") == "humanoid" and s.get("orb", True) and any(k.startswith("hand_") for k in markers):
+        import numpy as np
+        lining = None
+        try:
+            samples = texproj.sample_colours(mesh, 400000)
+            Pc, _, Cc = samples; H = Pc[:, 1].max() - Pc[:, 1].min(); h = np.array(markers["hips"])
+            r = np.hypot(Pc[:, 0] - h[0], Pc[:, 2] - h[2])
+            band = (Pc[:, 1] > 0.15 * H) & (Pc[:, 1] < h[1] - 0.1 * H)
+            if band.sum() > 100:
+                big = band & (r > np.percentile(r[band], 60))
+                lining = np.median(Cc[big], axis=0).tolist()
+        except Exception:
+            samples = None
+        legs.replace_hidden_legs(mesh, markers, s.get("skin") or [1.0, 0.85, 0.75], log=lambda t: status(pid, log=t), lining=lining)
+        samples = None          # the mesh changed
+    # a ball held in a hand: decided automatically (replaced only when a clear sphere sits at a hand)
+    if s.get("kind") == "humanoid" and any(k.startswith("hand_") for k in markers):
         try:
             orb.replace_orbs(mesh, markers, texproj.sample_colours(mesh, 400000), log=lambda t: status(pid, log=t))
         except Exception as ex:
@@ -675,9 +690,9 @@ class H(BaseHTTPRequestHandler):
                 if act == "settings":
                     regrab = False; reprep = False
                     for k in ("kind", "wings", "tail", "skirt", "yaw", "up", "height", "paint", "newlegs", "mirror", "smooth", "hiface", "look",
-                              "animeface", "face_denoise", "face_seed", "paintmode", "orb"):
+                              "animeface", "face_denoise", "face_seed", "paintmode"):
                         if k in j and j[k] != s.get(k):
-                            if k in ("paint", "newlegs", "skirt", "smooth", "hiface", "look", "animeface", "face_denoise", "face_seed", "paintmode", "orb"):
+                            if k in ("paint", "newlegs", "skirt", "smooth", "hiface", "look", "animeface", "face_denoise", "face_seed", "paintmode"):
                                 reprep = True
                             else:
                                 regrab = True

@@ -602,7 +602,8 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
         sel = near & (fn[:, 2] > 0.25) & vis
         # towards the rim of the head the picture shows what is IN FRONT (hair over the ears): where the
         # drawing's colour there disagrees strongly with the model's own colour, keep the model's
-        rim = sel & (np.linalg.norm((c - centre)[:, :2], axis=1) > 0.45 * radius)
+        # only out at the sides of the head (ears), never across the eyes/brows
+        rim = sel & (np.abs(c[:, 0] - centre[0]) > 0.62 * radius)
         if rim.any():
             ix = np.clip(np.round(py[rim]).astype(int), 0, rgb_full.shape[0] - 1)
             jx = np.clip(np.round(px[rim]).astype(int), 0, rgb_full.shape[1] - 1)

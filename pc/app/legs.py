@@ -177,8 +177,61 @@ def _dist_to_polyline(P, pts):
     return d
 
 
-def replace_hidden_legs(model, markers, skin_srgb, log=print):
+def _open_skirt(model, M, H, hip_y, log):
+    from .rig import sample_surface
+    Ps, owner = [], []
+    for i, p in enumerate(model.prims):
+        F = p.idx.reshape(-1, 3).astype(np.int64)
+        if len(F) == 0:
+            continue
+        X = sample_surface(p.pos, F, int(min(1_500_000, 40 * len(F))))
+        Ps.append(X)
+    if not Ps:
+        return 0
+    X = np.concatenate(Ps)
+    cx, cz = M["hips"][0], M["hips"][2]
+    # the hem opening, per direction, from the lowest ring of the skirt
+    low = X[X[:, 1] < 0.08 * H]
+    if len(low) < 100:
+        return 0
+    nseg = 72
+    def ang_of(Q):
+        return ((np.arctan2(Q[:, 2] - cz, Q[:, 0] - cx) % (2 * np.pi)) / (2 * np.pi) * nseg).astype(int) % nseg
+    rl = np.hypot(low[:, 0] - cx, low[:, 2] - cz); al = ang_of(low)
+    hem = np.zeros(nseg)
+    for k in range(nseg):
+        v = rl[al == k]
+        hem[k] = np.percentile(v, 95) if len(v) else 0
+    # lowest surface above every column
+    cs = 0.006 * H
+    lo = X[:, [0, 2]].min(0)
+    ij = ((X[:, [0, 2]] - lo) / cs).astype(int); n = ij.max(0) + 1
+    colmin = np.full(n, np.inf)
+    np.minimum.at(colmin, (ij[:, 0], ij[:, 1]), X[:, 1])
+    total = 0
+    for p in model.prims:
+        F = p.idx.reshape(-1, 3)
+        if len(F) == 0:
+            continue
+        c = p.pos[F].mean(1)
+        cij = np.clip(((c[:, [0, 2]] - lo) / cs).astype(int), 0, n - 1)
+        first = c[:, 1] <= colmin[cij[:, 0], cij[:, 1]] + 0.012 * H
+        r = np.hypot(c[:, 0] - cx, c[:, 2] - cz)
+        inside = r < 0.97 * hem[ang_of(c)]
+        lid = first & inside & (c[:, 1] < hip_y - 0.04 * H) & (c[:, 1] > 0.0 * H - 1)
+        if lid.any():
+            if p.material is not None:
+                model.materials[p.material]["doubleSided"] = True
+            p.idx = F[~lid].reshape(-1).astype(np.uint32); total += int(lid.sum())
+    if total > 100:
+        log(f"スカートの裏ぶたを開けました({total} 面)")
+    return total
+
+
+def replace_hidden_legs(model, markers, skin_srgb, log=print, lining=None):
+    """lining: sRGB colour of the skirt cloth (for its inside)"""
     M = {k: np.asarray(v, float) for k, v in markers.items()}
+    n_before = len(model.prims)
     allP = model.all_pos; H = allP[:, 1].max() - allP[:, 1].min()
     hip_y = M["hips"][1]
     L = np.linalg.norm(M["knee_L"] - M["upleg_L"]) + np.linalg.norm(M["ankle_L"] - M["knee_L"])
@@ -209,6 +262,9 @@ def replace_hidden_legs(model, markers, skin_srgb, log=print):
                 model.materials[p.material]["doubleSided"] = True
             F = p.idx.reshape(-1, 3)[~kill]
             p.idx = F.reshape(-1).astype(np.uint32); removed += int(kill.sum())
+    # 1b. the generator makes a long skirt as a SOLID bell: its underside is a lid of cloth that hides the
+    # legs. Look up from under the hem: whatever is seen first inside the hem opening is that lid - open it.
+    opened = _open_skirt(model, M, H, hip_y, log)
     # 2. new legs
     lin = _srgb_to_linear(skin_srgb)
     model.materials.append({"name": "legs_skin", "pbrMetallicRoughness": {"baseColorFactor": [*map(float, lin), 1.0],
@@ -216,16 +272,58 @@ def replace_hidden_legs(model, markers, skin_srgb, log=print):
     mi = len(model.materials) - 1
     for s, side in (("L", 1), ("R", -1)):
         # start the thigh a little below the hip joint so it stays inside the skirt
-        top = M["upleg_" + s] + (M["upleg_" + s] - M["knee_" + s]) * 0.08
+        top = M["upleg_" + s] + (M["upleg_" + s] - M["knee_" + s]) * 0.2   # up into the lining
         V, N, F = build_leg(top, M["knee_" + s], M["ankle_" + s], M["toe_" + s], side)
         pr = glb.Prim(); pr.pos = V; pr.nrm = N; pr.idx = F.reshape(-1).astype(np.uint32); pr.material = mi
         model.prims.append(pr)
-    # close the inside of the skirt above the thighs (otherwise you look up into a hollow body)
-    model.materials.append({"name": "legs_under", "pbrMetallicRoughness": {"baseColorFactor": [0.85, 0.83, 0.83, 1.0],
-                                                                           "metallicFactor": 0.0, "roughnessFactor": 0.8}})
-    w = abs(M["upleg_L"][0] - M["upleg_R"][0]) * 0.5 + 0.11 * L
-    c = (M["upleg_L"] + M["upleg_R"]) * 0.5; c[1] = 0.5 * (c[1] + hip_y)
-    V, N, F = _ellipsoid(c, np.eye(3), [w, 0.12 * L, w * 0.85])
+    # close the skirt above the thighs with a lining (a disc that fits the skirt's inside), so looking up the
+    # skirt shows cloth and bare legs, not the hollow body
+    yd = 0.5 * (M["upleg_L"][1] + hip_y)
+    cx, cz = M["hips"][0], M["hips"][2]
+    P0 = np.concatenate([q.pos[np.unique(q.idx)] for q in model.prims[:n_before] if len(q.idx)])
+    nseg = 48; ang = np.linspace(0, 2 * np.pi, nseg, endpoint=False)
+    ys = np.linspace(0.03 * H, yd, 14)
+
+    def inner_radius(y, prev):
+        band = P0[np.abs(P0[:, 1] - y) < 0.02 * H]
+        rr = prev.copy() if prev is not None else np.full(nseg, 0.12 * H)
+        if len(band) > 50:
+            a_ = np.arctan2(band[:, 2] - cz, band[:, 0] - cx) % (2 * np.pi); r_ = np.hypot(band[:, 0] - cx, band[:, 2] - cz)
+            bi = (a_ / (2 * np.pi) * nseg).astype(int) % nseg
+            for k in range(nseg):
+                sel = r_[bi == k]
+                sel = sel[sel > 0.06 * H]            # not the legs
+                if len(sel):
+                    rr[k] = np.percentile(sel, 8) * 0.94   # the innermost surface there is the skirt itself
+        rr = np.clip(rr, 0.06 * H, None)
+        for _ in range(2):
+            rr = 0.5 * rr + 0.25 * (np.roll(rr, 1) + np.roll(rr, -1))
+        return rr
+    rings = []; prev = None
+    for y in ys[::-1]:                     # from the waist down, never wider than the ring below allows
+        prev = inner_radius(y, prev); rings.append((y, prev.copy()))
+    rings = rings[::-1]
+    # the hem itself: keep the lining a little inside the lowest ring
+    V = []; 
+    for y, rr in rings:
+        V += [[cx + r * np.cos(t), y, cz + r * np.sin(t)] for r, t in zip(rr, ang)]
+    V.append([cx, yd + 0.005 * H, cz]); V = np.array(V); top = len(V) - 1
+    F = []
+    for i in range(len(rings) - 1):
+        for k in range(nseg):
+            a0 = i * nseg + k; a1 = i * nseg + (k + 1) % nseg
+            F += [[a0, a1, a0 + nseg], [a1, a1 + nseg, a0 + nseg]]
+    last = (len(rings) - 1) * nseg
+    F += [[top, last + k, last + (k + 1) % nseg] for k in range(nseg)]
+    F = np.array(F)
+    # normals point inwards / down (seen from inside the skirt)
+    N = np.zeros_like(V); N[:-1] = -(V[:-1] - [cx, 0, cz]) * [1, 0, 1]
+    N /= np.linalg.norm(N, axis=1, keepdims=True) + 1e-12; N[-1] = [0, -1, 0]
+    tri = V[F]; fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    flip = np.einsum("ij,ij->i", fn, N[F].mean(1)) < 0; F[flip] = F[flip][:, ::-1]
+    col = np.array(lining if lining is not None else [0.9, 0.88, 0.88])
+    model.materials.append({"name": "legs_under", "doubleSided": True, "pbrMetallicRoughness": {
+        "baseColorFactor": [*map(float, _srgb_to_linear(col * 0.9)), 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.9}})
     pr = glb.Prim(); pr.pos = V; pr.nrm = N; pr.idx = F.reshape(-1).astype(np.uint32); pr.material = len(model.materials) - 1
     model.prims.append(pr)
     log(f"スカートの中の足を作り直しました(見えない部分 {removed} 面を削除、素足+指先まで)")
