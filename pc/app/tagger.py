@@ -52,7 +52,8 @@ def tags(path, root, log=print, thresh=0.35):
     sq = sq.resize((size, size), Image.BICUBIC)
     x = np.asarray(sq).astype(np.float32)[:, :, ::-1]          # BGR, 0..255, NHWC
     prob = sess.run(None, {inp.name: np.ascontiguousarray(x[None])})[0][0]
-    return {n: float(p) for (n, c), p in zip(names, prob) if c != 9 and p >= thresh}
+    # the tag list writes "pink_hair"; everything here uses plain words
+    return {n.replace("_", " "): float(p) for (n, c), p in zip(names, prob) if c != 9 and p >= thresh}
 
 
 def _any(t, *keys, th=0.35):
@@ -61,6 +62,7 @@ def _any(t, *keys, th=0.35):
 
 def understand(t):
     """the obvious facts about the character from its tags"""
+    t = {k.replace("_", " "): v for k, v in t.items()}
     person = _any(t, "1girl", "1boy", "solo", "multiple girls", "humanoid", "1other", th=0.5) or \
         _any(t, "elf", "angel", "demon girl", "monster girl", "knight", "witch", "android")
     no_humans = t.get("no humans", 0) > 0.5
@@ -79,6 +81,12 @@ def understand(t):
     tail = _any(t, "tail", "dragon tail", "demon tail", "fox tail", "cat tail", "wolf tail", "monkey tail", "lizard tail")
     skirt = _any(t, "long dress", "long skirt", "gown", "robe", "wedding dress", "ball gown", "very long dress", "hakama skirt",
                  "floor-length dress", th=0.3)
+    # a dress in a full-body picture where no legs, feet or shoes show anywhere: it reaches the floor
+    legs_seen = _any(t, "legs", "bare legs", "thighs", "thighhighs", "pantyhose", "knees", "feet", "barefoot", "shoes",
+                     "boots", "sandals", "high heels", "socks", "kneehighs", "zettai ryouiki", "miniskirt", "short dress",
+                     "shorts", "pants", th=0.3)
+    if not skirt and _any(t, "dress", "white dress", "skirt", th=0.4) and t.get("full body", 0) > 0.3 and not legs_seen:
+        skirt = True
     arms = 4 if _any(t, "multiple arms", "extra arms", "four arms", th=0.5) else 2
     legs = 0 if _any(t, "lamia", "mermaid", "no legs", "snake tail", th=0.5) else 2
     held = None

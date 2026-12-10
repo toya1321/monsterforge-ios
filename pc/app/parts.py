@@ -291,9 +291,13 @@ def consistency_warnings(poses, side_facing, masks):
             continue
         r = poses[name]
         for j, label in (("elbow", "肘"), ("wrist", "手首"), ("knee", "膝")):
-            ys_f = [norm_y("front", f["kp"][KP[f"{j}_{s}"]]) for s in "LR" if f["sc"][KP[f"{j}_{s}"]] > 0.4]
-            ys_s = [norm_y(name, r["kp"][KP[f"{j}_{s}"]]) for s in "LR" if r["sc"][KP[f"{j}_{s}"]] > 0.4]
-            if not ys_f or not ys_s:
+            # only when the front view shows BOTH sides clearly: otherwise the side view may simply show the arm
+            # the front reading missed (e.g. the arm holding something across the body)
+            if min(f["sc"][KP[f"{j}_{s}"]] for s in "LR") < 0.45:
+                continue
+            ys_f = [norm_y("front", f["kp"][KP[f"{j}_{s}"]]) for s in "LR"]
+            ys_s = [norm_y(name, r["kp"][KP[f"{j}_{s}"]]) for s in "LR" if r["sc"][KP[f"{j}_{s}"]] > 0.55]
+            if not ys_s:
                 continue
             # every height seen in the side view should match one in the front view
             worst = max(min(abs(a - b) for b in ys_f) for a in ys_s)

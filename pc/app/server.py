@@ -449,8 +449,10 @@ def generate(pid):
                 # hand-drawn views never agree exactly: line the side/back joints up with the front picture
                 try:
                     mf = parts.ensure_model(ROOT, log=lambda t: status(pid, log=t))
-                    status(pid, msg="絵どうしのずれを補正中")
-                    framed, _ = parts.harmonise(framed, mf, log=lambda t: status(pid, log=t))
+                    # warping the pictures distorted held objects and limbs read on the wrong side - only warn now
+                    if g.get("harmonise"):
+                        status(pid, msg="絵どうしのずれを補正中")
+                        framed, _ = parts.harmonise(framed, mf, log=lambda t: status(pid, log=t))
                 except Exception as ex:
                     status(pid, log=f"絵のずれ補正はスキップ: {ex}")
                 for slot, data in framed.items():
@@ -501,13 +503,13 @@ def generate(pid):
                        (f"(設定を合わせました: {', '.join({'kind': '体のタイプ', 'wings': '翼', 'tail': '尻尾', 'skirt': 'スカート'}[c] for c in changed)})" if changed else ""))
             except Exception as ex:
                 status(pid, log=f"絵の内容の認識はスキップ: {ex}")
-            poses = None; hair_rgb = None
+            poses = None; hair_rgb = None; view_warnings = []
             try:
                 poses = parts.read_pictures(pics_for_score, ROOT, g.get("side_facing", "right"), os.path.join(d, "poses.json"),
                                             log=lambda t: status(pid, log=t))
                 masks_ = {n: texproj.picture(pics_for_score[n], 512)[1] for n in poses}
                 for t in parts.consistency_warnings(poses, g.get("side_facing", "right"), masks_):
-                    status(pid, log="⚠ " + t)
+                    status(pid, log="⚠ " + t); view_warnings.append(t)
                 exp = parts.expected_limbs(poses)
                 if understood and understood.get("kind") == "humanoid":
                     exp = {"arms": understood["arms"], "legs": understood["legs"]}
@@ -526,10 +528,10 @@ def generate(pid):
             best = None
             for ci in range(ncand):
                 seed_i = base_seed + ci * 7919
-                if multi and ncand >= 3 and ci == ncand - 1 and "front" in names:
+                if multi and ncand >= 3 and ci == ncand - 1 and "front" in names and view_warnings:
                     # a hedge: one candidate from the front picture alone (no disagreement between views possible)
                     api = COMFY.graph_single(names["front"], "pixal3d", g["faces"], g["texres"], seed_i, g.get("quality", "careful"))
-                    status(pid, log=f"候補 {ci + 1} は正面の絵1枚だけから作ります(絵どうしのずれの影響を受けない候補)")
+                    status(pid, log=f"候補 {ci + 1} は絵どうしのずれがあるので、正面の絵1枚だけから作ります")
                 elif ci:
                     api = (COMFY.graph_multi(v, g["faces"], g["texres"], seed_i, g.get("quality", "careful")) if multi
                            else COMFY.graph_single(names["front"], g.get("engine", "pixal3d"), g["faces"], g["texres"], seed_i, g.get("quality", "careful")))
