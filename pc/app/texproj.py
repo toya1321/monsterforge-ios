@@ -602,7 +602,7 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
     Cut the camera-facing part of the head out into its own piece whose texture IS the drawing (upscaled),
     mapped through the same fitted + flow-corrected projection: the face keeps every pixel of the picture."""
     from PIL import ImageFilter
-    Psamp, _, Csamp = sample_colours(model, 600000)
+    Psamp, Nsamp, Csamp = sample_colours(model, 600000)
     _, R = _yaw(Psamp, 0)
     pl = _make_plan(Psamp, Csamp, pic_path, R, 1.0)
     rgb_full = pl["rgb"]
@@ -612,6 +612,22 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
     hair_lab = np.median(_srgb2lab(np.clip(Csamp[ht_], 0, 1)), 0) if ht_.sum() > 30 else None
     hz = (np.linalg.norm((Psamp - centre)[:, :2], axis=1) < 0.45 * radius) & (np.abs(Psamp[:, 2] - centre[2]) < 1.2 * radius)
     face_front = np.percentile(Psamp[hz, 2], 97) if hz.sum() > 20 else centre[2] + radius
+    # the model's own chin: below the mouth, where the front of the face steps back to the neck
+    chin_y = centre[1] - 1.1 * radius
+    col = Psamp[(np.abs(Psamp[:, 0] - centre[0]) < 0.08 * radius) & (Nsamp[:, 2] > 0.2)]
+    ys_ = np.arange(centre[1] - 0.75 * radius, centre[1] - 1.3 * radius, -0.03 * radius)   # below the mouth
+    zf_ = []
+    for y_ in ys_:
+        b_ = col[np.abs(col[:, 1] - y_) < 0.03 * radius]
+        zf_.append(b_[:, 2].max() if len(b_) else np.nan)
+    zf_ = np.array(zf_)
+    if np.isfinite(zf_).sum() > 8:
+        ok_ = np.isfinite(zf_)
+        zf_ = np.interp(np.arange(len(zf_)), np.where(ok_)[0], zf_[ok_])      # fill empty rows
+        dz = np.diff(zf_)
+        k_ = int(np.argmin(dz))                # biggest step back
+        if dz[k_] < -0.04 * radius:
+            chin_y = ys_[k_ + 1] - 0.02 * radius
     # where the per-pixel alignment puts the face on average (position and size only)
     fz = np.linalg.norm((Psamp - centre) * [1, 1, 0.7], axis=1) < radius * 0.8
     if fz.sum() > 50:
@@ -631,9 +647,10 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
         c = p.pos[F].mean(1)
         fn = np.cross(p.pos[F[:, 1]] - p.pos[F[:, 0]], p.pos[F[:, 2]] - p.pos[F[:, 0]])
         fn /= np.linalg.norm(fn, axis=1, keepdims=True) + 1e-12
-        near = np.linalg.norm((c - centre) * [1, 1, 0.7], axis=1) < radius
+        dv = (c - centre) * [1, 1, 0.7]; dv[:, 1] *= np.where(dv[:, 1] < 0, 0.8, 1.0)   # reach down to the chin
+        near = np.linalg.norm(dv, axis=1) < radius
         # the head only: nothing in front of the face (a held ball, a hand) and nothing below the chin (chest)
-        near &= (c[:, 2] < face_front + 0.15 * radius) & (c[:, 1] > centre[1] - 0.9 * radius)
+        near &= (c[:, 2] < face_front + 0.15 * radius) & (c[:, 1] > chin_y)
         # generous depth test: eye sockets and mouth sit a little behind the cheeks
         px, py, vis, seam = _lookup(pl, c, eps=0.05, use_seams=False, use_flow="rigid")
         # the inner face takes every forward-ish face: creases at the eyes/nose must not leave slits that show
@@ -642,7 +659,8 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
         fcen = centre + np.array([0.0, -0.35 * radius, 0.0])
         inner = np.linalg.norm((c - fcen)[:, :2], axis=1) < radius * 0.62
         # (in the inner face anything seen from the front counts, even folded little flaps facing away)
-        sel = near & ((fn[:, 2] > 0.25) | inner) & vis
+        # (the underside of the chin faces down: the drawing's chin line would be smeared over it)
+        sel = near & ((fn[:, 2] > 0.25) | (inner & (c[:, 1] > fcen[1] - 0.25 * radius))) & vis
         # towards the rim of the head the picture shows what is IN FRONT (hair over the ears): where the
         # drawing's colour there disagrees strongly with the model's own colour, keep the model's
         # only out at the sides of the head (ears), never across the eyes/brows
@@ -650,7 +668,7 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
         # outside the inner face (eyes, nose, mouth) the drawing may show things that hang IN FRONT of the
         # model there: hair over the ears, earrings beside the jaw. Where the drawing and the model disagree
         # strongly in colour, the model keeps its own.
-        rim = sel & ~inner & ((np.abs(c[:, 0] - centre[0]) > 0.55 * radius) | (c[:, 1] < fcen[1] - 0.45 * radius))
+        rim = sel & ~inner & (np.abs(c[:, 0] - centre[0]) > 0.55 * radius)   # the sides (ears, earrings)
         if rim.any():
             ix = np.clip(np.round(py[rim]).astype(int), 0, rgb_full.shape[0] - 1)
             jx = np.clip(np.round(px[rim]).astype(int), 0, rgb_full.shape[1] - 1)
