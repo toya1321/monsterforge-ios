@@ -192,6 +192,13 @@ def detect_yaw(model, pics, log=print, side_facing=None):
     Every available picture votes (back = front + 180°, sides = ±90°) and mirrored versions are tried too."""
     P, N, C = sample_colours(model, 500000)
     data = {k: picture(v, 256) for k, v in pics.items() if v}
+    # a picture whose outline fits the model badly in every direction says nothing reliable: leave it out
+    for name in [n for n in data if n != "front"]:
+        rgb, mask = data[name]
+        best_iou = max(_view_err(_yaw(P, k)[0], C, rgb, mask)[1] for k in range(4))
+        if best_iou < 0.72:
+            log(f"向きの判定: {name} の絵は形が合わないので使いません (一致度 {best_iou:.2f})")
+            data.pop(name)
     res = []
     for mir in (False, True):
         for k in range(4):
@@ -212,7 +219,7 @@ def detect_yaw(model, pics, log=print, side_facing=None):
                     e, _ = _view_err(view(d), C, rgb, mask)
                 else:
                     e = min(_view_err(view(d), C, rgb, mask)[0] for d in (1, 3))
-                e_sum += (1.0 if (name in ("front", "back") or side_facing) else 0.5) * e
+                e_sum += (2.0 if name == "front" else 1.0 if (name == "back" or side_facing) else 0.5) * e
             res.append((e_sum, k, mir))
     # 1) which way it faces: best total per turn (either mirroring), compared with the next best turn
     per_k = {k: min(r[0] for r in res if r[1] == k) for k in range(4)}

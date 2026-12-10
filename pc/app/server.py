@@ -331,6 +331,25 @@ def generate(pid):
             def mirrored(path, tag):
                 im = ImageOps.mirror(Image.open(path)); b = io.BytesIO(); im.save(b, "PNG")
                 return COMFY.upload(b.getvalue(), f"mf_{pid}_{tag}_mirror.png")
+            # pictures in the wrong slot (a side view as the back...) would wreck the generation: check and fix
+            try:
+                from . import viewcheck
+                fixed, facing, msgs, kinds_ = viewcheck.check_slots(views, g.get("side_facing", "right"))
+                if msgs:
+                    for t in msgs:
+                        status(pid, log=t)
+                    status(pid, log="→ 絵の欄を自動で入れ替えて生成します")
+                    tmp = {k: open(p_, "rb").read() for k, p_ in fixed.items()}
+                    for k in list(views):
+                        if k not in fixed:
+                            os.remove(views[k])
+                    for k, data in tmp.items():
+                        open(os.path.join(d, k + ".png"), "wb").write(data)
+                    views = {k: os.path.join(d, k + ".png") for k in tmp}
+                    names = {k: COMFY.upload(open(p_, "rb").read(), f"mf_{pid}_{k}_fixed.png") for k, p_ in views.items()}
+                    g["side_facing"] = facing; m["gen"] = g; save_meta(pid, m)
+            except Exception as e:
+                status(pid, log=f"絵の向きチェックをスキップ: {e}")
             if "side" in names and "side2" in names and looks_mirrored(views["side"], views["side2"]):
                 status(pid, log="「反対の横」は「横」を左右反転しただけの絵のようなので使いません(持ち物が両手に生えるのを防ぐため)")
                 names.pop("side2")
