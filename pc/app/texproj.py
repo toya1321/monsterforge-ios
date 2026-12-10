@@ -607,6 +607,9 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
     pl = _make_plan(Psamp, Csamp, pic_path, R, 1.0)
     rgb_full = pl["rgb"]
     centre = np.asarray(centre, float)
+    # hair colour of this model: the top of the head
+    ht_ = (np.linalg.norm((Psamp - centre)[:, [0, 2]], axis=1) < 0.6 * radius) & (Psamp[:, 1] > centre[1] + 0.6 * radius)
+    hair_lab = np.median(_srgb2lab(np.clip(Csamp[ht_], 0, 1)), 0) if ht_.sum() > 30 else None
     hz = (np.linalg.norm((Psamp - centre)[:, :2], axis=1) < 0.45 * radius) & (np.abs(Psamp[:, 2] - centre[2]) < 1.2 * radius)
     face_front = np.percentile(Psamp[hz, 2], 97) if hz.sum() > 20 else centre[2] + radius
     # where the per-pixel alignment puts the face on average (position and size only)
@@ -655,6 +658,22 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
             _, nn = _ctree.query(c[rim]); bc = Csamp[nn]
             de = np.linalg.norm(_srgb2lab(np.clip(pc, 0, 1)) - _srgb2lab(np.clip(bc, 0, 1)), axis=1)
             r_idx = np.where(rim)[0]; sel[r_idx[de > 28]] = False
+        # where the MODEL has hair (a lock of the fringe), the drawing behind it - an eye, the tiara, the
+        # forehead - must not be painted onto that lock: the lock keeps its hair colour
+        if hair_lab is not None and sel.any():
+            si = np.where(sel)[0]
+            ix = np.clip(np.round(py[si]).astype(int), 0, rgb_full.shape[0] - 1)
+            jx = np.clip(np.round(px[si]).astype(int), 0, rgb_full.shape[1] - 1)
+            pl_ = _srgb2lab(np.clip(rgb_full[ix, jx], 0, 1))
+            _, nn = _ctree.query(c[si]); bl_ = _srgb2lab(np.clip(Csamp[nn], 0, 1))
+            base_hair = np.linalg.norm(bl_ - hair_lab, axis=1) < 22
+            pic_hair = np.linalg.norm(pl_ - hair_lab, axis=1) < 30
+            # (hair that is hair in both keeps the model's own strands too: mixing the drawn strands with the
+            #  model's leaves jagged patches; the drawing is for the face itself)
+            sel[si[base_hair]] = False
+            n_lock = int((base_hair & ~pic_hair).sum())
+            if n_lock:
+                log(f"前髪など髪の部分に顔の絵が貼られないようにしました({n_lock} 面)")
         sel_all.append(sel)
     n = int(sum(x.sum() for x in sel_all))
     if n < 50:
