@@ -281,65 +281,88 @@ def smooth_region(m, centre, radius, iters=15, shrink=False, regions=None):
 
 
 def face_shape(m, marks, head_r, nose_x=None, log=print):
-    """The face (from just above the eyes to the chin) given the shape of anime 3-D characters: the median face
-    of five game/VRM models (VRoid samples A/B/C and the VRM 1.0 sample by pixiv, Alicia Solid by Dwango),
-    measured in the same units on each - across in eye distances, down from the eyes to the chin, depth in
-    eye-to-chin spans from the front of the eyes. Laid over this character's drawn eyes and chin, so the eyes
-    sit in the face (no bulge in front of the nose bridge), the nose stands out, the mouth and chin fall back."""
+    """The whole face given the 3-D shape of anime characters: the median face of five anime 3-D models
+    (VRoid samples A/B/C and the VRM 1.0 sample by pixiv, Alicia Solid by Dwango), stored as its distance from
+    a point inside the head in every direction (so the sides of the face, round the eyes and the cheeks, are
+    part of it - not only the front). Fitted to the drawn eyes and chin; every point of the face's surface moves
+    along that direction onto the template, fading out toward the ears, the forehead under the fringe and the
+    neck. Hair in front of the face is left where it is; the drawn face moves with the surface."""
     import os
     from scipy import ndimage
     from scipy.interpolate import RegularGridInterpolator
-    d = np.load(os.path.join(os.path.dirname(__file__), "assets", "face_profile.npz"))
-    U, T, D = d["U"], d["T"], d["D"].copy()
-    have = ~np.isnan(D)
+    d = np.load(os.path.join(os.path.dirname(__file__), "assets", "face_radial.npz"))
+    AZ, EL, R, PIV = d["AZ"], d["EL"], d["R"].copy(), d["PIV"]
+    have = ~np.isnan(R)
+    if have.sum() < 100:
+        return False
     idx = ndimage.distance_transform_edt(~have, return_distances=False, return_indices=True)
-    Df = D[tuple(idx)]
-    f_ = RegularGridInterpolator((T, U), Df, bounds_error=False, fill_value=None)
+    Rf = R[tuple(idx)]
+    # weight inside the template: 1 well inside its coverage, fading over the last few cells
+    din = ndimage.distance_transform_edt(have)
+    Wmap = np.clip((din - 1) / 6.0, 0, 1)
+    fR = RegularGridInterpolator((EL, AZ), Rf, bounds_error=False, fill_value=None)
+    fW = RegularGridInterpolator((EL, AZ), Wmap, bounds_error=False, fill_value=0.0)
     eL, eR = np.asarray(marks["eye_L"], float), np.asarray(marks["eye_R"], float)
     eye = 0.5 * (eL + eR); chin_y = float(marks["chin_y"])
     span = eye[1] - chin_y
     r = head_r
     if not (0.35 * r < span < 1.6 * r):
         return False
-    edx = abs(eL[0] - eR[0]) * 0.5
-    edx = float(np.clip(edx, 0.15 * span, 0.4 * span))
-    cx = eye[0] if nose_x is None or abs(nose_x - eye[0]) > 0.15 * r else 0.5 * (eye[0] + nose_x)
     P = np.concatenate([p.pos for p in m.prims])
-    # the eye points found on the decal can lie anywhere in the eye's depth: the face's front surface at the
-    # eyes is what counts (the front-most surface around each eye)
+    # the face's middle: where the face is furthest forward between the eyes and the chin (the eye points read
+    # from the drawing may sit off to one side; a face is symmetric)
+    band = (P[:, 1] < eye[1] - 0.2 * span) & (P[:, 1] > chin_y + 0.2 * span) & (np.abs(P[:, 0] - eye[0]) < 0.5 * r)
+    cx = eye[0]
+    if band.sum() > 50:
+        B_ = P[band]; fr = B_[B_[:, 2] > np.percentile(B_[:, 2], 90)]
+        cx = float(np.median(fr[:, 0]))
     zs = []
     for e_ in (eL, eR):
-        near_ = P[(np.abs(P[:, 0] - e_[0]) < 0.25 * edx) & (np.abs(P[:, 1] - e_[1]) < 0.12 * span)]
+        near_ = P[(np.abs(P[:, 0] - e_[0]) < 0.08 * r) & (np.abs(P[:, 1] - e_[1]) < 0.12 * span)]
         if len(near_) > 5:
             zs.append(np.percentile(near_[:, 2], 95))
     z_eye = float(np.median(zs)) if zs else 0.5 * (eL[2] + eR[2])
-    d_eye = float(f_([[0.0, 1.0]])[0])                    # the map's depth at the eyes' front
-    u = (P[:, 0] - cx) / edx; t = (eye[1] - P[:, 1]) / span
-    target = z_eye + (f_(np.stack([np.clip(t, T[0], T[-1]), np.clip(u, U[0], U[-1])], 1)) - d_eye) * span
-    covered = have[np.clip(np.round((np.clip(t, T[0], T[-1]) - T[0]) / (T[1] - T[0])).astype(int), 0, len(T) - 1),
-                   np.clip(np.round((np.clip(u, U[0], U[-1]) - U[0]) / (U[1] - U[0])).astype(int), 0, len(U) - 1)]
-    region = (t > 0.1) & (t < 1.08) & (np.abs(u) < 2.4) & (P[:, 2] > z_eye - 0.5 * r)
-    if region.sum() < 50:
+    N = np.stack([(P[:, 0] - cx) / span, (P[:, 1] - eye[1]) / span, (P[:, 2] - z_eye) / span], 1) - PIV
+    rho = np.linalg.norm(N, axis=1) + 1e-12
+    az = np.arctan2(N[:, 0], N[:, 2]); el = np.arcsin(np.clip(N[:, 1] / rho, -1, 1))
+    q = np.stack([np.clip(el, EL[0], EL[-1]), np.clip(az, AZ[0], AZ[-1])], 1)
+    Rt = fR(q); wt = fW(q)
+    inside = (az > AZ[0]) & (az < AZ[-1]) & (el > EL[0]) & (el < EL[-1]) & (N[:, 2] > -0.2)
+    wt = np.where(inside, wt, 0.0)
+    # the model's own face surface in each direction: the outermost point not far in front of the template
+    # (a lock of hair well in front of the face is not the face)
+    cand = inside & (wt > 0) & (rho < Rt + 0.18) & (rho > Rt - 0.6)
+    if cand.sum() < 200:
         return False
-    key = np.round((P[:, :2] - P[region, :2].min(0)) / (0.02 * r)).astype(int)
-    ri = np.where(region)[0]
-    order = ri[np.lexsort((-P[ri, 2], key[ri, 1], key[ri, 0]))]
-    ks = key[order]; firsts = np.r_[True, np.any(ks[1:] != ks[:-1], axis=1)]
-    grp = np.cumsum(firsts) - 1; top_z = np.full(len(P), -1e9)
-    top_z[order] = P[order[firsts], 2][grp]
-    surf = region & (P[:, 2] > top_z - 0.08 * r) & covered
-    surf &= P[:, 2] < target + 0.15 * span             # (hair hanging well in front of the face is not the face)
-    wu = np.clip((2.4 - np.abs(u)) / 0.8, 0, 1)
-    # (the eyes keep the generated shape - their look was right already; the face changes from below them)
-    wt = np.clip((t - 0.12) / 0.2, 0, 1) * np.clip((1.08 - t) / 0.12, 0, 1)
-    w = np.where(surf, wu * wt, 0.0); w = w * w * (3 - 2 * w)
-    dz = np.clip(target - P[:, 2], -0.35 * span, 0.35 * span) * w
+    ia = np.clip(np.round((az - AZ[0]) / (AZ[1] - AZ[0])).astype(int), 0, len(AZ) - 1)
+    ie = np.clip(np.round((el - EL[0]) / (EL[1] - EL[0])).astype(int), 0, len(EL) - 1)
+    cell = ie * len(AZ) + ia
+    top = np.full(len(AZ) * len(EL), -1.0)
+    np.maximum.at(top, cell[cand], rho[cand])
+    top = top.reshape(len(EL), len(AZ))
+    got = top > 0
+    if got.sum() < 50:
+        return False
+    off = np.where(got, Rf - top, 0.0)
+    # (smoothed over neighbouring directions: one surface, no steps)
+    wsm = ndimage.gaussian_filter(got.astype(float), 1.5)
+    off = ndimage.gaussian_filter(off, 1.5) / np.maximum(wsm, 1e-6)
+    off = np.clip(off, -0.35, 0.35)
+    fO = RegularGridInterpolator((EL, AZ), off, bounds_error=False, fill_value=0.0)
+    surf = cand & (rho > top[ie, ia] - 0.12)
+    w = np.where(surf, wt, 0.0); w = w * w * (3 - 2 * w)
+    drho = fO(q) * w
+    newN = N / rho[:, None] * (rho + drho)[:, None]
+    newP = (newN + PIV) * span + np.array([cx, eye[1], z_eye])
+    dP = newP - P
+    dP[w == 0] = 0
     k = 0
     for p in m.prims:
-        n = len(p.pos); p.pos = p.pos.copy(); p.pos[:, 2] += dz[k:k + n]; k += n
+        n = len(p.pos); p.pos = (p.pos + dP[k:k + n]).astype(p.pos.dtype); k += n
     recompute_normals(m)
+    smooth_region(m, np.array([cx, eye[1] - 0.4 * span, z_eye - 0.3 * span]), 0.9 * span, 3)
     import os as _os
     if _os.environ.get("MF_DEBUG"):
-        log(f"DBG face eyeL={np.round(eL,3)} eyeR={np.round(eR,3)} chin={chin_y:.3f} span={span:.3f} edx={edx:.3f}")
-    log(f"顔の立体をアニメ調3Dモデル5体の平均の形に合わせました(最大 {np.abs(dz).max() * 100:.1f}cm)")
+        log(f"DBG face span={span:.3f} z_eye={z_eye:.3f} moved={int((w > 0).sum())}")
+    log(f"顔の立体をアニメ調3Dモデル5体の平均の顔に作り替えました(目のまわり・頬・鼻・口・あご、最大 {np.abs(dP).max() * 100:.1f}cm)")
     return True
