@@ -175,6 +175,24 @@ def _rebuild_one(model, X2, hm, H, skin_srgb, log, name, wm, em):
     pr = glb.Prim(); pr.pos = V.astype(np.float32); pr.nrm = N.astype(np.float32)
     pr.idx = F.reshape(-1).astype(np.uint32); pr.material = mi
     model.prims.append(pr)
+    # nails on the back of each fingertip
+    try:
+        from . import nails as _nails
+        x_f = K[9] - K[0]; y_t = K[5] - K[17]
+        back_n = np.cross(x_f, y_t) * (-1.0 if name == "hand_L" else 1.0)
+        back_n /= np.linalg.norm(back_n) + 1e-12
+        items = []
+        for f, ch in enumerate(FINGERS):
+            rr = (1.2 if f == 0 else 1.0 - 0.08 * max(0, f - 2)) * r_f * 0.76
+            tip, prev = K[ch[3]], K[ch[2]]
+            seg = np.linalg.norm(tip - prev)
+            toward = (prev - tip) / (seg + 1e-12)
+            # (on the surface of the fingertip: its axis + the finger's radius toward the back)
+            items.append((tip + toward * rr * 0.5 + back_n * rr * 0.97, toward, back_n,
+                          min(seg * 0.6, rr * 2.2), rr * 1.45, rr * 0.22))
+        _nails.add_nails(model, items, skin_srgb)
+    except Exception:
+        pass
     side = "左手" if name == "hand_L" else "右手"
     log(f"{side}を絵の指の形どおりに作り直しました(指5本、元の手 {removed} 面を置き換え)")
     return True

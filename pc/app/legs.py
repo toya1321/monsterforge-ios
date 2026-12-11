@@ -240,11 +240,13 @@ def build_legs_smooth(M, top_y, voxel=None, thick=1.0):
         np.add.at(N, F[:, k], fn)
     N /= np.linalg.norm(N, axis=1, keepdims=True) + 1e-12
     F = np.asarray(F).reshape(-1, 3)
+    build_legs_smooth.nails = []
     for s_, side in (("L", 1), ("R", -1)):
         ft = build_foot(np.asarray(M["ankle_" + s_], float), np.asarray(M["toe_" + s_], float), side, L, thick,
                        tube=_leg_tube(M, s_, L, thick), y_cut=_shin_cut(M))
         if ft is not None:
             Vf, Nf, Ff = ft
+            build_legs_smooth.nails += getattr(build_foot, "nails", [])
             F = np.concatenate([F, Ff + len(V)]); V = np.concatenate([V, Vf]); N = np.concatenate([N, Nf])
     return V.astype(np.float32), N.astype(np.float32), F
 
@@ -331,11 +333,14 @@ def build_foot(ankle, toe, side, L, thick=1.0, tube=None, y_cut=None):
     toes = [(0.71, 0.12, 0.05, 0.17), (0.72, 0.029, 0.033, 0.135), (0.70, -0.043, 0.031, 0.12),
             (0.67, -0.111, 0.029, 0.105), (0.63, -0.175, 0.027, 0.09)]
     T = np.full(len(P), 1e9)
+    nails = []
     for a, b, r, ln in toes:
         root = at(a - 0.02, b, r + 0.01)
         mid = at(a + ln * 0.5, b - 0.004 * np.sign(b + 1e-9), r + 0.022)      # a slight upward arch
         tip = at(a + ln, b - 0.01 * np.sign(b + 1e-9), r * 0.92)
         t = _smin(_rcone(P, root, mid, R(r), R(r * 0.95)), _rcone(P, mid, tip, R(r * 0.95), R(r * 0.88)), R(0.01))
+        tw = (mid - tip) / (np.linalg.norm(mid - tip) + 1e-12)
+        nails.append((tip + tw * R(r) * 0.35 + up * R(r * 0.88) * 0.97, tw, up, R(r) * 1.35, R(r) * 1.3, R(r) * 0.22))
         T = np.minimum(T, t)                   # plain union between toes: the gaps stay
     D = _smin(D, T, R(0.022))
     D = np.maximum(D, -P[:, 1])                # flat sole
@@ -360,6 +365,7 @@ def build_foot(ankle, toe, side, L, thick=1.0, tube=None, y_cut=None):
         np.add.at(N, Fm[:, k], fn)
     N /= np.linalg.norm(N, axis=1, keepdims=True) + 1e-12
     # (the legs above use the same winding)
+    build_foot.nails = nails
     return V.astype(np.float32), N.astype(np.float32), Fm
 
 
@@ -536,6 +542,11 @@ def replace_hidden_legs(model, markers, skin_srgb, log=print, lining=None):
         V, N, F = smooth
         pr = glb.Prim(); pr.pos = V; pr.nrm = N; pr.idx = F.reshape(-1).astype(np.uint32); pr.material = mi
         model.prims.append(pr)
+        try:
+            from . import nails as _nails
+            _nails.add_nails(model, getattr(build_legs_smooth, "nails", []), skin_srgb)
+        except Exception:
+            pass
     else:
         for s, side in (("L", 1), ("R", -1)):
             top = M["upleg_" + s] + (M["upleg_" + s] - M["knee_" + s]) * 0.2   # up into the lining
