@@ -156,12 +156,25 @@ def _rcone(P, a, b, ra, rb):
     return np.linalg.norm(P - (a + t[:, None] * ab), axis=1) - (ra + t * (rb - ra))
 
 
+def _sweep(P, pts, rr):
+    """a tube of varying radius along a polyline: distance to the centre line minus the radius at the closest
+    point (no little spherical caps bulging out where the pieces meet, as a union of cones would have)"""
+    best = np.full(len(P), 1e18); rad = np.zeros(len(P))
+    for k in range(len(pts) - 1):
+        a, b = pts[k], pts[k + 1]; ab = b - a
+        t = np.clip(((P - a) @ ab) / max(ab @ ab, 1e-12), 0, 1)
+        dd = np.linalg.norm(P - (a + t[:, None] * ab), axis=1)
+        m = dd < best
+        best[m] = dd[m]; rad[m] = rr[k] + t[m] * (rr[k + 1] - rr[k])
+    return best - rad
+
+
 def _smin(a, b, k):
     h = np.clip(0.5 + 0.5 * (b - a) / k, 0, 1)
     return b * (1 - h) + a * h - k * h * (1 - h)
 
 
-def build_legs_smooth(M, top_y, voxel=None):
+def build_legs_smooth(M, top_y, voxel=None, thick=1.0):
     """both bare legs, the crotch and the feet with toes as ONE smooth surface (no seams, no facets).
     Returns (V, N, F) or None when scikit-image is missing."""
     try:
@@ -181,65 +194,30 @@ def build_legs_smooth(M, top_y, voxel=None):
     D = np.full(len(P), 1e9)
     # crotch / hips: a soft wide capsule between the two hip joints
     pel_c = (ul + ur) * 0.5 + up * 0.03 * L
-    D = _rcone(P, pel_c + (ul - pel_c) * 1.2, pel_c + (ur - pel_c) * 1.2, 0.115 * L, 0.115 * L)
+    D = _rcone(P, pel_c + (ul - pel_c) * 1.2, pel_c + (ur - pel_c) * 1.2, 0.115 * L * thick, 0.115 * L * thick)
     fwd_c = (M["toe_L"] + M["toe_R"]) * 0.5 - (M["ankle_L"] + M["ankle_R"]) * 0.5; fwd_c[1] = 0
     fwd_c = fwd_c / (np.linalg.norm(fwd_c) + 1e-12) if np.linalg.norm(fwd_c) > 1e-6 else np.array([0, 0, 1.0])
     for s, side in (("L", 1), ("R", -1)):
         hip, knee, ankle, toe = (np.asarray(M[k + s], float) for k in ("upleg_", "knee_", "ankle_", "toe_"))
         f = toe - ankle; f[1] = 0; f = f / (np.linalg.norm(f) + 1e-12) if np.linalg.norm(f) > 1e-6 else np.array([0, 0, 1.0])
         lat = np.cross(up, f); inner = -lat * side
-        top = hip + (hip - knee) * 0.25
-        midt = hip + (knee - hip) * 0.45; calf = knee + (ankle - knee) * 0.3
-        # one tapered chain (plain min of segments that share end radii: no bulges where they meet)
-        # (proportions of a slim anime figure: full thighs that nearly meet at the top, a slim knee, a calf
-        #  with some shape, a fine ankle - never stick legs)
-        calf = knee + (ankle - knee) * 0.28; shin = knee + (ankle - knee) * 0.7
-        # a leg is not a straight tube: the thigh bows forward, the calf muscle sits at the back
-        midt = midt + f * 0.025 * L
-        calf = calf - f * 0.022 * L
-        chain = [(top, 0.15), (hip, 0.145), (midt, 0.118), (knee, 0.082), (calf, 0.09), (shin, 0.066), (ankle, 0.05)]
-        d = np.full(len(P), 1e9)
-        # the radius follows a smooth curve along the leg (many short pieces): no ring at the knee, no
-        # sausage bulges where pieces meet
-        from scipy.interpolate import PchipInterpolator
-        cp = np.array([c_ for c_, _ in chain]); cr = np.array([r_ for _, r_ in chain]) * L
-        cs_ = np.r_[0, np.cumsum(np.linalg.norm(np.diff(cp, axis=0), axis=1))]
-        ss = np.linspace(0, cs_[-1], 60)
-        pts_ = PchipInterpolator(cs_, cp, axis=0)(ss)            # a smooth bend, no kink where the leg turns
-        rr_ = PchipInterpolator(cs_, cr)(ss)
-        for k in range(len(ss) - 1):
-            d = np.minimum(d, _rcone(P, pts_[k], pts_[k + 1], rr_[k], rr_[k + 1]))
-        # foot: a solid wedge - heel, a high instep under the ankle, down to the ball - then toes
-        Lf = 0.44 * L; g = 0.0                # a foot is about 0.14 of the body height (~0.45 of the leg)
-        base = np.array([ankle[0], g, ankle[2]])
-        heel = base - f * 0.13 * Lf + up * 0.075 * Lf
-        inst = base + f * 0.2 * Lf + up * 0.17 * Lf
-        ball = base + f * 0.62 * Lf + inner * 0.03 * Lf + up * 0.075 * Lf
-        d = _smin(d, _rcone(P, ankle, base + up * 0.2 * Lf, 0.05 * L, 0.12 * Lf), 0.02 * L)
-        d = _smin(d, _rcone(P, heel, base + f * 0.05 * Lf + up * 0.12 * Lf, 0.09 * Lf, 0.13 * Lf), 0.02 * L)
-        d = _smin(d, _rcone(P, base + f * 0.05 * Lf + up * 0.12 * Lf, inst, 0.13 * Lf, 0.12 * Lf), 0.02 * L)
-        d = _smin(d, _rcone(P, inst, ball, 0.12 * Lf, 0.085 * Lf), 0.02 * L)
-        # the foot is wide at the ball (both sides of the sole), narrower at the heel
-        side_v = -inner
-        d = _smin(d, _rcone(P, heel + f * 0.12 * Lf, ball + inner * 0.13 * Lf, 0.075 * Lf, 0.08 * Lf), 0.02 * L)
-        d = _smin(d, _rcone(P, heel + f * 0.12 * Lf, ball + side_v * 0.12 * Lf, 0.075 * Lf, 0.07 * Lf), 0.02 * L)
-        for r, ln, off in ((0.06, 0.24, 0.15), (0.047, 0.23, 0.06), (0.043, 0.2, -0.015), (0.04, 0.17, -0.085), (0.037, 0.14, -0.15)):
-            b0 = ball + inner * off * Lf + f * 0.02 * Lf - up * 0.02 * Lf
-            tip = b0 + f * ln * Lf - up * 0.015 * Lf
-            d = _smin(d, _rcone(P, b0, tip, r * Lf, r * 0.85 * Lf), 0.012 * L)
+        pts_, rr_ = _leg_tube(M, s, L, thick)
+        d = _sweep(P, pts_, rr_)
         D = _smin(D, d, 0.07 * L)          # (a rounded crotch, not a square notch)
         # buttock: a round mass behind and a little below the hip joint (with a fold where it meets the thigh)
         lat_out = lat * side
         bc = hip - f * 0.075 * L + lat_out * 0.025 * L
-        D = _smin(D, _rcone(P, bc + up * 0.03 * L, bc - up * 0.06 * L - f * 0.01 * L, 0.115 * L, 0.1 * L), 0.035 * L)
+        D = _smin(D, _rcone(P, bc + up * 0.03 * L, bc - up * 0.06 * L - f * 0.01 * L, 0.115 * L * thick, 0.1 * L * thick), 0.035 * L)
         # the outer hip (where the thigh bone sticks out) gives the hips their width
         D = _smin(D, _rcone(P, hip + lat_out * 0.06 * L + up * 0.03 * L, hip + lat_out * 0.02 * L - up * 0.2 * L,
-                            0.1 * L, 0.075 * L), 0.06 * L)
+                            0.1 * L * thick, 0.075 * L * thick), 0.06 * L)
         # kneecap
         D = _smin(D, _rcone(P, knee + f * 0.05 * L + up * 0.015 * L, knee + f * 0.05 * L - up * 0.015 * L, 0.035 * L, 0.03 * L), 0.02 * L)
     # the lower belly in front, between the hips (the crotch closes higher at the front than at the back)
     D = _smin(D, _rcone(P, pel_c + fwd_c * 0.03 * L + up * 0.04 * L, pel_c + fwd_c * 0.035 * L - up * 0.05 * L, 0.12 * L, 0.07 * L), 0.04 * L)
-    D = np.maximum(D, -P[:, 1])                     # flat soles
+    # the lower legs and feet are made on a finer grid of their own (toes need it): the legs stop mid-shin
+    y_cut = _shin_cut(M)
+    D = np.maximum(D, y_cut - P[:, 1])
     D = np.maximum(D, P[:, 1] - top_y)              # stop under the skirt lining
     vol = D.reshape(nx, ny, nz)
     if vol.min() > 0:
@@ -253,17 +231,160 @@ def build_legs_smooth(M, top_y, voxel=None):
     n_ = len(V); E = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
     A = sparse.coo_matrix((np.ones(len(E) * 2), (np.r_[E[:, 0], E[:, 1]], np.r_[E[:, 1], E[:, 0]])), shape=(n_, n_)).tocsr()
     A.data[:] = 1; deg = np.asarray(A.sum(1)).ravel(); deg[deg == 0] = 1
-    flat = V[:, 1] < 0.004 * L
     for lam in (0.5, -0.53) * 8:
         D_ = (A @ V) / deg[:, None] - V
         V = V + lam * D_
-        V[flat, 1] = 0.0
     fn = np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]])
     N = np.zeros_like(V)
     for k in range(3):
         np.add.at(N, F[:, k], fn)
     N /= np.linalg.norm(N, axis=1, keepdims=True) + 1e-12
+    F = np.asarray(F).reshape(-1, 3)
+    for s_, side in (("L", 1), ("R", -1)):
+        ft = build_foot(np.asarray(M["ankle_" + s_], float), np.asarray(M["toe_" + s_], float), side, L, thick,
+                       tube=_leg_tube(M, s_, L, thick), y_cut=_shin_cut(M))
+        if ft is not None:
+            Vf, Nf, Ff = ft
+            F = np.concatenate([F, Ff + len(V)]); V = np.concatenate([V, Vf]); N = np.concatenate([N, Nf])
     return V.astype(np.float32), N.astype(np.float32), F
+
+
+def _shin_cut(M):
+    """height where the legs hand over to the finely made lower leg + foot"""
+    y = [M["ankle_" + s][1] + 0.45 * (M["knee_" + s][1] - M["ankle_" + s][1]) for s in "LR"]
+    return float(min(y))
+
+
+def _leg_tube(M, s, L, thick):
+    """the leg's centre line and radius along it (points, radii), smooth from the hip to the ankle"""
+    from scipy.interpolate import PchipInterpolator
+    up = np.array([0, 1.0, 0])
+    hip, knee, ankle, toe = (np.asarray(M[k + s], float) for k in ("upleg_", "knee_", "ankle_", "toe_"))
+    f = toe - ankle; f[1] = 0; f = f / (np.linalg.norm(f) + 1e-12) if np.linalg.norm(f) > 1e-6 else np.array([0, 0, 1.0])
+    top = hip + (hip - knee) * 0.25
+    # (proportions of a slim anime figure: full thighs that nearly meet at the top, a slim knee, a calf
+    #  with some shape, a fine ankle - never stick legs; the thigh bows forward, the calf sits at the back)
+    midt = hip + (knee - hip) * 0.45 + f * 0.025 * L
+    calf = knee + (ankle - knee) * 0.28 - f * 0.022 * L
+    shin = knee + (ankle - knee) * 0.7
+    tk = thick
+    chain = [(top, 0.15 * tk), (hip, 0.145 * tk), (midt, 0.118 * tk), (knee, 0.082 * tk), (calf, 0.09 * tk),
+             (shin, 0.066 * tk), (ankle, 0.05 * (0.5 + 0.5 * tk))]
+    cp = np.array([c_ for c_, _ in chain]); cr = np.array([r_ for _, r_ in chain]) * L
+    cs_ = np.r_[0, np.cumsum(np.linalg.norm(np.diff(cp, axis=0), axis=1))]
+    ss = np.linspace(0, cs_[-1], 60)
+    return PchipInterpolator(cs_, cp, axis=0)(ss), PchipInterpolator(cs_, cr)(ss)
+
+
+def build_foot(ankle, toe, side, L, thick=1.0, tube=None, y_cut=None):
+    """a bare foot with five separate toes (big toe, four smaller ones, gaps between them), a heel, an arch and
+    an instep, on a flat sole. Made on its own fine grid. side: +1 left, -1 right."""
+    try:
+        from skimage.measure import marching_cubes
+    except Exception:
+        return None
+    from scipy import ndimage
+    up = np.array([0, 1.0, 0])
+    f = toe - ankle; f[1] = 0
+    f = f / np.linalg.norm(f) if np.linalg.norm(f) > 1e-6 else np.array([0, 0, 1.0])
+    lat = np.cross(up, f)                      # the creature's left
+    inner = -lat * side                        # toward the other foot (the big toe's side)
+    Lf = 0.44 * L
+    w = 0.5 + 0.5 * thick                      # feet follow the build a little, not fully
+    base = np.array([ankle[0], 0.0, ankle[2]])
+    back = base - f * 0.2 * Lf                 # the back of the heel
+    def at(a, b, h):                           # a point a*Lf forward from the heel's back, b*Lf inward, h*Lf up
+        return back + f * a * Lf + inner * b * Lf * w + up * h * Lf
+    lo = np.minimum(back, at(1.05, 0, 0)) - Lf * 0.3; hi = np.maximum(back, at(1.05, 0, 0)) + Lf * 0.3
+    lo[1] = -0.02 * Lf; hi[1] = max(ankle[1] + 0.25 * Lf, 0.5 * Lf)
+    if y_cut is not None:
+        hi[1] = max(hi[1], y_cut + 0.06 * L)
+        if tube is not None:
+            lo = np.minimum(lo, tube[0][tube[0][:, 1] < y_cut + 0.06 * L].min(0) - 0.12 * L)
+            hi = np.maximum(hi, np.r_[tube[0][tube[0][:, 1] < y_cut + 0.06 * L].max(0)[:1] + 0.12 * L, hi[1],
+                                      tube[0][tube[0][:, 1] < y_cut + 0.06 * L].max(0)[2:] + 0.12 * L])
+            lo[1] = -0.02 * Lf
+    vox = Lf / 150
+    n = np.ceil((hi - lo) / vox).astype(int) + 1
+    g = [lo[i] + np.arange(n[i]) * vox for i in range(3)]
+    P = np.stack(np.meshgrid(*g, indexing="ij"), -1).reshape(-1, 3)
+    R = lambda r: r * Lf * w
+    # heel, the outer and inner edges, the arch and the instep up to the ankle
+    D = _rcone(P, at(0.12, 0.0, 0.11), at(0.2, 0.0, 0.12), R(0.11), R(0.11))
+    D = _smin(D, _rcone(P, at(0.16, -0.04, 0.07), at(0.66, -0.13, 0.055), R(0.075), R(0.055)), R(0.05))   # outer edge
+    D = _smin(D, _rcone(P, at(0.16, 0.04, 0.09), at(0.68, 0.11, 0.07), R(0.075), R(0.068)), R(0.05))      # inner edge
+    D = _smin(D, _rcone(P, at(0.25, 0.0, 0.19), at(0.62, -0.01, 0.1), R(0.105), R(0.07)), R(0.05))        # instep
+    if tube is not None:
+        # the lower leg, exactly as the leg above has it (a hair thinner, so the leg's own end covers the join)
+        tp, tr = tube
+        low = np.where(tp[:, 1] < (y_cut if y_cut is not None else 1e9) + 0.1 * L)[0]
+        k0 = max(0, low.min() - 1)
+        sh = _sweep(P, tp[k0:], tr[k0:] * 0.985)
+        D = _smin(D, sh, R(0.05))
+        # the ankle settles into the heel and the instep (no thin neck above the foot)
+        D = _smin(D, _rcone(P, ankle, at(0.22, 0.0, 0.12), tr[-1] * 0.985, R(0.09)), R(0.04))
+    else:
+        D = _smin(D, _rcone(P, ankle, at(0.24, 0.0, 0.26), 0.05 * L * w, R(0.12)), R(0.06))                # ankle
+    # the ball of the foot across the toes' roots
+    D = _smin(D, _rcone(P, at(0.70, 0.11, 0.065), at(0.63, -0.15, 0.05), R(0.068), R(0.05)), R(0.03))
+    # toes: (root position forward, sideways, radius, length); kept apart so each one shows
+    toes = [(0.71, 0.12, 0.05, 0.17), (0.72, 0.029, 0.033, 0.135), (0.70, -0.043, 0.031, 0.12),
+            (0.67, -0.111, 0.029, 0.105), (0.63, -0.175, 0.027, 0.09)]
+    T = np.full(len(P), 1e9)
+    for a, b, r, ln in toes:
+        root = at(a - 0.02, b, r + 0.01)
+        mid = at(a + ln * 0.5, b - 0.004 * np.sign(b + 1e-9), r + 0.022)      # a slight upward arch
+        tip = at(a + ln, b - 0.01 * np.sign(b + 1e-9), r * 0.92)
+        t = _smin(_rcone(P, root, mid, R(r), R(r * 0.95)), _rcone(P, mid, tip, R(r * 0.95), R(r * 0.88)), R(0.01))
+        T = np.minimum(T, t)                   # plain union between toes: the gaps stay
+    D = _smin(D, T, R(0.022))
+    D = np.maximum(D, -P[:, 1])                # flat sole
+    if y_cut is not None:
+        D = np.maximum(D, P[:, 1] - (y_cut + 0.04 * L))
+    vol = ndimage.gaussian_filter(D.reshape(tuple(n)), 0.6)
+    if vol.min() > 0:
+        return None
+    V, Fm, Nm, _ = marching_cubes(vol, 0.0, spacing=(vox, vox, vox))
+    V = V + lo
+    from scipy import sparse
+    n_ = len(V); E = np.concatenate([Fm[:, [0, 1]], Fm[:, [1, 2]], Fm[:, [2, 0]]])
+    A = sparse.coo_matrix((np.ones(len(E) * 2), (np.r_[E[:, 0], E[:, 1]], np.r_[E[:, 1], E[:, 0]])), shape=(n_, n_)).tocsr()
+    A.data[:] = 1; deg = np.asarray(A.sum(1)).ravel(); deg[deg == 0] = 1
+    flat = V[:, 1] < 0.01 * Lf
+    for lam in (0.5, -0.53) * 4:
+        V = V + lam * ((A @ V) / deg[:, None] - V)
+        V[flat, 1] = 0.0
+    fn = np.cross(V[Fm[:, 1]] - V[Fm[:, 0]], V[Fm[:, 2]] - V[Fm[:, 0]])
+    N = np.zeros_like(V)
+    for k in range(3):
+        np.add.at(N, Fm[:, k], fn)
+    N /= np.linalg.norm(N, axis=1, keepdims=True) + 1e-12
+    # (the legs above use the same winding)
+    return V.astype(np.float32), N.astype(np.float32), Fm
+
+
+def arm_thickness(P, M, H):
+    """how thick the character's forearms are (median radius at mid forearm), or None"""
+    rs = []
+    for sd in ("L", "R"):
+        if "elbow_" + sd not in M or "wrist_" + sd not in M:
+            continue
+        a, b = np.asarray(M["elbow_" + sd], float), np.asarray(M["wrist_" + sd], float)
+        ab = b - a; ln = np.linalg.norm(ab)
+        if ln < 0.03 * H:
+            continue
+        u = ab / ln
+        t = (P - a) @ u
+        mid = (t > 0.3 * ln) & (t < 0.7 * ln)
+        d = np.linalg.norm((P - a) - np.outer(t, u), axis=1)
+        near = mid & (d < 0.07 * H)
+        if near.sum() < 30:
+            continue
+        # the arm's own surface is the nearest shell round the bone line
+        rs.append(np.percentile(d[near], 25))
+    # (a puffy sleeve or a guessed joint off the arm's middle only makes an arm look thicker: the thinner
+    #  reading is the safer one)
+    return float(min(rs)) if rs else None
 
 
 # ---------------------------------------------------------------- hidden-part removal
@@ -401,7 +522,16 @@ def replace_hidden_legs(model, markers, skin_srgb, log=print, lining=None):
                                                                           "metallicFactor": 0.0, "roughnessFactor": 0.65}})
     mi = len(model.materials) - 1
     yd = 0.5 * (M["upleg_L"][1] + hip_y)
-    smooth = build_legs_smooth(M, yd + 0.015 * H)
+    thick = 1.0
+    try:
+        ar = arm_thickness(Pall, M, H)
+        if ar is not None:
+            # a forearm is about 0.7 of a calf in thickness; the legs follow the character's own arms
+            thick = float(np.clip((ar / 0.7) / (0.09 * L), 0.75, 1.15))
+            log(f"足の太さを腕の太さに合わせました(標準の {thick:.2f} 倍)")
+    except Exception:
+        thick = 1.0
+    smooth = build_legs_smooth(M, yd + 0.015 * H, thick=thick)
     if smooth is not None:
         V, N, F = smooth
         pr = glb.Prim(); pr.pos = V; pr.nrm = N; pr.idx = F.reshape(-1).astype(np.uint32); pr.material = mi
