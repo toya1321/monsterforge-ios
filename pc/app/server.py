@@ -249,8 +249,9 @@ def with_face(pid, mesh, m, s, markers):
                     status(pid, log=f"AI拡大はスキップ: {e}")
             n_img = len(mesh.images)
             enh = anime_face_fn(pid, s) if s.get("look", "toon") == "toon" else None
-            texproj.face_decal(mesh, P["front"], nk + (ht - nk) * 0.5, 0.68 * np.linalg.norm(ht - nk), log=lambda t: status(pid, log=t),
-                               hires_path=hp if os.path.exists(hp) else None, enhance=enh, nose_uv=nuv, face_uvs=fuv)
+            if not new_face:
+              texproj.face_decal(mesh, P["front"], nk + (ht - nk) * 0.5, 0.68 * np.linalg.norm(ht - nk), log=lambda t: status(pid, log=t),
+                                 hires_path=hp if os.path.exists(hp) else None, enhance=enh, nose_uv=nuv, face_uvs=fuv)
             tip = getattr(mesh, "_nose_tip", None)
             shaped = False
             marks = getattr(mesh, "_face_marks", None)

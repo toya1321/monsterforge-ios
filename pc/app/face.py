@@ -21,15 +21,61 @@ def _template():
 
 
 NOSE = (0.0, -0.428)      # the template's nose tip (x, y), in eye-to-chin spans from the eyes' middle
-MOUTH = (0.0, -0.64)      # the template's lips meet here
+MOUTH = (0.0, -0.60)      # the template's lips meet here (the slit between them on the middle line)
+
+
+def refined_kp(pose, path):
+    """the 68 face points of the pose (in pose["shape"] pixels), with the mouth moved onto the drawn mouth.
+    The point detector is made for photos: on an anime drawing it puts the mouth well below the drawn
+    mouth line. The drawn line is found in the picture: the longest dark stroke across the lower face."""
+    if "_kp_ref" in pose:
+        return pose["_kp_ref"]
+    kp = np.asarray(pose["kp"], float)[23:91].copy()
+    try:
+        rgb, _ = texproj.picture(path, 1024)
+        k = rgb.shape[1] / pose["shape"][1]
+        q = kp * k
+        eL, eR = q[42:48].mean(0), q[36:42].mean(0)
+        ew = abs(eL[0] - eR[0])
+        nose, chin = q[30], q[8]
+        mo = 0.5 * (q[[62, 66]].mean(0) + q[[48, 54]].mean(0))
+        xa, xb = int(min(q[48, 0], mo[0] - 0.35 * ew) - 0.15 * ew), int(max(q[54, 0], mo[0] + 0.35 * ew) + 0.15 * ew)
+        ya, yb = int(nose[1] + 0.08 * (chin[1] - nose[1])), int(chin[1] - 0.2 * (chin[1] - nose[1]))
+        xa, ya = max(xa, 0), max(ya, 0); xb, yb = min(xb, rgb.shape[1] - 1), min(yb, rgb.shape[0] - 1)
+        win = rgb[ya:yb, xa:xb]
+        lab = texproj._srgb2lab(win.reshape(-1, 3)).reshape(win.shape)
+        Lm = np.median(lab[..., 0])
+        dark = lab[..., 0] < Lm - 22
+        from scipy import ndimage as _nd
+        lb, n = _nd.label(dark)
+        best, bw = None, 0.0
+        for i in range(1, n + 1):
+            yy, xx = np.where(lb == i)
+            w_ = xx.max() - xx.min() + 1; h_ = yy.max() - yy.min() + 1
+            if w_ < 0.25 * ew or w_ < 1.5 * h_:
+                continue                                       # not a horizontal stroke
+            score = w_ - 2.0 * abs(xx.mean() + xa - mo[0]) * 0.3
+            if score > bw:
+                best, bw = (xx, yy), score
+        if best is not None:
+            xx, yy = best
+            c = np.array([0.5 * (xx.min() + xx.max()) + xa, yy.mean() + ya])
+            d = (c - mo) / k
+            if np.abs(d).max() < 0.6 * (chin[1] - nose[1]) / k:
+                kp[48:68] += d
+    except Exception:
+        pass
+    pose["_kp_ref"] = kp
+    return kp
 
 
 def face_points(pose, front_path, model):
     """eye centres and chin of the drawing, placed on the model's front (x, y) - or None"""
     if not pose or len(pose["kp"]) < 91:
         return None
-    kp, sc = np.asarray(pose["kp"], float), np.asarray(pose["sc"], float)
+    kp, sc = np.asarray(pose["kp"], float).copy(), np.asarray(pose["sc"], float)
     f = 23
+    kp[f:f + 68] = refined_kp(pose, front_path)
     eR, eL, chin = list(range(f + 36, f + 42)), list(range(f + 42, f + 48)), f + 8
     if sc[eR].mean() < 0.45 or sc[eL].mean() < 0.45 or sc[chin] < 0.35:
         return None
@@ -95,19 +141,51 @@ def put_face(model, pts, head_c, head_r, skin_srgb, log=print):
     if abs(cx - head_c[0]) > 0.12 * r:
         cx = head_c[0]
     half = abs(eL[0] - eR[0]) * 0.5
-    sx = float(np.clip(half / (te[0, 0] * span), 0.7, 1.2))
+    sx = float(np.clip(half / (abs(te[0, 0]) * span), 0.7, 1.2))
+    # the template's nose tip, mouth and chin as 3-D points (front-most on the middle line at their height)
+    def _front(y):
+        b = (np.abs(V0[:, 0]) < 0.05) & (np.abs(V0[:, 1] - y) < 0.03)
+        return np.array([0.0, y, float(V0[b, 2].max()) if b.any() else 0.0])
+    lm3 = {"nose": _front(NOSE[1]), "mouth": _front(MOUTH[1]), "chin": _front(-1.0)}
+    # a drawing whose nose and mouth sit to one side of the eyes' middle shows a face turned a little:
+    # turn the template the same way (about the eyes' depth, so the eyes stay) instead of sliding its nose
+    # sideways, which would fold the side of the nose over
+    ez_ = float(te[:, 2].mean())
+    em = 0.5 * (eL[0] + eR[0])
+    angs = []
+    # (the nose tip stands furthest out, so it tells the turn best; the mouth only when no nose was found)
+    for key in (("nose",) if "nose" in pts else ("mouth",)):
+        if key in pts:
+            dxt = (pts[key][0] - em) / (span * sx)
+            dep = lm3[key][2] - ez_
+            if dep > 0.15:
+                angs.append(np.clip(np.arcsin(np.clip(dxt / dep, -0.45, 0.45)), -0.21, 0.21))   # (at most 12 deg: the head itself is not turned)
+    th = float(np.mean(angs)) if angs else 0.0
+    def _rot(Q):
+        Q = np.array(Q, float).reshape(-1, 3).copy()
+        x, z = Q[:, 0].copy(), Q[:, 2] - ez_
+        Q[:, 0] = x * np.cos(th) + z * np.sin(th)
+        Q[:, 2] = ez_ - x * np.sin(th) + z * np.cos(th)
+        return Q
+    if abs(th) > 1e-3:
+        V0 = _rot(V0); te = _rot(te)
+        lm3 = {k: _rot(v)[0] for k, v in lm3.items()}
+        log(f"DBG face turned {np.degrees(th):.1f} deg") if __import__("os").environ.get("MF_DEBUG") else None
+    lm2 = {k: (float(v[0]), float(v[1])) for k, v in lm3.items()}
     # depth: the template's eye front at the generated face's surface between the eyes and the nose
     band = (np.abs(P[:, 0] - cx) < 0.6 * half) & (P[:, 1] < ey + 0.05 * span) & (P[:, 1] > ey - 0.3 * span)
     if band.sum() < 10:
         return False
     z_face = float(np.percentile(P[band, 2], 90))
     zt_mid = float(np.max(V0[(np.abs(V0[:, 0]) < 0.3) & (V0[:, 1] < 0.05) & (V0[:, 1] > -0.3), 2]))
-    W = np.stack([cx + V0[:, 0] * span * sx, ey + V0[:, 1] * span, z_face + (V0[:, 2] - zt_mid) * span], 1)
+    # (a narrower face is also a shallower one: a narrow face with the template's full depth sticks out like a muzzle)
+    sz = 0.5 * (1.0 + sx)
+    W = np.stack([cx + V0[:, 0] * span * sx, ey + V0[:, 1] * span, z_face + (V0[:, 2] - zt_mid) * span * sz], 1)
     # bend the template so its eyes, nose tip, mouth and chin land exactly under the drawn ones (drawn anime faces
     # put the nose and mouth higher, the eyes closer and often turn the face a little); the rim stays put
     src, dst = [], []
-    for key, tp in (("eye_L", (te[0, 0], te[0, 1])), ("eye_R", (te[1, 0], te[1, 1])), ("nose", NOSE), ("mouth", MOUTH),
-                    ("chin", (0.0, -1.0))):
+    for key, tp in (("eye_L", (te[0, 0], te[0, 1])), ("eye_R", (te[1, 0], te[1, 1])), ("nose", lm2["nose"]), ("mouth", lm2["mouth"]),
+                    ("chin", lm2["chin"])):
         if key not in pts:
             continue
         if key.startswith("eye") and (te[0, 0] > 0) != (eL[0] > eR[0]):
@@ -138,6 +216,7 @@ def put_face(model, pts, head_c, head_r, skin_srgb, log=print):
     idx = ndimage.distance_transform_edt(np.isnan(Hc), return_distances=False, return_indices=True)
     Hc = Hc[tuple(idx)]
     inner = cov
+    inner_wide = ndimage.binary_dilation(cov, iterations=10)
     # remove the generated face where it would show through or in front of the new one (skin only: hair in
     # front of the face stays)
     from scipy.spatial import cKDTree
@@ -154,7 +233,10 @@ def put_face(model, pts, head_c, head_r, skin_srgb, log=print):
         c = p.pos[Fp].mean(1)
         jx = np.clip(((c[:, 0] - gx[0]) / (gx[1] - gx[0])).round().astype(int), 0, len(gx) - 1)
         jy = np.clip(((c[:, 1] - gy[0]) / (gy[1] - gy[0])).round().astype(int), 0, len(gy) - 1)
-        inside = inner[jy, jx] & (c[:, 0] >= gx[0]) & (c[:, 0] <= gx[-1]) & (c[:, 1] >= gy[0]) & (c[:, 1] <= gy[-1])
+        inbox = (c[:, 0] >= gx[0]) & (c[:, 0] <= gx[-1]) & (c[:, 1] >= gy[0]) & (c[:, 1] <= gy[-1])
+        inside = inner[jy, jx] & inbox
+        # the generator's own eyes and lashes reach a little past the new face's outline: dark specks there
+        near_out = inner_wide[jy, jx] & inbox & ~inside
         front = c[:, 2] > Hc[jy, jx] - 0.3 * span
         cand = np.where(inside & front & (c[:, 2] > z_face - 1.0 * span))[0]
         if not len(cand):
@@ -166,7 +248,14 @@ def put_face(model, pts, head_c, head_r, skin_srgb, log=print):
         close = (c[cand, 2] - Hc[jy[cand], jx[cand]]) < 0.12 * span
         kill = np.zeros(len(Fp), bool); # (dark bits close to the template are the generator's own eyes and lashes; hair has the hair's hue)
         hairish = np.linalg.norm(lab[:, 1:] - hl[1:], axis=1) < 18 if hl is not None else np.zeros(len(cand), bool)
-        kill[cand[skinish | close & ~hairish]] = True
+        # (anything of the old face standing out in front of the new one - its nose, a cheek - goes too)
+        infront = (c[cand, 2] - Hc[jy[cand], jx[cand]]) > 0.01 * span
+        kill[cand[skinish | (close | infront) & ~hairish]] = True
+        no = np.where(near_out & front & (c[:, 1] > ch[1] + 0.45 * span))[0]
+        if len(no):
+            _, nn2 = tree.query(c[no]); lab2 = Ls[nn2]
+            dk = (lab2[:, 0] < sk[0] - 40) & ~((np.linalg.norm(lab2[:, 1:] - hl[1:], axis=1) < 18) if hl is not None else False)
+            kill[no[dk]] = True
         if kill.any():
             p.idx = Fp[~kill].reshape(-1).astype(np.uint32); removed += int(kill.sum())
     # the new face's picture: the drawing, mapped onto the template through the SAME pairs of points (the
@@ -175,7 +264,7 @@ def put_face(model, pts, head_c, head_r, skin_srgb, log=print):
     # projection does. Only the eyes, brows, nose tip and mouth of the drawing are kept; the rest is skin.
     uv, img = None, None
     try:
-        uv, img = _landmark_texture(V0, te, pts, skin_srgb, log)
+        uv, img = _landmark_texture(V0, te, pts, skin_srgb, log, lm2)
     except Exception as ex:
         log(f"DBG face texture failed: {ex}") if __import__("os").environ.get("MF_DEBUG") else None
     if img is None:
@@ -188,6 +277,16 @@ def put_face(model, pts, head_c, head_r, skin_srgb, log=print):
     model.textures.append(tex)
     model.materials.append({"name": "tmpl_face", "pbrMetallicRoughness": {"baseColorTexture": {"index": len(model.textures) - 1},
                                                                           "metallicFactor": 0.0, "roughnessFactor": 0.8}})
+    # at the temples the model has hair where the template still has skin: there the template would stand out
+    # of the hair as a flat skin-coloured wedge
+    if hl is not None:
+        vc = V0[F0].mean(1); wc = W[F0].mean(1)
+        side = (np.abs(vc[:, 0]) > 0.6) & (vc[:, 1] > -0.15)
+        if side.any():
+            _, nn3 = tree.query(wc[side]); l3 = Ls[nn3]
+            hairy = np.linalg.norm(l3[:, 1:] - hl[1:], axis=1) < 18
+            drop = np.zeros(len(F0), bool); drop[np.where(side)[0][hairy]] = True
+            F0 = F0[~drop]
     fn = np.cross(W[F0[:, 1]] - W[F0[:, 0]], W[F0[:, 2]] - W[F0[:, 0]])
     N = np.zeros_like(W)
     for k in range(3):
@@ -275,7 +374,8 @@ def clean_decal(model, skin_srgb, log=print, pose=None):
         log("顔の肌のムラを消して、目・眉・口など描かれた所だけ残しました")
 
 
-def _landmark_texture(V0, te, pts, skin_srgb, log):
+def _landmark_texture(V0, te, pts, skin_srgb, log, lm2=None):
+    lm2 = lm2 or {"nose": NOSE, "mouth": MOUTH, "chin": (0.0, -1.0)}
     """UVs for the template's vertices and the texture they point into: a thin-plate warp from the template's
     face points to the drawing's (eyes, nose tip, mouth, chin; a ring further out follows the best similarity
     so the warp stays calm away from the features)"""
@@ -285,19 +385,19 @@ def _landmark_texture(V0, te, pts, skin_srgb, log):
     from scipy.interpolate import RBFInterpolator
     rgb, _ = texproj.picture(path, 2048)
     k = rgb.shape[1] / pose["shape"][1]
-    kp = np.asarray(pose["kp"], float)[23:91] * k
+    kp = refined_kp(pose, path) * k
     sc = np.asarray(pose["sc"], float)[23:91]
     eR, eL = kp[36:42].mean(0), kp[42:48].mean(0)
     if eL[0] < eR[0]:
         eL, eR = eR, eL
     pos_eye = te[0] if te[0, 0] > 0 else te[1]            # the template eye on the +x (picture right) side
     neg_eye = te[1] if te[0, 0] > 0 else te[0]
-    src = [pos_eye[:2], neg_eye[:2], (0.0, -1.0)]
+    src = [pos_eye[:2], neg_eye[:2], lm2["chin"]]
     dst = [eL, eR, kp[8]]
     if sc[30] >= 0.35:
-        src.append(NOSE); dst.append(kp[30])
+        src.append(lm2["nose"]); dst.append(kp[30])
     if sc[[62, 66, 48, 54]].mean() >= 0.35:
-        src.append(MOUTH); dst.append(0.5 * (kp[[62, 66]].mean(0) + kp[[48, 54]].mean(0)))
+        src.append(lm2["mouth"]); dst.append(0.5 * (kp[[62, 66]].mean(0) + kp[[48, 54]].mean(0)))
     src = np.array(src, float); dst = np.array(dst, float)
     # template y is up, picture y is down
     S = src * [1, -1]
