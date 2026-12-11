@@ -292,6 +292,79 @@ def _leg_tube(M, s, L, thick):
     return PchipInterpolator(cs_, cp, axis=0)(ss), PchipInterpolator(cs_, cr)(ss)
 
 
+def lower_body_from_template(model, M, top_y, H, L, Pall, skin_srgb, log=print):
+    """Hips, both legs and both feet in one piece: the lower body of an anime game model (VRoid sample),
+    each bone of it turned and stretched onto this character's joints. Thickness follows the character's own
+    arms; the feet are sized to the body and stand on the ground."""
+    from . import templates
+    T = templates.load("lowerbody")
+    V0 = T["V"].astype(float); F0 = T["F"].astype(int); W = T["W"].astype(float); JP = T["JP"].astype(float)
+    # 0 hips, 1-4 left upper leg / lower leg / foot / toe, 5-8 right
+    ar = arm_thickness(Pall, M, H)
+    rs = float(np.clip((ar / float(T["FOREARM"])) if ar else (L / 0.768) ** 0.6, 0.7, 1.35))
+    sole = float(V0[:, 1].min())
+    foot_len_t = 0.203
+    w = 0.5 + 0.5 * float(np.clip((ar / 0.7) / (0.09 * L), 0.75, 1.15) if ar else 1.0)
+    sf = float(np.clip(0.5 * (0.127 * H + 0.44 * L * w) / foot_len_t, 0.6, 1.4))
+    ul = 0.5 * (np.asarray(M["upleg_L"], float) + np.asarray(M["upleg_R"], float))
+    hips_t = JP[0]; mid_t = 0.5 * (JP[1] + JP[5])
+    hips_n = ul + (hips_t - mid_t) * rs
+    heads = JP.copy(); targets = {}
+    up = np.array([0, 1.0, 0])
+    xf = {}
+    for side, (iu, il, ifo, ito), sd in ((1, (1, 2, 3, 4), "L"), (-1, (5, 6, 7, 8), "R")):
+        knee = np.asarray(M["knee_" + sd], float); ank = np.asarray(M["ankle_" + sd], float); toe = np.asarray(M["toe_" + sd], float)
+        u_head = hips_n + (JP[iu] - hips_t) * rs
+        f = toe - ank; f[1] = 0; f = f / np.linalg.norm(f) if np.linalg.norm(f) > 1e-6 else np.array([0, 0, 1.0])
+        ank_n = np.array([ank[0], (JP[ifo][1] - sole) * sf, ank[2]])
+        targets[iu] = (u_head, knee); targets[il] = (knee, ank_n)
+        ang = np.arctan2(f[0], f[2]); ca, sa = np.cos(ang), np.sin(ang)
+        Ry = np.array([[ca, 0, sa], [0, 1, 0], [-sa, 0, ca]])
+        xf[ifo] = (JP[ifo], ank_n, Ry, sf); xf[ito] = (JP[ifo], ank_n, Ry, sf)        # foot and toes move as one
+    tails = {1: JP[2], 2: JP[3], 5: JP[6], 6: JP[7]}
+
+    def bone_apply(b, X):
+        if b == 0:
+            return hips_n + (X - hips_t) * rs
+        if b in xf:
+            h0, hn, Ry, sc = xf[b]
+            return hn + ((X - h0) * sc) @ Ry.T
+        h0, t0 = JP[b], tails[b]; hn, tn = targets[b]
+        u0 = t0 - h0; l0 = np.linalg.norm(u0); un = u0 / l0
+        R = _rot_to(u0, tn - hn); a = np.linalg.norm(tn - hn) / l0
+        rel = X - h0; along = rel @ un
+        proj = np.outer(along, un); perp = rel - proj
+        return hn + (proj * a + perp * rs) @ R.T
+
+    Vn = np.zeros_like(V0)
+    for b in range(W.shape[1]):
+        wb = W[:, b]
+        if wb.any():
+            Vn += wb[:, None] * bone_apply(b, V0)
+    # under the skirt's lining only
+    keep = ~(Vn[F0][:, :, 1] > top_y).any(1)
+    F0 = F0[keep]
+    used = np.unique(F0); re = -np.ones(len(Vn), int); re[used] = np.arange(len(used))
+    Vn = Vn[used]; UV = T["UV"][used]; F0 = re[F0]
+    Vn[:, 1] = np.maximum(Vn[:, 1], 0.0)
+    fn = np.cross(Vn[F0[:, 1]] - Vn[F0[:, 0]], Vn[F0[:, 2]] - Vn[F0[:, 0]])
+    if (np.einsum("ij,ij->i", fn, Vn[F0].mean(1) - np.array([Vn[:, 0].mean(), Vn[F0].mean(1)[:, 1].mean(), Vn[:, 2].mean()])) > 0).mean() < 0.5:
+        F0 = F0[:, ::-1]
+    mi = templates.material(model, "tmpl_lower", T, skin_srgb)
+    templates.add_prim(model, Vn, F0, UV, mi)
+    log(f"下半身をゲームキャラの形で作り直しました(腰・太もも・膝・ふくらはぎ・足、太さ {rs:.2f} 倍)")
+    return True
+
+
+def _rot_to(a, b):
+    a = a / (np.linalg.norm(a) + 1e-12); b = b / (np.linalg.norm(b) + 1e-12)
+    v = np.cross(a, b); c = float(a @ b)
+    if c < -0.9999:
+        return -np.eye(3)
+    vx = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+    return np.eye(3) + vx + vx @ vx / (1 + c)
+
+
 def foot_placement(ankle, toe, side, L, thick):
     """where and how big the template foot goes (sole on the ground, pointing where the toes point)"""
     from . import templates
@@ -644,8 +717,17 @@ def replace_hidden_legs(model, markers, skin_srgb, log=print, lining=None):
             log(f"足の太さを腕の太さに合わせました(標準の {thick:.2f} 倍)")
     except Exception:
         thick = 1.0
-    smooth = build_legs_smooth(M, yd + 0.015 * H, thick=thick)
-    if smooth is not None:
+    smooth = None
+    tmpl_done = False
+    try:
+        tmpl_done = lower_body_from_template(model, M, yd + 0.015 * H, H, L, Pall, skin_srgb, log)
+    except Exception as ex:
+        log(f"(下半身テンプレートは使えませんでした: {ex})")
+    if not tmpl_done:
+        smooth = build_legs_smooth(M, yd + 0.015 * H, thick=thick)
+    if tmpl_done:
+        pass
+    elif smooth is not None:
         V, N, F = smooth
         pr = glb.Prim(); pr.pos = V; pr.nrm = N; pr.idx = F.reshape(-1).astype(np.uint32); pr.material = mi
         model.prims.append(pr)
