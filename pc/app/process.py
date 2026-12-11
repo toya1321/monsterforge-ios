@@ -281,71 +281,54 @@ def smooth_region(m, centre, radius, iters=15, shrink=False, regions=None):
 
 
 def face_shape(m, marks, head_r, nose_x=None, log=print):
-    """The lower face (nose, mouth, cheeks, chin) given the shape of an anime game character's face (VRoid
-    sample: a small nose, a smooth mouth area, a narrow chin), fitted between the drawn eyes and the chin. The
-    eyes and everything above them keep the generated shape; the change fades out toward the sides."""
-    import os
-    from scipy.interpolate import RegularGridInterpolator
-    d = np.load(os.path.join(os.path.dirname(__file__), "assets", "face_template.npz"))
-    xs, ys, Z = d["xs"], d["ys"], d["Z"].copy()
-    # fill the holes of the height map (nearest values)
-    from scipy import ndimage
-    mask = np.isnan(Z)
-    if mask.any():
-        idx = ndimage.distance_transform_edt(mask, return_distances=False, return_indices=True)
-        Z = Z[tuple(idx)]
-    f_t = RegularGridInterpolator((ys, xs), Z, bounds_error=False, fill_value=None)
+    """The lower face given the side profile of an anime 3-D game character: from the eyes a gentle bridge, a
+    small nose whose tip clearly stands out, the area under the nose set back, the lips a little forward, and a
+    small chin that comes forward to a point, the jaw narrowing to it in a V. The profile is laid out between
+    the drawn eyes and the chin and measured from the eyes' own surface, so it is the same face shape whatever
+    the generator made there. Eyes and everything above them keep the generated shape."""
     eL, eR = np.asarray(marks["eye_L"], float), np.asarray(marks["eye_R"], float)
     eye = 0.5 * (eL + eR); chin_y = float(marks["chin_y"])
-    s = (eye[1] - chin_y) / (float(d["eye_y"]) - float(d["chin_y"]))
-    sx = (abs(eL[0] - eR[0]) * 0.5) / float(d["eye_dx"])
-    if not (0.4 < s < 3.0) or not (0.4 < sx < 3.0):
-        return False
-    cx = eye[0] if nose_x is None or abs(nose_x - eye[0]) > 0.15 * head_r else nose_x
-    P = np.concatenate([p.pos for p in m.prims])
-    u = (P[:, 0] - cx) / sx; v = float(d["eye_y"]) + (P[:, 1] - eye[1]) / s
     span = eye[1] - chin_y
-    region = (P[:, 1] < eye[1] - 0.1 * span) & (P[:, 1] > chin_y - 0.25 * span) & (np.abs(P[:, 0] - cx) < 2.2 * abs(eL[0] - eR[0])) \
-        & (P[:, 2] > eye[2] - 0.6 * head_r)
+    if not (0.35 * head_r < span < 1.6 * head_r):
+        return False
+    r = head_r
+    cx = eye[0] if nose_x is None or abs(nose_x - eye[0]) > 0.15 * r else nose_x
+    z_eye = 0.5 * (eL[2] + eR[2])                       # the face's surface at the eyes
+    P = np.concatenate([p.pos for p in m.prims])
+    t = (eye[1] - P[:, 1]) / span                         # 0 at the eyes, 1 at the chin
+    x = (P[:, 0] - cx) / r
+    # centre line, in head radii in front of the eyes' surface (no nose here)
+    tt = np.array([0.0, 0.2, 0.45, 0.55, 0.7, 0.85, 1.0, 1.12, 1.25])
+    zb = np.array([0.04, 0.05, 0.07, 0.06, 0.09, 0.065, 0.095, 0.01, -0.12])
+    base = np.interp(t, tt, zb)
+    # the nose: a ridge from between the eyes to its tip, then a quick drop under it
+    nose = np.where(t < 0.45, 0.14 * np.clip(t / 0.45, 0, 1) ** 1.6, 0.14 * np.clip(1 - (t - 0.45) / 0.1, 0, 1))
+    nw = 0.05 + 0.03 * np.clip(t / 0.45, 0, 1)            # narrow, a little wider at the tip
+    centre = base + nose * np.exp(-0.5 * (x / nw) ** 2)
+    # the face turns back toward the sides; more and more so toward a small V chin
+    curv = np.interp(t, [0.0, 0.3, 0.7, 1.0, 1.25], [0.7, 0.75, 1.1, 1.9, 1.9])
+    target = z_eye + (centre - curv * x * x) * r
+    # where it applies: the front of the lower face (not hair in front of it, not the neck behind)
+    region = (t > 0.05) & (t < 1.3) & (np.abs(x) < 0.6) & (P[:, 2] > z_eye - 0.5 * r)
     if region.sum() < 50:
         return False
-    zt = f_t(np.stack([np.clip(v, ys[0], ys[-1]), np.clip(u, xs[0], xs[-1])], 1)) * s
-    # only the face's own surface, not locks of hair hanging in front of it: the front-most layer per column
-    key = np.round((P[:, :2] - P[region, :2].min(0)) / (0.02 * head_r)).astype(int)
-    front = np.zeros(len(P), bool)
+    key = np.round((P[:, :2] - P[region, :2].min(0)) / (0.02 * r)).astype(int)
     ri = np.where(region)[0]
     order = ri[np.lexsort((-P[ri, 2], key[ri, 1], key[ri, 0]))]
     ks = key[order]; firsts = np.r_[True, np.any(ks[1:] != ks[:-1], axis=1)]
-    top_z = np.zeros(len(P)); grp = np.cumsum(firsts) - 1
-    tz = P[order[firsts], 2]
-    top_z[order] = tz[grp]
-    surf = region & (P[:, 2] > top_z - 0.06 * head_r)
-    # depth offset: template and model agree on the cheeks below the eyes
-    cheek = surf & (np.abs(np.abs(P[:, 0] - cx) - 1.2 * abs(eL[0] - eR[0]) * 0.5) < 0.25 * abs(eL[0] - eR[0])) & \
-        (P[:, 1] < eye[1] - 0.2 * span) & (P[:, 1] > eye[1] - 0.55 * span)
-    if cheek.sum() < 10:
-        return False
-    target = None
-    # weights: full over nose/mouth/chin, fading toward the eyes, the sides and under the chin
-    wx = np.clip((2.2 * abs(eL[0] - eR[0]) * 0.5 * 2 - np.abs(P[:, 0] - cx) * 2) / (abs(eL[0] - eR[0]) * 1.2), 0, 1)
-    wy_top = np.clip((eye[1] - 0.1 * span - P[:, 1]) / (0.25 * span), 0, 1)
-    wy_bot = np.clip((P[:, 1] - (chin_y - 0.25 * span)) / (0.25 * span), 0, 1)
-    w = np.where(surf, wx * wy_top * wy_bot, 0.0)
-    w = w * w * (3 - 2 * w)
-    # (the face keeps its own depth on average: only its relief - nose, mouth, chin - takes the game face's
-    #  shape. A template anchored on a few cheek points could push the whole lower face in.)
-    core = surf & (w > 0.5)
-    if core.sum() < 20:
-        return False
-    off = np.median(P[core, 2] - zt[core])
-    target = zt + off
-    dz = np.clip(target - P[:, 2], -0.06 * head_r, 0.06 * head_r) * w
-    if np.mean(dz[core]) < -0.015 * head_r:          # never a sunken face
-        dz -= np.mean(dz[core]) * w
-    # (by position: the face piece and the head under it move together)
+    grp = np.cumsum(firsts) - 1; top_z = np.full(len(P), -1e9)
+    top_z[order] = P[order[firsts], 2][grp]
+    surf = region & (P[:, 2] > top_z - 0.08 * r)
+    # (a lock of hair hanging well in front of the face is not the face)
+    surf &= P[:, 2] < target + 0.25 * r
+    wx = np.clip((0.6 - np.abs(x)) / 0.25, 0, 1)
+    wt = np.clip((t - 0.05) / 0.15, 0, 1) * np.clip((1.3 - t) / 0.12, 0, 1)
+    w = np.where(surf, wx * wt, 0.0); w = w * w * (3 - 2 * w)
+    dz = np.clip(target - P[:, 2], -0.2 * r, 0.2 * r) * w
     k = 0
     for p in m.prims:
         n = len(p.pos); p.pos = p.pos.copy(); p.pos[:, 2] += dz[k:k + n]; k += n
     recompute_normals(m)
-    log(f"顔の鼻・口・あごの形をゲームキャラの顔の形に合わせました(深さの変更 最大 {np.abs(dz).max() * 100:.1f}cm)")
+    smooth_region(m, np.array([cx, eye[1] - 0.6 * span, z_eye]), 0.5 * span, 4)
+    log(f"顔の横顔をアニメ調3Dゲームキャラの形にしました(鼻先・口元・小さなあご、最大 {np.abs(dz).max() * 100:.1f}cm)")
     return True
