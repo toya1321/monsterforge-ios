@@ -292,7 +292,7 @@ def _leg_tube(M, s, L, thick):
     return PchipInterpolator(cs_, cp, axis=0)(ss), PchipInterpolator(cs_, cr)(ss)
 
 
-def lower_body_from_template(model, M, top_y, H, L, Pall, skin_srgb, log=print):
+def lower_body_from_template(model, M, top_y, H, L, Pall, skin_srgb, log=print, cloth=None):
     """Hips, both legs and both feet in one piece: the lower body of an anime game model (VRoid sample),
     each bone of it turned and stretched onto this character's joints. Thickness follows the character's own
     arms; the feet are sized to the body and stand on the ground."""
@@ -350,7 +350,7 @@ def lower_body_from_template(model, M, top_y, H, L, Pall, skin_srgb, log=print):
     fn = np.cross(Vn[F0[:, 1]] - Vn[F0[:, 0]], Vn[F0[:, 2]] - Vn[F0[:, 0]])
     if (np.einsum("ij,ij->i", fn, Vn[F0].mean(1) - np.array([Vn[:, 0].mean(), Vn[F0].mean(1)[:, 1].mean(), Vn[:, 2].mean()])) > 0).mean() < 0.5:
         F0 = F0[:, ::-1]
-    mi = templates.material(model, "tmpl_lower", T, skin_srgb)
+    mi = templates.material(model, "tmpl_lower", T, skin_srgb, cloth_srgb=cloth if cloth is not None else skin_srgb)
     templates.add_prim(model, Vn, F0, UV, mi)
     log(f"下半身をゲームキャラの形で作り直しました(腰・太もも・膝・ふくらはぎ・足、太さ {rs:.2f} 倍)")
     return True
@@ -720,7 +720,7 @@ def replace_hidden_legs(model, markers, skin_srgb, log=print, lining=None):
     smooth = None
     tmpl_done = False
     try:
-        tmpl_done = lower_body_from_template(model, M, yd + 0.015 * H, H, L, Pall, skin_srgb, log)
+        tmpl_done = lower_body_from_template(model, M, yd + 0.015 * H, H, L, Pall, skin_srgb, log, cloth=lining)
     except Exception as ex:
         log(f"(下半身テンプレートは使えませんでした: {ex})")
     if not tmpl_done:

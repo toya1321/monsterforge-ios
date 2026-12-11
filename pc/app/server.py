@@ -338,7 +338,9 @@ def with_legs(pid, mesh, m, s, markers):
             band = (Pc[:, 1] > 0.15 * H) & (Pc[:, 1] < h[1] - 0.1 * H)
             if band.sum() > 100:
                 big = band & (r > np.percentile(r[band], 60))
-                lining = np.median(Cc[big], axis=0).tolist()
+                cb = Cc[big]; lm = cb.mean(1)
+                # (the cloth's own colour, not its shadowed folds)
+                lining = cb[lm >= np.percentile(lm, 60)].mean(0).tolist()
         except Exception:
             samples = None
         legs.replace_hidden_legs(mesh, markers, s.get("skin") or [1.0, 0.85, 0.75], log=lambda t: status(pid, log=t), lining=lining)

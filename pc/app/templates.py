@@ -18,7 +18,7 @@ def load(name):
     return _CACHE[name]
 
 
-def tinted_texture(T, skin_srgb):
+def tinted_texture(T, skin_srgb, cloth_srgb=None):
     """the template's skin texture moved to the character's skin colour (its painted lines and shading kept)"""
     im = np.asarray(Image.open(io.BytesIO(T["TEX"].tobytes())).convert("RGB")).astype(np.float32) / 255
     h, w = im.shape[:2]
@@ -29,16 +29,23 @@ def tinted_texture(T, skin_srgb):
     px = im[ij]; lum = px.mean(1)
     ref = px[lum >= np.percentile(lum, 30)].mean(0)
     out = np.clip(im * (np.asarray(skin_srgb, float) / np.maximum(ref, 1e-3)), 0, 1)
+    if cloth_srgb is not None:
+        # the template's painted underwear (black) takes the colour of the character's own clothes
+        lum = im.mean(2)
+        a = np.clip((0.35 - lum) / 0.2, 0, 1)[..., None]
+        cl = np.asarray(cloth_srgb, float)
+        shade = cl * (0.9 + 0.25 * np.clip(lum / 0.15, 0, 1))[..., None]
+        out = out * (1 - a) + np.clip(shade, 0, 1) * a
     b = io.BytesIO(); Image.fromarray((out * 255 + 0.5).astype(np.uint8)).save(b, "PNG")
     return b.getvalue()
 
 
-def material(model, name, T, skin_srgb):
+def material(model, name, T, skin_srgb, cloth_srgb=None):
     """one textured material per template kind (shared by both sides)"""
     for i, m in enumerate(model.materials):
         if m.get("name") == name:
             return i
-    model.image_bytes.append(tinted_texture(T, skin_srgb)); model.images.append({"mimeType": "image/png"})
+    model.image_bytes.append(tinted_texture(T, skin_srgb, cloth_srgb)); model.images.append({"mimeType": "image/png"})
     tex = {"source": len(model.images) - 1}
     if model.samplers:
         tex["sampler"] = 0
