@@ -83,14 +83,26 @@ def _rebuild_one(model, X2, hm, H, skin_srgb, log, name, wm, em):
     ext = np.percentile(np.linalg.norm(own - cut, axis=1), 97)
     k = float(np.clip(ext / hl, 0.8, 1.2))
     X2 = X2[0] + (X2 - X2[0]) * k; hl *= k
-    # cut it off, and find the open end of the arm that is left (centre and size of the wrist)
+    # cut it off, and find the open end of the arm that is left (centre and size of the wrist). A sleeve or
+    # cuff reaching over the wrist (not skin-coloured) stays: only skin goes, and anything well past the wrist
+    from scipy.spatial import cKDTree
+    Ps_, _, Cs_ = texproj.sample_colours(model, 200000)
+    sk = texproj._srgb2lab(np.clip(np.asarray(skin_srgb, float)[None], 0, 1))[0]
+    ctree = cKDTree(Ps_); Ls_ = texproj._srgb2lab(np.clip(Cs_, 0, 1))
     removed = 0; ring = []
     for p in model.prims:
         if p.pos is None or len(p.pos) == 0:
             continue
         Fp = p.idx.reshape(-1, 3)
         c = p.pos[Fp].mean(1)
-        past = ((c - cut) @ adir > 0) & (np.linalg.norm(c - hm, axis=1) < 1.3 * hl)
+        along = (c - cut) @ adir
+        past = (along > 0) & (np.linalg.norm(c - hm, axis=1) < 1.3 * hl)
+        if past.any():
+            ip = np.where(past)[0]
+            _, nn = ctree.query(c[ip])
+            skin_like = (np.linalg.norm(Ls_[nn] - sk, axis=1) < 28) & (np.hypot(Ls_[nn, 1], Ls_[nn, 2]) > 0.55 * np.hypot(sk[1], sk[2]))
+            keep = ~skin_like & (along[ip] < 0.3 * hl)          # the cuff over the wrist
+            past[ip[keep]] = False
         if past.any():
             vin = np.zeros(len(p.pos), bool); vin[Fp[past].ravel()] = True
             vout = np.zeros(len(p.pos), bool); vout[Fp[~past].ravel()] = True
