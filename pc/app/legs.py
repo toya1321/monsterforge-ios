@@ -189,22 +189,36 @@ def build_legs_smooth(M, top_y, voxel=None):
         top = hip + (hip - knee) * 0.25
         midt = hip + (knee - hip) * 0.45; calf = knee + (ankle - knee) * 0.3
         # one tapered chain (plain min of segments that share end radii: no bulges where they meet)
-        chain = [(top, 0.112), (hip, 0.11), (midt, 0.09), (knee, 0.06), (calf, 0.064), (ankle, 0.04)]
+        # (proportions of a slim anime figure: full thighs that nearly meet at the top, a slim knee, a calf
+        #  with some shape, a fine ankle - never stick legs)
+        calf = knee + (ankle - knee) * 0.28; shin = knee + (ankle - knee) * 0.7
+        chain = [(top, 0.15), (hip, 0.145), (midt, 0.118), (knee, 0.082), (calf, 0.09), (shin, 0.066), (ankle, 0.05)]
         d = np.full(len(P), 1e9)
-        for (a, ra), (b, rb) in zip(chain[:-1], chain[1:]):
-            d = np.minimum(d, _rcone(P, a, b, ra * L, rb * L))
+        # the radius follows a smooth curve along the leg (many short pieces): no ring at the knee, no
+        # sausage bulges where pieces meet
+        from scipy.interpolate import PchipInterpolator
+        cp = np.array([c_ for c_, _ in chain]); cr = np.array([r_ for _, r_ in chain]) * L
+        cs_ = np.r_[0, np.cumsum(np.linalg.norm(np.diff(cp, axis=0), axis=1))]
+        ss = np.linspace(0, cs_[-1], 36)
+        pts_ = np.stack([np.interp(ss, cs_, cp[:, k]) for k in range(3)], 1)
+        rr_ = PchipInterpolator(cs_, cr)(ss)
+        for k in range(len(ss) - 1):
+            d = np.minimum(d, _rcone(P, pts_[k], pts_[k + 1], rr_[k], rr_[k + 1]))
         # foot: a solid wedge - heel, a high instep under the ankle, down to the ball - then toes
-        Lf = 0.34 * L; g = 0.0
+        Lf = 0.44 * L; g = 0.0                # a foot is about 0.14 of the body height (~0.45 of the leg)
         base = np.array([ankle[0], g, ankle[2]])
         heel = base - f * 0.13 * Lf + up * 0.075 * Lf
         inst = base + f * 0.2 * Lf + up * 0.17 * Lf
         ball = base + f * 0.62 * Lf + inner * 0.03 * Lf + up * 0.075 * Lf
-        d = _smin(d, _rcone(P, ankle, base + up * 0.2 * Lf, 0.04 * L, 0.13 * Lf), 0.02 * L)
-        d = _smin(d, _rcone(P, heel, base + f * 0.05 * Lf + up * 0.12 * Lf, 0.085 * Lf, 0.14 * Lf), 0.02 * L)
-        d = _smin(d, _rcone(P, base + f * 0.05 * Lf + up * 0.12 * Lf, inst, 0.14 * Lf, 0.13 * Lf), 0.02 * L)
-        d = _smin(d, _rcone(P, inst, ball, 0.13 * Lf, 0.11 * Lf), 0.02 * L)
-        d = _smin(d, _rcone(P, heel + f * 0.1 * Lf, ball - inner * 0.1 * Lf, 0.08 * Lf, 0.09 * Lf), 0.02 * L)
-        for r, ln, off in ((0.055, 0.25, 0.11), (0.04, 0.22, 0.03), (0.037, 0.2, -0.035), (0.034, 0.18, -0.095), (0.031, 0.15, -0.15)):
+        d = _smin(d, _rcone(P, ankle, base + up * 0.2 * Lf, 0.05 * L, 0.12 * Lf), 0.02 * L)
+        d = _smin(d, _rcone(P, heel, base + f * 0.05 * Lf + up * 0.12 * Lf, 0.09 * Lf, 0.13 * Lf), 0.02 * L)
+        d = _smin(d, _rcone(P, base + f * 0.05 * Lf + up * 0.12 * Lf, inst, 0.13 * Lf, 0.12 * Lf), 0.02 * L)
+        d = _smin(d, _rcone(P, inst, ball, 0.12 * Lf, 0.085 * Lf), 0.02 * L)
+        # the foot is wide at the ball (both sides of the sole), narrower at the heel
+        side_v = -inner
+        d = _smin(d, _rcone(P, heel + f * 0.12 * Lf, ball + inner * 0.13 * Lf, 0.075 * Lf, 0.08 * Lf), 0.02 * L)
+        d = _smin(d, _rcone(P, heel + f * 0.12 * Lf, ball + side_v * 0.12 * Lf, 0.075 * Lf, 0.07 * Lf), 0.02 * L)
+        for r, ln, off in ((0.06, 0.24, 0.15), (0.047, 0.23, 0.06), (0.043, 0.2, -0.015), (0.04, 0.17, -0.085), (0.037, 0.14, -0.15)):
             b0 = ball + inner * off * Lf + f * 0.02 * Lf - up * 0.02 * Lf
             tip = b0 + f * ln * Lf - up * 0.015 * Lf
             d = _smin(d, _rcone(P, b0, tip, r * Lf, r * 0.85 * Lf), 0.012 * L)

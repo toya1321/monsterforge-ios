@@ -1289,10 +1289,13 @@ def paint_region(model, inside, rgb, avoid_lab=None, keep_shading=0.35):
 
 
 def hair_fix(model, views, centre, radius, hair_srgb, skin_srgb, log=print):
-    """Patches on the head that are not hair-coloured although the drawing shows hair there (a pale, feather-like
-    lump the generator puts on the back of the head, light specks in the fringe) get the drawing's hair colour.
-    views: [(picture path, yaw k)] - back (2) and front (0). Ears (skin), the tiara, earrings (not hair in the
+    """Patches on the head that are not hair although the drawing shows hair there (a pale, feather-like lump
+    the generator puts on the back of the head, light specks in the fringe) become hair that matches the hair
+    around them: the colour comes from the model's own hair nearby, only the direction of the strands from
+    the drawing - so the patch cannot be told apart from the rest of the hair.
+    views: [(picture path, yaw k)] - back (2) and front (0). Ears, the tiara, earrings (not hair in the
     drawing) and the face are left alone."""
+    from scipy.spatial import cKDTree
     centre = np.asarray(centre, float)
     hair = _srgb2lab(np.clip(np.asarray(hair_srgb, float)[None], 0, 1))[0]
     skin = _srgb2lab(np.clip(np.asarray(skin_srgb, float)[None], 0, 1))[0]
@@ -1303,13 +1306,21 @@ def hair_fix(model, views, centre, radius, hair_srgb, skin_srgb, log=print):
             _, R = _yaw(Psamp, k)
             pl = _make_plan(Psamp, Csamp, path, R, 1.0)
             if pl["iou"] >= 0.78:
+                g = _gray(pl["rgb"])
+                pl["detail"] = ndimage.gaussian_filter(g, 0.8) - ndimage.gaussian_filter(g, 3)   # strands of the drawing, no colour
                 plans.append((k, pl))
         except Exception:
             pass
     if not plans:
         return 0
+    Ls = _srgb2lab(np.clip(Csamp, 0, 1))
+    is_hair_s = (np.linalg.norm(Ls[:, 1:] - hair[1:], axis=1) < 22) & (np.abs(Ls[:, 0] - hair[0]) < 32)
+    dS = Psamp - centre
+    head_s = (np.linalg.norm(dS * [1, 0.8, 1], axis=1) < 1.6 * radius) & (dS[:, 1] > -1.6 * radius)
     changed = 0
     back_pts = []
+    # ---- pass 1: where the drawing says "hair" but the model has something else
+    jobs = []
     for s in {(_image_of(model, p)) for p in model.prims} - {None}:
         prims = [p for p in model.prims if _image_of(model, p) == s and p.uv is not None
                  and (model.materials[p.material].get("name") or "") != "mf_face"]
@@ -1317,7 +1328,8 @@ def hair_fix(model, views, centre, radius, hair_srgb, skin_srgb, log=print):
             continue
         T = np.asarray(Image.open(io.BytesIO(model.image_bytes[s])).convert("RGB")).astype(np.float32) / 255
         th, tw = T.shape[:2]
-        acc = np.zeros((th, tw, 3), np.float32); wsum = np.zeros((th, tw), np.float32)
+        found = []          # (ty, tx, X, strand detail)
+        rest = []           # other head texels: (ty, tx, X, colour-allowed mask)
         for p in prims:
             t = _texels(p, tw, th)
             if t is None:
@@ -1325,38 +1337,49 @@ def hair_fix(model, views, centre, radius, hair_srgb, skin_srgb, log=print):
             ty, tx, tri, bary = t
             F = p.idx.reshape(-1, 3)
             X = np.einsum("nk,nkj->nj", bary, p.pos[F[tri]])
-            fn = np.cross(p.pos[F[tri, 1]] - p.pos[F[tri, 0]], p.pos[F[tri, 2]] - p.pos[F[tri, 0]])
-            fn /= np.linalg.norm(fn, axis=1, keepdims=True) + 1e-12
             d = X - centre
             # the head and, behind it, the hair down the back of the neck
-            head = ((np.linalg.norm(d * [1, 0.8, 1], axis=1) < 1.35 * radius) & (d[:, 1] > -0.9 * radius)) | \
+            # (the back of the head reaches further out: long hair stands off it)
+            rlim = np.where(d[:, 2] < 0, 1.6, 1.35) * radius
+            head = ((np.linalg.norm(d * [1, 0.8, 1], axis=1) < rlim) & (d[:, 1] > -0.9 * radius)) | \
                 ((d[:, 1] > -1.5 * radius) & (d[:, 1] <= -0.9 * radius) & (np.abs(d[:, 0]) < 0.9 * radius) & (d[:, 2] < -0.2 * radius))
+            # long hair hanging down the back (only where the back drawing shows hair: the wings and the dress
+            # beside it are not hair there)
+            longhair = ~head & (d[:, 1] > -4.5 * radius) & (np.abs(d[:, 0]) < 1.0 * radius) & (d[:, 2] < -0.3 * radius)
+            head = head | longhair
             if not head.any():
                 continue
             hi = np.where(head)[0]
+            lh = longhair[hi]
             col = T[ty[hi], tx[hi]]; lab = _srgb2lab(col)
             ab_h = np.linalg.norm(lab[:, 1:] - hair[1:], axis=1)
             not_hair = (ab_h > 22) | (np.abs(lab[:, 0] - hair[0]) > 32)
             chroma = np.hypot(lab[:, 1], lab[:, 2])
-            # bare skin (ears, forehead, the face) keeps its colour; so do coloured things that are not hair
-            # (the tiara, earrings): only whitish / greyish patches and off-shade hair are repainted
-            # (the drawing has the last word below: a texel is repainted only where the drawing shows hair)
             is_skin = (np.linalg.norm(lab[:, 1:] - skin[1:], axis=1) < 8) & (chroma > 10) & (np.abs(lab[:, 0] - skin[0]) < 15)
-            # (from behind, a pale patch can be as light as skin: there the drawing alone decides - ears are skin
-            #  in the drawing too)
+            hue = np.degrees(np.arctan2(lab[:, 2], lab[:, 1]))
+            gold = (chroma > 30) & (hue > 55) & (hue < 110)
             cand = not_hair & ((chroma < 32) | (ab_h < 22))
-            if not cand.any():
-                continue
-            ci = hi[cand]
+            took = np.zeros(len(hi), bool)
             for k, pl in plans:
-                Xi = X[ci]
+                ci = np.where(cand & ~took)[0]
+                if not len(ci):
+                    break
+                Xi = X[hi[ci]]
+                if k == 0 and lh[ci].any():
+                    ci = ci[~lh[ci]]
+                    if not len(ci):
+                        continue
+                    Xi = X[hi[ci]]
                 if k == 0:     # from the front only the hair above the eyes (the face is the face decal's job)
-                    okf = (Xi[:, 1] > centre[1] - 0.1 * radius) & ~is_skin[cand]
+                    # (well above the face: where the eyes are depends on the joints, which may only be guessed,
+                    #  and an eye painted over as hair would also keep the drawn face off it)
+                    okf = (Xi[:, 1] > centre[1] + 0.2 * radius) & ~is_skin[ci]
                 else:
                     okf = (Xi[:, 2] < centre[2])              # back half of the head
-                # (the lump is bumpy: judge facing by the direction from the head's centre, not by each little face)
-                rad = Xi - centre; rad /= np.linalg.norm(rad, axis=1, keepdims=True) + 1e-9
-                nrm = rad @ pl["R"].T
+                rad = Xi - centre
+                rad[lh[ci], 1] = 0.0                       # hair down the back faces backwards, not down
+                rad /= np.linalg.norm(rad, axis=1, keepdims=True) + 1e-9
+                nrm = rad @ pl["R"].T        # (the lump is bumpy: facing judged from the head's centre)
                 px, py, vis, seam = _lookup(pl, Xi, eps=0.03)
                 use = okf & vis & (nrm[:, 2] > 0.3)
                 if not use.any():
@@ -1364,31 +1387,84 @@ def hair_fix(model, views, centre, radius, hair_srgb, skin_srgb, log=print):
                 rgb = pl["rgb"]
                 jj = np.clip(np.round(py[use]).astype(int), 0, rgb.shape[0] - 1)
                 ii = np.clip(np.round(px[use]).astype(int), 0, rgb.shape[1] - 1)
-                # a little blur: the drawing's hair colour, not its single strands
-                pc = np.stack([ndimage.uniform_filter(rgb[..., c_], 5)[jj, ii] for c_ in range(3)], 1) if False else rgb[jj, ii]
-                pl_lab = _srgb2lab(np.clip(pc, 0, 1))
+                pl_lab = _srgb2lab(np.clip(rgb[jj, ii], 0, 1))
                 pic_hair = (np.linalg.norm(pl_lab[:, 1:] - hair[1:], axis=1) < 24) & (np.abs(pl_lab[:, 0] - hair[0]) < 35)
                 sel = np.where(use)[0][pic_hair]
                 if not len(sel):
                     continue
-                w = np.clip(nrm[sel, 2], 0.3, 1)
-                gi = ci[sel]
+                gi = hi[ci[sel]]
+                found.append((ty[gi], tx[gi], X[gi], pl["detail"][jj[pic_hair], ii[pic_hair]]))
+                took[ci[sel]] = True
                 if k == 2:
-                    back_pts.append(Xi[sel])
-                np.add.at(acc, (ty[gi], tx[gi]), pc[pic_hair] * w[:, None]); np.add.at(wsum, (ty[gi], tx[gi]), w)
+                    back_pts.append(X[gi])
+            r_ = ~took & ~is_skin & ~gold & ~lh          # (down the back only what the drawing confirmed)
+            rest.append((ty[hi[r_]], tx[hi[r_]], X[hi[r_]], not_hair[r_] & (chroma[r_] < 32) & (lab[r_, 0] > 50)))
+        jobs.append((s, T, found, rest))
+    allfound = [f[2] for _, _, fl, _ in jobs for f in fl]
+    if not allfound:
+        return 0
+    FP = np.concatenate(allfound)
+    ftree = cKDTree(FP)
+    # the model's own hair, away from the patches (their in-between lines are not reliable hair)
+    dpatch, _ = ftree.query(Psamp)
+    hs_idx = np.where(is_hair_s & head_s & (dpatch > 0.08 * radius))[0]
+    if len(hs_idx) < 100:
+        return 0
+    htree = cKDTree(Psamp[hs_idx])
+
+    def local_hair(X):
+        """the model's own hair colour around these points (sRGB)"""
+        _, nn = htree.query(X, k=min(256, len(hs_idx)))
+        return np.median(Csamp[hs_idx][nn], axis=1)
+
+    # ---- pass 2: paint the patches, and everything inside them (lines between the lump's cells, pale
+    #      bits tucked behind a lock), in the hair colour around them with the drawing's strands
+    for s, T, found, rest in jobs:
+        th, tw = T.shape[:2]
+        acc = np.zeros((th, tw, 3), np.float32); wsum = np.zeros((th, tw), np.float32)
+        for ty_, tx_, X_, det in found:
+            c_ = np.clip(local_hair(X_) * (1 + 0.6 * det)[:, None], 0, 1)
+            np.add.at(acc, (ty_, tx_), c_); np.add.at(wsum, (ty_, tx_), 1.0)
+        for ty_, tx_, X_, pale in rest:
+            if not len(X_):
+                continue
+            dd, _ = ftree.query(X_)
+            inside = (dd < 0.1 * radius) | (pale & (dd < 0.25 * radius))
+            if inside.any():
+                c_ = local_hair(X_[inside])
+                np.add.at(acc, (ty_[inside], tx_[inside]), c_); np.add.at(wsum, (ty_[inside], tx_[inside]), 1.0)
         m = wsum > 0
         if m.sum() < 20:
             continue
-        new = acc[m] / wsum[m][:, None]
-        # keep a hint of the model's own shading so the patch is not flat
-        Lm = _gray(T[m]); Ln = _gray(new)
-        new = np.clip(new * np.clip((0.75 + 0.25 * Lm / np.maximum(Ln, 1e-3))[:, None], 0.85, 1.15), 0, 1)
-        T2 = T.copy(); T2[m] = new
+        T2 = T.copy(); T2[m] = acc[m] / wsum[m][:, None]
+        # texels just outside the UV islands are still read when the texture is filtered: give them the new
+        # colour too, or the old pale colour shows as thin lines along the islands' edges
+        try:
+            cov = np.zeros((th, tw), bool)
+            for p_ in model.prims:
+                if _image_of(model, p_) == s and p_.uv is not None:
+                    t_ = _texels(p_, tw, th)
+                    if t_ is not None:
+                        cov[t_[0], t_[1]] = True
+            # (only what the patch's own islands would bleed: gutters next to it that no other texel fills)
+            ring_ = ndimage.binary_dilation(m, iterations=4) & ~cov
+            if ring_.any():
+                _, ind = ndimage.distance_transform_edt(~m, return_indices=True)
+                T2[ring_] = T2[ind[0][ring_], ind[1][ring_]]
+        except Exception:
+            pass
+        # pale specks left in and around the patch (slivers too thin to own a texel): the hair around them
+        zone = ndimage.binary_dilation(m, iterations=3)
+        med = np.stack([ndimage.median_filter(T2[..., c_], 7) for c_ in range(3)], -1)
+        spots = zone & (_gray(T2) - _gray(med) > 0.1)
+        spots = ndimage.binary_dilation(spots, iterations=1) & zone
+        T2[spots] = med[spots]
         # soften the border of each patch into the hair around it
-        mm = ndimage.binary_dilation(m, iterations=2) & ~m
+        mm = ndimage.binary_dilation(m, iterations=3) & ~m
+        inner_ = m & ~ndimage.binary_erosion(m, iterations=2)
         if mm.any():
-            bl = np.stack([ndimage.uniform_filter(T2[..., c_], 3) for c_ in range(3)], -1)
-            T2[mm] = bl[mm]
+            bl = np.stack([ndimage.uniform_filter(T2[..., c_], 5) for c_ in range(3)], -1)
+            T2[mm] = 0.5 * T2[mm] + 0.5 * bl[mm]; T2[inner_] = 0.5 * T2[inner_] + 0.5 * bl[inner_]
         b = io.BytesIO(); Image.fromarray((np.clip(T2, 0, 1) * 255 + 0.5).astype(np.uint8)).save(b, "PNG")
         model.image_bytes[s] = b.getvalue(); model.images[s]["mimeType"] = "image/png"
         changed += int(m.sum())
@@ -1399,5 +1475,5 @@ def hair_fix(model, views, centre, radius, hair_srgb, skin_srgb, log=print):
             cen = np.median(B, 0)
             model._hair_lump = (cen.tolist(), float(np.clip(np.percentile(np.linalg.norm(B - cen, axis=1), 80), 0.3 * radius, 0.9 * radius)))
     if changed:
-        log(f"頭の髪で、絵では髪なのに違う色になっていた所を髪の色にしました({changed} 画素)")
+        log(f"頭の髪で、絵では髪なのに違う色になっていた所を周りの髪に合わせて直しました({changed} 画素)")
     return changed

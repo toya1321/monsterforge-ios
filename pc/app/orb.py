@@ -61,6 +61,7 @@ def replace_orbs(model, markers, samples, log=print, pic_path=None, skin=None):
         if cov < 0.7 or np.linalg.norm(c - h) > r + 0.08 * H or any(np.linalg.norm(c - c2) < r for c2, _ in done):
             continue
         done.append((c, r))
+        model._held = getattr(model, "_held", set()) | {"hand_" + side}
         # round it off in place: the ball's own surface (on the sphere, facing out) is pulled onto the sphere.
         # Nothing is cut out - fingers wrapped round it and its painted colours stay as generated.
         moved = 0

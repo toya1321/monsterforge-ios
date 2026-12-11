@@ -192,7 +192,7 @@ def with_face(pid, mesh, m, s, markers):
             status(pid, log=f"(肌の掃除はスキップ: {ex})")
         lump = getattr(mesh, "_hair_lump", None)
         if lump:       # the bumpy lump the generator puts on the back of the head: smoothed into the hair
-            process.smooth_region(mesh, np.array(lump[0]), lump[1], 30)
+            process.smooth_region(mesh, np.array(lump[0]), 1.2 * lump[1], 80)
             status(pid, log="後頭部のでこぼこをなめらかにしました")
         if s.get("look", "toon") == "toon":      # a clean, round face surface for toon shading
             process.smooth_region(mesh, nk + (ht - nk) * 0.55, 0.45 * np.linalg.norm(ht - nk), 12)
@@ -350,6 +350,16 @@ def with_legs(pid, mesh, m, s, markers):
                              pic_path=pics(pid).get("front"), skin=s.get("skin"))
         except Exception as ex:
             status(pid, log=f"玉の置き換えはスキップ: {ex}")
+    # open hands whose fingers the generator melted together: rebuilt along the drawing's finger points
+    if s.get("kind") == "humanoid" and s.get("newhands", True) and "front" in pics(pid) and s.get("yaw") == s.get("yaw_auto"):
+        try:
+            from . import hands
+            sf = (m.get("gen") or {}).get("side_facing", "right")
+            fp = parts.read_pictures({"front": pics(pid)["front"]}, ROOT, sf, os.path.join(pdir(pid), "poses.json"), log=lambda t: None)
+            hands.rebuild_hands(mesh, fp, pics(pid)["front"], markers, s.get("skin") or [1.0, 0.85, 0.75],
+                                log=lambda t: status(pid, log=t), held=getattr(mesh, "_held", set()))
+        except Exception as ex:
+            status(pid, log=f"(手の作り直しはスキップ: {ex})")
     return mesh
 
 
