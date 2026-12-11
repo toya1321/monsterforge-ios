@@ -94,3 +94,6 @@
   クレジット表記不要）の手の部分だけを取り出したものです。絵の指のポーズに合わせて曲げて使います。
 - `app/assets/foot_template.npz` `lowerbody_template.npz` `face_template.npz` … 足・下半身・顔の形のテンプレート（同じ VRoid サンプルモデル）。
   手・足とも、モデルの塗り（指の線・爪）は肌の色に合わせて塗り直して使います。
+- `app/assets/face_profile.npz` … 顔の立体の基準。アニメ調3Dモデル5体（VRoid AvatarSample A/B/C、
+  pixiv の VRM 1.0 サンプル、ドワンゴのアリシア・ソリッド）の顔の凹凸を同じ単位で測り、その中央値を取った数値の表です
+  （各モデルのメッシュそのものは含みません）。

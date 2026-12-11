@@ -281,35 +281,44 @@ def smooth_region(m, centre, radius, iters=15, shrink=False, regions=None):
 
 
 def face_shape(m, marks, head_r, nose_x=None, log=print):
-    """The lower face given the side profile of an anime 3-D game character: from the eyes a gentle bridge, a
-    small nose whose tip clearly stands out, the area under the nose set back, the lips a little forward, and a
-    small chin that comes forward to a point, the jaw narrowing to it in a V. The profile is laid out between
-    the drawn eyes and the chin and measured from the eyes' own surface, so it is the same face shape whatever
-    the generator made there. Eyes and everything above them keep the generated shape."""
+    """The face (from just above the eyes to the chin) given the shape of anime 3-D characters: the median face
+    of five game/VRM models (VRoid samples A/B/C and the VRM 1.0 sample by pixiv, Alicia Solid by Dwango),
+    measured in the same units on each - across in eye distances, down from the eyes to the chin, depth in
+    eye-to-chin spans from the front of the eyes. Laid over this character's drawn eyes and chin, so the eyes
+    sit in the face (no bulge in front of the nose bridge), the nose stands out, the mouth and chin fall back."""
+    import os
+    from scipy import ndimage
+    from scipy.interpolate import RegularGridInterpolator
+    d = np.load(os.path.join(os.path.dirname(__file__), "assets", "face_profile.npz"))
+    U, T, D = d["U"], d["T"], d["D"].copy()
+    have = ~np.isnan(D)
+    idx = ndimage.distance_transform_edt(~have, return_distances=False, return_indices=True)
+    Df = D[tuple(idx)]
+    f_ = RegularGridInterpolator((T, U), Df, bounds_error=False, fill_value=None)
     eL, eR = np.asarray(marks["eye_L"], float), np.asarray(marks["eye_R"], float)
     eye = 0.5 * (eL + eR); chin_y = float(marks["chin_y"])
     span = eye[1] - chin_y
-    if not (0.35 * head_r < span < 1.6 * head_r):
-        return False
     r = head_r
-    cx = eye[0] if nose_x is None or abs(nose_x - eye[0]) > 0.15 * r else nose_x
-    z_eye = 0.5 * (eL[2] + eR[2])                       # the face's surface at the eyes
+    if not (0.35 * r < span < 1.6 * r):
+        return False
+    edx = abs(eL[0] - eR[0]) * 0.5
+    edx = float(np.clip(edx, 0.15 * span, 0.4 * span))
+    cx = eye[0] if nose_x is None or abs(nose_x - eye[0]) > 0.15 * r else 0.5 * (eye[0] + nose_x)
     P = np.concatenate([p.pos for p in m.prims])
-    t = (eye[1] - P[:, 1]) / span                         # 0 at the eyes, 1 at the chin
-    x = (P[:, 0] - cx) / r
-    # centre line, in head radii in front of the eyes' surface (no nose here)
-    tt = np.array([0.0, 0.2, 0.45, 0.55, 0.7, 0.85, 1.0, 1.12, 1.25])
-    zb = np.array([0.04, 0.05, 0.07, 0.06, 0.09, 0.065, 0.095, 0.01, -0.12])
-    base = np.interp(t, tt, zb)
-    # the nose: a ridge from between the eyes to its tip, then a quick drop under it
-    nose = np.where(t < 0.45, 0.14 * np.clip(t / 0.45, 0, 1) ** 1.6, 0.14 * np.clip(1 - (t - 0.45) / 0.1, 0, 1))
-    nw = 0.05 + 0.03 * np.clip(t / 0.45, 0, 1)            # narrow, a little wider at the tip
-    centre = base + nose * np.exp(-0.5 * (x / nw) ** 2)
-    # the face turns back toward the sides; more and more so toward a small V chin
-    curv = np.interp(t, [0.0, 0.3, 0.7, 1.0, 1.25], [0.7, 0.75, 1.1, 1.9, 1.9])
-    target = z_eye + (centre - curv * x * x) * r
-    # where it applies: the front of the lower face (not hair in front of it, not the neck behind)
-    region = (t > 0.05) & (t < 1.3) & (np.abs(x) < 0.6) & (P[:, 2] > z_eye - 0.5 * r)
+    # the eye points found on the decal can lie anywhere in the eye's depth: the face's front surface at the
+    # eyes is what counts (the front-most surface around each eye)
+    zs = []
+    for e_ in (eL, eR):
+        near_ = P[(np.abs(P[:, 0] - e_[0]) < 0.25 * edx) & (np.abs(P[:, 1] - e_[1]) < 0.12 * span)]
+        if len(near_) > 5:
+            zs.append(np.percentile(near_[:, 2], 95))
+    z_eye = float(np.median(zs)) if zs else 0.5 * (eL[2] + eR[2])
+    d_eye = float(f_([[0.0, 1.0]])[0])                    # the map's depth at the eyes' front
+    u = (P[:, 0] - cx) / edx; t = (eye[1] - P[:, 1]) / span
+    target = z_eye + (f_(np.stack([np.clip(t, T[0], T[-1]), np.clip(u, U[0], U[-1])], 1)) - d_eye) * span
+    covered = have[np.clip(np.round((np.clip(t, T[0], T[-1]) - T[0]) / (T[1] - T[0])).astype(int), 0, len(T) - 1),
+                   np.clip(np.round((np.clip(u, U[0], U[-1]) - U[0]) / (U[1] - U[0])).astype(int), 0, len(U) - 1)]
+    region = (t > -0.35) & (t < 1.08) & (np.abs(u) < 2.4) & (P[:, 2] > z_eye - 0.5 * r)
     if region.sum() < 50:
         return False
     key = np.round((P[:, :2] - P[region, :2].min(0)) / (0.02 * r)).astype(int)
@@ -318,17 +327,18 @@ def face_shape(m, marks, head_r, nose_x=None, log=print):
     ks = key[order]; firsts = np.r_[True, np.any(ks[1:] != ks[:-1], axis=1)]
     grp = np.cumsum(firsts) - 1; top_z = np.full(len(P), -1e9)
     top_z[order] = P[order[firsts], 2][grp]
-    surf = region & (P[:, 2] > top_z - 0.08 * r)
-    # (a lock of hair hanging well in front of the face is not the face)
-    surf &= P[:, 2] < target + 0.25 * r
-    wx = np.clip((0.6 - np.abs(x)) / 0.25, 0, 1)
-    wt = np.clip((t - 0.05) / 0.15, 0, 1) * np.clip((1.3 - t) / 0.12, 0, 1)
-    w = np.where(surf, wx * wt, 0.0); w = w * w * (3 - 2 * w)
-    dz = np.clip(target - P[:, 2], -0.2 * r, 0.2 * r) * w
+    surf = region & (P[:, 2] > top_z - 0.08 * r) & covered
+    surf &= P[:, 2] < target + 0.15 * span             # (hair hanging well in front of the face is not the face)
+    wu = np.clip((2.4 - np.abs(u)) / 0.8, 0, 1)
+    wt = np.clip((t + 0.35) / 0.25, 0, 1) * np.clip((1.08 - t) / 0.12, 0, 1)
+    w = np.where(surf, wu * wt, 0.0); w = w * w * (3 - 2 * w)
+    dz = np.clip(target - P[:, 2], -0.35 * span, 0.35 * span) * w
     k = 0
     for p in m.prims:
         n = len(p.pos); p.pos = p.pos.copy(); p.pos[:, 2] += dz[k:k + n]; k += n
     recompute_normals(m)
-    smooth_region(m, np.array([cx, eye[1] - 0.6 * span, z_eye]), 0.5 * span, 4)
-    log(f"顔の横顔をアニメ調3Dゲームキャラの形にしました(鼻先・口元・小さなあご、最大 {np.abs(dz).max() * 100:.1f}cm)")
+    import os as _os
+    if _os.environ.get("MF_DEBUG"):
+        log(f"DBG face eyeL={np.round(eL,3)} eyeR={np.round(eR,3)} chin={chin_y:.3f} span={span:.3f} edx={edx:.3f}")
+    log(f"顔の立体をアニメ調3Dモデル5体の平均の形に合わせました(最大 {np.abs(dz).max() * 100:.1f}cm)")
     return True
