@@ -1594,6 +1594,11 @@ def ear_fix(model, views, centre, radius, skin_srgb, hair_srgb, log=print):
                 continue
             ds_, _ = stree.query(X[ni])
             on_ear = (ds_ < 0.07 * radius) & (np.abs(X[ni, 0] - centre[0]) > 0.8 * radius)
+            # at the ear's root the strokes sit a little further in: there only pinkish-pale ones (not the
+            # darker hair lying over the root)
+            lab_n = lab[not_skin]
+            pale_ = lab_n[:, 0] > hair[0] + 12
+            on_ear |= (ds_ < 0.12 * radius) & (np.abs(X[ni, 0] - centre[0]) > 0.65 * radius) & pale_
             ri = ni[on_ear]
             if len(ri):
                 np.add.at(acc, (ty[ri], tx[ri]), np.tile(np.asarray(skin_srgb, float) * 0.95, (len(ri), 1)))

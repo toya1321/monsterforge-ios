@@ -185,6 +185,11 @@ def _rebuild_one(model, name, mode, X2, orb, markers, H, skin_srgb, log):
             ring.append(p.pos[rv])
             backup.append((p, p.idx.copy()))
             p.idx = Fp[~past].reshape(-1).astype(np.uint32); removed += int(past.sum())
+    # small loose pieces of the old hand left floating near it (cut off from everything else) go too
+    try:
+        removed += _drop_loose_bits(model, hm, 1.6 * hl)
+    except Exception:
+        pass
     ring = np.concatenate(ring) if ring else np.zeros((0, 3))
     if sleeve_end is not None:
         wc = sleeve_end[1]
@@ -352,24 +357,90 @@ def _place_template(model, name, mode, X2, orb, wc, adir, hl, own, skin_srgb):
         Rb, newhead, _ = pose_fingers(target_dirs=dirs)
     elif mode == "hold":
         c, rad = orb
+        # each finger curls round the ball as far as it can without any of its skin going into the ball
+        # (checked on the finger's own surface, not its bone line)
+        Vp0 = place(V0)
+        # first the palm clear of the ball (moved out along the ball's radius), then the fingers curl to it
+        Rb0, nh0, _ = pose_fingers(curls=[0.0] * 5)
+        pv = np.ones(len(W), bool)            # (the open hand, fingers included, starts clear of the ball)
+        Vt0 = templates.skin_pose(Vp0[pv], W[pv], heads, nh0, Rb0)
+        dd0 = np.linalg.norm(Vt0 - c, axis=1)
+        pre = np.zeros(3)
+        if (dd0 < rad * 1.01).any():
+            out = Vt0.mean(0) - c; out /= np.linalg.norm(out) + 1e-12
+            pre = out * float((rad * 1.01 - dd0).max())
+        Vp0 = Vp0 + pre
+        heads = heads + pre; tails = tails + pre
         curls = []
         for f in range(5):
-            pick = 1.1 if f > 0 else 0.6
-            for th in np.arange(0.0, 1.15, 0.05):
-                cc = [0.0] * 5; cc[f] = th * (1.0 if f > 0 else 0.6)
-                _, nh, tips = pose_fingers(curls=cc)
-                ch = CHAINS[f]
-                pts = np.array([nh[ch[1]], nh[ch[2]], tips[f]])
-                if (np.linalg.norm(pts - c, axis=1) < rad + 0.05 * hl).any():
-                    pick = cc[f]; break
+            fv = W[:, list(CHAINS[f])].sum(1) > 0.5
+            # (try curling both ways: whichever brings the fingertip toward the ball is the palm side)
+            pick = 0.0; best_d = None
+            for sgn_ in ((1.0,) if f == 0 else (1.0, -1.0)):
+                last = 0.0; dmin = None
+                for th in np.arange(0.0, 1.21, 0.04):
+                    cc = [0.0] * 5; cc[f] = sgn_ * th * (1.0 if f > 0 else 0.6)
+                    Rb_, nh_, _ = pose_fingers(curls=cc)
+                    Vt = templates.skin_pose(Vp0[fv], W[fv], heads, nh_, Rb_)
+                    dv = np.linalg.norm(Vt - c, axis=1)
+                    if (dv < rad * 0.985).any():
+                        break
+                    last = cc[f]; dmin = dv.min()
+                if dmin is not None and (best_d is None or dmin < best_d) and abs(last) > 0:
+                    best_d = dmin; pick = last
+                if abs(pick) > 0.05 and sgn_ > 0 and best_d is not None and best_d < rad * 1.03:
+                    break
             curls.append(pick)
         Rb, newhead, _ = pose_fingers(curls=curls)
+        # the whole hand clear of the ball: if the palm still dips in, it moves out along the ball's radius
+        Vt = templates.skin_pose(Vp0, W, heads, newhead, Rb)
+        dd = np.linalg.norm(Vt - c, axis=1)
+        if (dd < rad * 1.01).any():
+            push = float((rad * 1.01 - dd).max())
+            out = (Vt.mean(0) - c); out /= np.linalg.norm(out) + 1e-12
+            hold_shift = out * push
+        else:
+            hold_shift = np.zeros(3)
     else:
         Rb, newhead, _ = pose_fingers(curls=[0.15, 0.2, 0.25, 0.3, 0.35])     # relaxed, a little curled
-    Vn = templates.skin_pose(place(V0), W, heads, newhead, Rb)
+    if mode == "hold":
+        Vn = templates.skin_pose(Vp0, W, heads, newhead, Rb) + hold_shift
+    else:
+        Vn = templates.skin_pose(place(V0), W, heads, newhead, Rb)
     fn = np.cross(Vn[F0[:, 1]] - Vn[F0[:, 0]], Vn[F0[:, 2]] - Vn[F0[:, 0]])
     if (np.einsum("ij,ij->i", fn, Vn[F0].mean(1) - Vn.mean(0)) > 0).mean() < 0.5:
         F0 = F0[:, ::-1]
     mi = templates.material(model, "tmpl_hand", T, skin_srgb)
     templates.add_prim(model, Vn, F0, UV, mi)
     return True
+
+
+def _drop_loose_bits(model, centre, radius, max_faces=400):
+    """faces near the hand that form small islands of their own (not joined to the body) are removed"""
+    from scipy import sparse
+    from scipy.sparse.csgraph import connected_components
+    n_rm = 0
+    for p in model.prims:
+        if p.material is not None and (model.materials[p.material].get("name") or "") in ("orb", "tmpl_hand", "tmpl_lower", "mf_face"):
+            continue
+        F = p.idx.reshape(-1, 3)
+        if len(F) == 0:
+            continue
+        ext = (p.pos.max(0) - p.pos.min(0)).max()
+        _, wid = np.unique(np.round(p.pos / (ext * 1e-5)).astype(np.int64), axis=0, return_inverse=True)
+        Fw = wid.reshape(-1)[F]
+        nv = Fw.max() + 1
+        e = np.concatenate([Fw[:, [0, 1]], Fw[:, [1, 2]], Fw[:, [2, 0]]])
+        A = sparse.coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(nv, nv))
+        ncomp, lab = connected_components(A, directed=False)
+        fl = lab[Fw[:, 0]]
+        size = np.bincount(fl, minlength=ncomp)
+        c = p.pos[F].mean(1)
+        near = np.linalg.norm(c - centre, axis=1) < radius
+        # an island counts only if it lies entirely near the hand
+        far_cnt = np.bincount(fl[~near], minlength=ncomp)
+        small = (size <= max_faces) & (far_cnt == 0)
+        kill = small[fl] & near
+        if kill.any():
+            p.idx = F[~kill].reshape(-1).astype(np.uint32); n_rm += int(kill.sum())
+    return n_rm
