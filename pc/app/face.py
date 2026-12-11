@@ -1,0 +1,186 @@
+"""A clean anime face: the face surface of an anime 3-D model (VRM 1.0 sample by pixiv, VRM Public License 1.0)
+put in place of the generated face's front, fitted to the drawn eyes and chin. The generated face is lumpy and
+blotchy; this one is smooth like a game character's. The drawing's eyes, brows and mouth are then painted on it
+by the face decal, on plain skin."""
+import io
+import os
+import numpy as np
+from PIL import Image
+
+from . import glb, texproj
+
+_T = None
+
+
+def _template():
+    global _T
+    if _T is None:
+        d = np.load(os.path.join(os.path.dirname(__file__), "assets", "face_mesh.npz"))
+        _T = {k: d[k] for k in d.files}
+    return _T
+
+
+def face_points(pose, front_path, model):
+    """eye centres and chin of the drawing, placed on the model's front (x, y) - or None"""
+    if not pose or len(pose["kp"]) < 91:
+        return None
+    kp, sc = np.asarray(pose["kp"], float), np.asarray(pose["sc"], float)
+    f = 23
+    eR, eL, chin = list(range(f + 36, f + 42)), list(range(f + 42, f + 48)), f + 8
+    if sc[eR].mean() < 0.45 or sc[eL].mean() < 0.45 or sc[chin] < 0.35:
+        return None
+    _, mask = texproj.picture(front_path, max(pose["shape"][:2]))
+    Q, _ = texproj._yaw(model.all_pos, 0)
+    lo, cs, iou = texproj.fit(Q, mask)
+    if iou < 0.6:
+        return None
+    to = lambda p: np.array([lo[0] + p[0] * cs, lo[1] - p[1] * cs])
+    return {"eye_L": to(kp[eL].mean(0)), "eye_R": to(kp[eR].mean(0)), "chin": to(kp[chin])}
+
+
+def put_face(model, pts, head_c, head_r, skin_srgb, log=print):
+    T = _template()
+    V0 = T["V"].astype(float); F0 = T["F"].astype(int); te = T["eyes"].astype(float)
+    # only the face itself: up to just above the brows (the forehead above lies under the fringe)
+    keepf = (V0[F0][:, :, 1] < 0.42).all(1) & ~((V0[F0][:, :, 1] > 0.05) & (np.abs(V0[F0][:, :, 0]) > 0.95)).any(1)
+    F0 = F0[keepf]; u = np.unique(F0); re = -np.ones(len(V0), int); re[u] = np.arange(len(u)); V0 = V0[u]; F0 = re[F0]
+    # its rim tucks back into the head (no edge standing out of the hair or the cheeks)
+    e = np.sort(np.concatenate([F0[:, [0, 1]], F0[:, [1, 2]], F0[:, [2, 0]]]), 1)
+    ue, cnt = np.unique(e, axis=0, return_counts=True)
+    bnd = np.unique(ue[cnt == 1])
+    if len(bnd):
+        from scipy.spatial import cKDTree as _KD
+        db, _ = _KD(V0[bnd][:, :2]).query(V0[:, :2])
+        tuck = np.clip(1 - db / 0.15, 0, 1) ** 2
+        V0 = V0.copy(); V0[:, 2] -= 0.0 * tuck
+    eL, eR, ch = pts["eye_L"], pts["eye_R"], pts["chin"]
+    ey = 0.5 * (eL[1] + eR[1])
+    span = ey - ch[1]
+    r = head_r
+    if not (0.35 * r < span < 1.6 * r):
+        return False
+    P = model.all_pos
+    # the face's middle: halfway between the drawn eyes, unless that is clearly off the head's middle line
+    cx = 0.5 * (eL[0] + eR[0])
+    if abs(cx - head_c[0]) > 0.12 * r:
+        cx = head_c[0]
+    half = abs(eL[0] - eR[0]) * 0.5
+    sx = float(np.clip(half / (te[0, 0] * span), 0.85, 1.2))
+    # depth: the template's eye front at the generated face's surface between the eyes and the nose
+    band = (np.abs(P[:, 0] - cx) < 0.6 * half) & (P[:, 1] < ey + 0.05 * span) & (P[:, 1] > ey - 0.3 * span)
+    if band.sum() < 10:
+        return False
+    z_face = float(np.percentile(P[band, 2], 90))
+    zt_mid = float(np.max(V0[(np.abs(V0[:, 0]) < 0.3) & (V0[:, 1] < 0.05) & (V0[:, 1] > -0.3), 2]))
+    W = np.stack([cx + V0[:, 0] * span * sx, ey + V0[:, 1] * span, z_face + (V0[:, 2] - zt_mid) * span], 1)
+    # the template's front surface as a height map (x, y) -> z, to know what it hides
+    gx = np.linspace(W[:, 0].min(), W[:, 0].max(), 120); gy = np.linspace(W[:, 1].min(), W[:, 1].max(), 160)
+    H = np.full((len(gy), len(gx)), np.nan)
+    ix = np.clip(((W[:, 0] - gx[0]) / (gx[1] - gx[0])).round().astype(int), 0, len(gx) - 1)
+    iy = np.clip(((W[:, 1] - gy[0]) / (gy[1] - gy[0])).round().astype(int), 0, len(gy) - 1)
+    Hf = np.full(H.size, -1e9); np.maximum.at(Hf, iy * len(gx) + ix, W[:, 2]); H = Hf.reshape(H.shape)
+    from scipy import ndimage
+    cov = H > -1e8
+    cov = ndimage.binary_closing(cov, iterations=3)
+    Hc = np.where(H > -1e8, H, np.nan)
+    idx = ndimage.distance_transform_edt(np.isnan(Hc), return_distances=False, return_indices=True)
+    Hc = Hc[tuple(idx)]
+    inner = cov
+    # remove the generated face where it would show through or in front of the new one (skin only: hair in
+    # front of the face stays)
+    from scipy.spatial import cKDTree
+    Ps, _, Cs = texproj.sample_colours(model, 300000)
+    Ls = texproj._srgb2lab(np.clip(Cs, 0, 1)); sk = texproj._srgb2lab(np.clip(np.asarray(skin_srgb, float)[None], 0, 1))[0]
+    tree = cKDTree(Ps)
+    removed = 0
+    for p in model.prims:
+        Fp = p.idx.reshape(-1, 3)
+        if not len(Fp):
+            continue
+        c = p.pos[Fp].mean(1)
+        jx = np.clip(((c[:, 0] - gx[0]) / (gx[1] - gx[0])).round().astype(int), 0, len(gx) - 1)
+        jy = np.clip(((c[:, 1] - gy[0]) / (gy[1] - gy[0])).round().astype(int), 0, len(gy) - 1)
+        inside = inner[jy, jx] & (c[:, 0] >= gx[0]) & (c[:, 0] <= gx[-1]) & (c[:, 1] >= gy[0]) & (c[:, 1] <= gy[-1])
+        front = c[:, 2] > Hc[jy, jx] - 0.3 * span
+        cand = np.where(inside & front & (c[:, 2] > z_face - 1.0 * span))[0]
+        if not len(cand):
+            continue
+        _, nn = tree.query(c[cand])
+        lab = Ls[nn]
+        skinish = np.linalg.norm(lab[:, 1:] - sk[1:], axis=1) < 22
+        # (near the template's surface everything goes: the old face's features, its blotches)
+        close = (c[cand, 2] - Hc[jy[cand], jx[cand]]) < 0.12 * span
+        kill = np.zeros(len(Fp), bool); kill[cand[skinish | close & ~(lab[:, 0] < sk[0] - 45)]] = True
+        if kill.any():
+            p.idx = Fp[~kill].reshape(-1).astype(np.uint32); removed += int(kill.sum())
+    # the new face: skin coloured (a small texture so the face decal can work on it like on the rest)
+    img = Image.new("RGB", (4, 4), tuple(int(round(c * 255)) for c in np.clip(skin_srgb, 0, 1)))
+    b = io.BytesIO(); img.save(b, "PNG")
+    model.image_bytes.append(b.getvalue()); model.images.append({"mimeType": "image/png"})
+    tex = {"source": len(model.images) - 1}
+    if model.samplers:
+        tex["sampler"] = 0
+    model.textures.append(tex)
+    model.materials.append({"name": "tmpl_face", "pbrMetallicRoughness": {"baseColorTexture": {"index": len(model.textures) - 1},
+                                                                          "metallicFactor": 0.0, "roughnessFactor": 0.8}})
+    fn = np.cross(W[F0[:, 1]] - W[F0[:, 0]], W[F0[:, 2]] - W[F0[:, 0]])
+    N = np.zeros_like(W)
+    for k in range(3):
+        np.add.at(N, F0[:, k], fn)
+    N /= np.linalg.norm(N, axis=1, keepdims=True) + 1e-12
+    if (N[:, 2] > 0).mean() < 0.5:
+        F0 = F0[:, ::-1]; N = -N
+    pr = glb.Prim(); pr.pos = W.astype(np.float32); pr.nrm = N.astype(np.float32)
+    pr.uv = np.full((len(W), 2), 0.5, np.float32); pr.idx = F0.reshape(-1).astype(np.uint32)
+    pr.material = len(model.materials) - 1
+    model.prims.append(pr)
+    model._face_marks = {"eye_L": np.array([eL[0], eL[1], z_face]), "eye_R": np.array([eR[0], eR[1], z_face]), "chin_y": float(ch[1])}
+    log(f"顔をアニメ調3Dモデルの顔の形で作り直しました(元の顔 {removed} 面を置き換え)")
+    return True
+
+
+def clean_decal(model, skin_srgb, log=print, pose=None):
+    """On the painted face, the drawing's soft shading and the generator's blotches become plain skin; the
+    drawn lines and colours (eyes, brows, lashes, mouth, blush) stay."""
+    sk = texproj._srgb2lab(np.clip(np.asarray(skin_srgb, float)[None], 0, 1))[0]
+    n = 0
+    for mt in model.materials:
+        if mt.get("name") != "mf_face":
+            continue
+        t = (mt.get("pbrMetallicRoughness") or {}).get("baseColorTexture")
+        if not t:
+            continue
+        s = model.textures[t["index"]]["source"]
+        im = np.asarray(Image.open(io.BytesIO(model.image_bytes[s])).convert("RGB")).astype(np.float32) / 255
+        lab = texproj._srgb2lab(im.reshape(-1, 3)).reshape(im.shape)
+        d = np.linalg.norm(lab - sk, axis=-1)
+        a = np.clip((d - 10) / 10, 0, 1)                       # 0 = skin-ish, 1 = a drawn feature
+        crop = getattr(model, "_decal_crop", None)
+        if pose is not None and crop is not None and len(pose["kp"]) >= 91:
+            # only the eyes with their brows and lashes, the nose's tip and the mouth keep the drawing: the
+            # drawn outline of the jaw, hatching on the cheeks and hair shadows are not part of a 3-D face
+            x0, y0, x1, y1, W_, H_ = crop
+            kp = np.asarray(pose["kp"], float)[23:91] * (W_ / pose["shape"][1])
+            h, w = im.shape[:2]
+            px = (kp[:, 0] - x0) / (x1 - x0) * w; py = (kp[:, 1] - y0) / (y1 - y0) * h
+            yy, xx = np.mgrid[0:h, 0:w]
+            keep = np.zeros((h, w), bool)
+            eye_w = np.hypot(px[45] - px[36], py[45] - py[36]) / 2 + 1e-6
+            for ids, padx, pady, up in ((range(17, 22), 0.25, 0.25, 0.0), (range(22, 27), 0.25, 0.25, 0.0),
+                                        (range(36, 42), 0.35, 0.55, 0.15), (range(42, 48), 0.35, 0.55, 0.15),
+                                        (range(30, 36), 0.08, 0.06, 0.0), (range(48, 68), 0.18, 0.12, 0.0)):
+                ids = list(ids)
+                cx_, cy_ = px[ids].mean(), py[ids].mean() - up * eye_w
+                rx = (px[ids].max() - px[ids].min()) / 2 + padx * eye_w
+                ry = (py[ids].max() - py[ids].min()) / 2 + pady * eye_w
+                keep |= ((xx - cx_) / max(rx, 1)) ** 2 + ((yy - cy_) / max(ry, 1)) ** 2 < 1
+            from scipy import ndimage as _nd
+            keepf = _nd.gaussian_filter(keep.astype(np.float32), 2.0)
+            a = a * np.clip(keepf * 1.5, 0, 1)
+        a = a[..., None]
+        out = im * a + np.asarray(skin_srgb, float)[None, None] * (1 - a)
+        b = io.BytesIO(); Image.fromarray((np.clip(out, 0, 1) * 255 + 0.5).astype(np.uint8)).save(b, "PNG")
+        model.image_bytes[s] = b.getvalue(); model.images[s]["mimeType"] = "image/png"
+        n += 1
+    if n:
+        log("顔の肌のムラを消して、目・眉・口など描かれた所だけ残しました")

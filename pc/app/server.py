@@ -211,7 +211,7 @@ def with_face(pid, mesh, m, s, markers):
         if s.get("look", "toon") == "toon":      # a clean, round face surface for toon shading
             process.smooth_region(mesh, nk + (ht - nk) * 0.55, 0.45 * np.linalg.norm(ht - nk), 12)
         head_c, head_r = nk + (ht - nk) * 0.5, 0.68 * np.linalg.norm(ht - nk)
-        nuv = None
+        nuv = None; fuv = None; fp = {}
         try:      # where the drawing has its nose (from the pose reader's face points, cached)
             sf = (m.get("gen") or {}).get("side_facing", "right")
             fp = parts.read_pictures({"front": P["front"]}, ROOT, sf, os.path.join(pdir(pid), "poses.json"), log=lambda t: None)
@@ -219,9 +219,20 @@ def with_face(pid, mesh, m, s, markers):
             fuv = parts.face_uv(fp.get("front"))
         except Exception:
             nuv = None; fuv = None
+        new_face = False
+        if s.get("newface", True):
+            try:
+                from . import face as face_mod
+                fpts = face_mod.face_points(fp.get("front") if fuv is not None or nuv is not None else fp.get("front"), P["front"], mesh)
+                if fpts is not None:
+                    new_face = face_mod.put_face(mesh, fpts, head_c, head_r, s.get("skin") or [1, 0.85, 0.75],
+                                                 log=lambda t: status(pid, log=t))
+            except Exception as ex:
+                status(pid, log=f"(顔の作り直しはスキップ: {ex})")
         # the generated nose bump never sits exactly under the drawn nose: pressed flat, and a small nose
         # is raised again right under the drawing's nose once the face is placed
-        process.flatten_nose(mesh, head_c, head_r)
+        if not new_face:
+            process.flatten_nose(mesh, head_c, head_r)
         try:
             hp = os.path.join(pdir(pid), "front_x4.png")
             if not os.path.exists(hp) and os.path.exists(os.path.join(CFG["comfy_dir"], "ComfyUI", "models", *comfy.UPSCALER[:2])) and COMFY.alive():
@@ -243,7 +254,13 @@ def with_face(pid, mesh, m, s, markers):
             tip = getattr(mesh, "_nose_tip", None)
             shaped = False
             marks = getattr(mesh, "_face_marks", None)
-            if marks and s.get("faceshape", True):
+            if new_face:
+                shaped = True
+                try:
+                    face_mod.clean_decal(mesh, s.get("skin") or [1, 0.85, 0.75], log=lambda t: status(pid, log=t), pose=fp.get("front"))
+                except Exception:
+                    pass
+            elif marks and s.get("faceshape", True):
                 try:
                     shaped = process.face_shape(mesh, marks, head_r, nose_x=None if tip is None else float(tip[0]),
                                                 log=lambda t: status(pid, log=t))

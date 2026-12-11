@@ -831,6 +831,7 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
     x0, y0 = np.floor(pts.min(0)) - 4; x1, y1 = np.ceil(pts.max(0)) + 4
     x0 = max(0, x0); y0 = max(0, y0); x1 = min(rgb_full.shape[1], x1); y1 = min(rgb_full.shape[0], y1)
     crop = rgb_full[int(y0):int(y1), int(x0):int(x1)]
+    model._decal_crop = (float(x0), float(y0), float(x1), float(y1), rgb_full.shape[1], rgb_full.shape[0])
     cm = picture(pic_path, 2048)[1][int(y0):int(y1), int(x0):int(x1)]
     hi = None
     if hires_path:
