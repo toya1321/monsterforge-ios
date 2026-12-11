@@ -681,6 +681,9 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
         F = p.idx.reshape(-1, 3)
         if p.uv is None or len(F) == 0:
             sel_all.append(np.zeros(len(F), bool)); continue
+        if p.material is not None and model.materials[p.material].get("name") == "tmpl_face":
+            # (the template face carries its own picture, matched to its nose, mouth and eyes)
+            sel_all.append(np.zeros(len(F), bool)); continue
         c = p.pos[F].mean(1)
         fn = np.cross(p.pos[F[:, 1]] - p.pos[F[:, 0]], p.pos[F[:, 2]] - p.pos[F[:, 0]])
         fn /= np.linalg.norm(fn, axis=1, keepdims=True) + 1e-12

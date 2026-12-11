@@ -39,7 +39,26 @@ def face_points(pose, front_path, model):
     if iou < 0.6:
         return None
     to = lambda p: np.array([lo[0] + p[0] * cs, lo[1] - p[1] * cs])
-    out = {"eye_L": to(kp[eL].mean(0)), "eye_R": to(kp[eR].mean(0)), "chin": to(kp[chin])}
+    # the face decal places the drawing with its own flow-corrected projection (it is what puts the drawn
+    # fringe on the modelled fringe): the face points must come from that same projection, or the 3-D face
+    # lands higher or lower than the drawing around it. Fit picture -> (x, y) on the front surface near the face.
+    try:
+        Ps, Ns, Cs = texproj.sample_colours(model, 300000)
+        _, R = texproj._yaw(Ps, 0)
+        pl = texproj._make_plan(Ps, Cs, front_path, R, 1.0)
+        k = pl["rgb"].shape[1] / pose["shape"][1]
+        fk = kp[f + 0:f + 68] * k
+        lo_, hi_ = fk.min(0), fk.max(0); pad = 0.25 * (hi_ - lo_)
+        px, py, vis, _ = texproj._lookup(pl, Ps)
+        near = vis & (Ns[:, 2] > 0.3) & (px > lo_[0] - pad[0]) & (px < hi_[0] + pad[0]) & (py > lo_[1] - pad[1]) & (py < hi_[1] + pad[1])
+        if near.sum() > 200:
+            A = np.stack([px[near], py[near], np.ones(near.sum())], 1)
+            M, *_ = np.linalg.lstsq(A, Ps[near][:, :2], rcond=None)
+            to = lambda p, M=M: np.array([p[0] * k, p[1] * k, 1.0]) @ M
+    except Exception:
+        pass
+    out = {"eye_L": to(kp[eL].mean(0)), "eye_R": to(kp[eR].mean(0)), "chin": to(kp[chin]),
+           "_pose": pose, "_path": front_path, "_to": (lo, cs)}
     # the nose's tip and the mouth's middle, so the 3-D nose and lips sit under the drawn ones
     if sc[f + 30] >= 0.35:
         out["nose"] = to(kp[f + 30])
@@ -125,6 +144,8 @@ def put_face(model, pts, head_c, head_r, skin_srgb, log=print):
     Ps, _, Cs = texproj.sample_colours(model, 300000)
     Ls = texproj._srgb2lab(np.clip(Cs, 0, 1)); sk = texproj._srgb2lab(np.clip(np.asarray(skin_srgb, float)[None], 0, 1))[0]
     tree = cKDTree(Ps)
+    top = (np.linalg.norm((Ps - head_c)[:, [0, 2]], axis=1) < 0.6 * head_r) & (Ps[:, 1] > head_c[1] + 0.6 * head_r)
+    hl = np.median(Ls[top], 0) if top.sum() > 30 else None
     removed = 0
     for p in model.prims:
         Fp = p.idx.reshape(-1, 3)
@@ -143,11 +164,22 @@ def put_face(model, pts, head_c, head_r, skin_srgb, log=print):
         skinish = np.linalg.norm(lab[:, 1:] - sk[1:], axis=1) < 22
         # (near the template's surface everything goes: the old face's features, its blotches)
         close = (c[cand, 2] - Hc[jy[cand], jx[cand]]) < 0.12 * span
-        kill = np.zeros(len(Fp), bool); kill[cand[skinish | close & ~(lab[:, 0] < sk[0] - 45)]] = True
+        kill = np.zeros(len(Fp), bool); # (dark bits close to the template are the generator's own eyes and lashes; hair has the hair's hue)
+        hairish = np.linalg.norm(lab[:, 1:] - hl[1:], axis=1) < 18 if hl is not None else np.zeros(len(cand), bool)
+        kill[cand[skinish | close & ~hairish]] = True
         if kill.any():
             p.idx = Fp[~kill].reshape(-1).astype(np.uint32); removed += int(kill.sum())
-    # the new face: skin coloured (a small texture so the face decal can work on it like on the rest)
-    img = Image.new("RGB", (4, 4), tuple(int(round(c * 255)) for c in np.clip(skin_srgb, 0, 1)))
+    # the new face's picture: the drawing, mapped onto the template through the SAME pairs of points (the
+    # template's eyes, nose tip, mouth and chin <-> the drawn ones), so the drawn nose is painted exactly on
+    # the 3-D nose, the mouth on the lips and the eyes in the eye hollows - whatever the rest of the
+    # projection does. Only the eyes, brows, nose tip and mouth of the drawing are kept; the rest is skin.
+    uv, img = None, None
+    try:
+        uv, img = _landmark_texture(V0, te, pts, skin_srgb, log)
+    except Exception as ex:
+        log(f"DBG face texture failed: {ex}") if __import__("os").environ.get("MF_DEBUG") else None
+    if img is None:
+        img = Image.new("RGB", (4, 4), tuple(int(round(c * 255)) for c in np.clip(skin_srgb, 0, 1)))
     b = io.BytesIO(); img.save(b, "PNG")
     model.image_bytes.append(b.getvalue()); model.images.append({"mimeType": "image/png"})
     tex = {"source": len(model.images) - 1}
@@ -164,12 +196,36 @@ def put_face(model, pts, head_c, head_r, skin_srgb, log=print):
     if (N[:, 2] > 0).mean() < 0.5:
         F0 = F0[:, ::-1]; N = -N
     pr = glb.Prim(); pr.pos = W.astype(np.float32); pr.nrm = N.astype(np.float32)
-    pr.uv = np.full((len(W), 2), 0.5, np.float32); pr.idx = F0.reshape(-1).astype(np.uint32)
+    pr.uv = (np.full((len(W), 2), 0.5) if uv is None else uv).astype(np.float32); pr.idx = F0.reshape(-1).astype(np.uint32)
     pr.material = len(model.materials) - 1
     model.prims.append(pr)
     model._face_marks = {"eye_L": np.array([eL[0], eL[1], z_face]), "eye_R": np.array([eR[0], eR[1], z_face]), "chin_y": float(ch[1])}
     log(f"顔をアニメ調3Dモデルの顔の形で作り直しました(元の顔 {removed} 面を置き換え)")
     return True
+
+
+def _feature_alpha(im, skin_srgb, kp68):
+    """0..1 per pixel: 1 where the drawing shows the eyes, brows, nose tip or mouth (kp68 = the 68 face points
+    in this image's pixels), 0 for plain skin, jaw outline, cheek hatching and hair shadows"""
+    from scipy import ndimage as _nd
+    sk = texproj._srgb2lab(np.clip(np.asarray(skin_srgb, float)[None], 0, 1))[0]
+    lab = texproj._srgb2lab(im.reshape(-1, 3)).reshape(im.shape)
+    a = np.clip((np.linalg.norm(lab - sk, axis=-1) - 10) / 10, 0, 1)
+    px, py = kp68[:, 0], kp68[:, 1]
+    h, w = im.shape[:2]
+    yy, xx = np.mgrid[0:h, 0:w]
+    keep = np.zeros((h, w), bool)
+    eye_w = np.hypot(px[45] - px[36], py[45] - py[36]) / 2 + 1e-6
+    for ids, padx, pady, up in ((range(17, 22), 0.25, 0.25, 0.0), (range(22, 27), 0.25, 0.25, 0.0),
+                                (range(36, 42), 0.35, 0.55, 0.15), (range(42, 48), 0.35, 0.55, 0.15),
+                                (range(30, 36), 0.08, 0.06, 0.0), (range(48, 68), 0.18, 0.12, 0.0)):
+        ids = list(ids)
+        cx_, cy_ = px[ids].mean(), py[ids].mean() - up * eye_w
+        rx = (px[ids].max() - px[ids].min()) / 2 + padx * eye_w
+        ry = (py[ids].max() - py[ids].min()) / 2 + pady * eye_w
+        keep |= ((xx - cx_) / max(rx, 1)) ** 2 + ((yy - cy_) / max(ry, 1)) ** 2 < 1
+    keepf = _nd.gaussian_filter(keep.astype(np.float32), max(1.0, 0.004 * w))
+    return a * np.clip(keepf * 1.5, 0, 1)
 
 
 def clean_decal(model, skin_srgb, log=print, pose=None):
@@ -217,3 +273,52 @@ def clean_decal(model, skin_srgb, log=print, pose=None):
         n += 1
     if n:
         log("顔の肌のムラを消して、目・眉・口など描かれた所だけ残しました")
+
+
+def _landmark_texture(V0, te, pts, skin_srgb, log):
+    """UVs for the template's vertices and the texture they point into: a thin-plate warp from the template's
+    face points to the drawing's (eyes, nose tip, mouth, chin; a ring further out follows the best similarity
+    so the warp stays calm away from the features)"""
+    pose, path = pts.get("_pose"), pts.get("_path")
+    if pose is None or path is None:
+        return None, None
+    from scipy.interpolate import RBFInterpolator
+    rgb, _ = texproj.picture(path, 2048)
+    k = rgb.shape[1] / pose["shape"][1]
+    kp = np.asarray(pose["kp"], float)[23:91] * k
+    sc = np.asarray(pose["sc"], float)[23:91]
+    eR, eL = kp[36:42].mean(0), kp[42:48].mean(0)
+    if eL[0] < eR[0]:
+        eL, eR = eR, eL
+    pos_eye = te[0] if te[0, 0] > 0 else te[1]            # the template eye on the +x (picture right) side
+    neg_eye = te[1] if te[0, 0] > 0 else te[0]
+    src = [pos_eye[:2], neg_eye[:2], (0.0, -1.0)]
+    dst = [eL, eR, kp[8]]
+    if sc[30] >= 0.35:
+        src.append(NOSE); dst.append(kp[30])
+    if sc[[62, 66, 48, 54]].mean() >= 0.35:
+        src.append(MOUTH); dst.append(0.5 * (kp[[62, 66]].mean(0) + kp[[48, 54]].mean(0)))
+    src = np.array(src, float); dst = np.array(dst, float)
+    # template y is up, picture y is down
+    S = src * [1, -1]
+    # best similarity (scale + shift) for the ring
+    ms, md = S.mean(0), dst.mean(0)
+    scl = np.sqrt(((dst - md) ** 2).sum() / max(((S - ms) ** 2).sum(), 1e-9))
+    ang = np.linspace(0, 2 * np.pi, 20, endpoint=False)
+    ring = np.stack([1.4 * np.cos(ang), 0.45 + 1.1 * np.sin(ang)], 1)    # template coords, y down
+    A = np.concatenate([S, ring]); D = np.concatenate([dst, (ring - ms) * scl + md])
+    f_ = RBFInterpolator(A, D, kernel="thin_plate_spline", smoothing=1e-6)
+    P = f_(V0[:, :2] * [1, -1])                              # picture pixel of every template vertex
+    x0, y0 = P.min(0) - 4; x1, y1 = P.max(0) + 4
+    x0, y0 = max(0, x0), max(0, y0); x1, y1 = min(rgb.shape[1] - 1, x1), min(rgb.shape[0] - 1, y1)
+    if x1 - x0 < 16 or y1 - y0 < 16:
+        return None, None
+    side = 1024
+    crop = rgb[int(y0):int(y1) + 1, int(x0):int(x1) + 1]
+    cw, ch = crop.shape[1], crop.shape[0]
+    im = np.asarray(Image.fromarray((crop * 255).astype(np.uint8)).resize((side, side), Image.LANCZOS)).astype(np.float32) / 255
+    kpc = np.stack([(kp[:, 0] - int(x0)) / cw * side, (kp[:, 1] - int(y0)) / ch * side], 1)
+    a = _feature_alpha(im, skin_srgb, kpc)[..., None]
+    out = im * a + np.asarray(skin_srgb, float)[None, None] * (1 - a)
+    uv = np.stack([(P[:, 0] - int(x0)) / cw, (P[:, 1] - int(y0)) / ch], 1)
+    return np.clip(uv, 0, 1), Image.fromarray((np.clip(out, 0, 1) * 255 + 0.5).astype(np.uint8))
