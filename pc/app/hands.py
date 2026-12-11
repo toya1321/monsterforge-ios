@@ -154,6 +154,15 @@ def _rebuild_one(model, X2, hm, H, skin_srgb, log, name, wm, em):
             prev2 = X2[b]
             nb = prev3 + np.r_[v2, dz]
             K[b] = nb; prev3 = nb
+    # a clean hand made like a game character's (a template hand, posed to the drawing); the implicit hand
+    # below is only the fallback
+    try:
+        if _template_hand(model, K, name, hl, wc, wr_r, adir, skin_srgb, own_ext=ext):
+            side = "左手" if name == "hand_L" else "右手"
+            log(f"{side}をゲームキャラの手の形で、絵の指のポーズに合わせて作り直しました(元の手 {removed} 面を置き換え)")
+            return True
+    except Exception as ex:
+        log(f"(手のテンプレートは使えませんでした: {ex})")
     # implicit hand
     allK = np.vstack([K, wc - adir * 0.1 * hl])
     lo = allK.min(0) - 0.25 * hl; hi = allK.max(0) + 0.25 * hl
@@ -221,4 +230,164 @@ def _rebuild_one(model, X2, hm, H, skin_srgb, log, name, wm, em):
         pass
     side = "左手" if name == "hand_L" else "右手"
     log(f"{side}を絵の指の形どおりに作り直しました(指5本、元の手 {removed} 面を置き換え)")
+    return True
+
+
+_TEMPLATE = None
+
+
+def _load_template():
+    global _TEMPLATE
+    if _TEMPLATE is None:
+        import os
+        d = np.load(os.path.join(os.path.dirname(__file__), "assets", "hand_template.npz"))
+        _TEMPLATE = {k: d[k] for k in d.files}
+    return _TEMPLATE
+
+
+def _rot_between(a, b):
+    """rotation matrix turning direction a onto direction b"""
+    a = a / (np.linalg.norm(a) + 1e-12); b = b / (np.linalg.norm(b) + 1e-12)
+    v = np.cross(a, b); c = float(a @ b)
+    if c < -0.9999:
+        ax = np.cross(a, [1, 0, 0]) if abs(a[0]) < 0.9 else np.cross(a, [0, 1, 0])
+        ax /= np.linalg.norm(ax)
+        return 2 * np.outer(ax, ax) - np.eye(3)
+    vx = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+    return np.eye(3) + vx + vx @ vx / (1 + c)
+
+
+def _template_hand(model, K, name, hl, wc, wr_r, adir, skin_srgb, own_ext=None):
+    """The hand of an anime game model (a VRoid sample hand: slim straight fingers, flat palm, clean surface),
+    turned, scaled and its fingers bent to the drawing's finger points (K: 21 points, 3-D)."""
+    T = _load_template()
+    V0 = T["V"].astype(float); F0 = T["F"].astype(int); W = T["W"].astype(float)
+    JP = T["JP"].astype(float); JE = T["JE"].astype(float)
+    right = name == "hand_R"
+    if right:                                   # the template is a left hand: mirror it
+        mir = np.array([-1.0, 1, 1])
+        V0 = V0 * mir; JP = JP * mir; JE = JE * mir; F0 = F0[:, ::-1]
+    # template frame: fingers ex, back of the hand ey (up in its T-pose), ez = ex x ey
+    ex = JP[7] - JP[0]; ex /= np.linalg.norm(ex)
+    ey = np.array([0, 1.0, 0]); ey -= ex * (ey @ ex); ey /= np.linalg.norm(ey)
+    ez = np.cross(ex, ey)
+    # target frame from the drawing
+    tx = K[9] - K[0]; tx /= np.linalg.norm(tx) + 1e-12
+    side = K[5] - K[17]; side -= tx * (side @ tx); side /= np.linalg.norm(side) + 1e-12
+    tz = -side if right else side
+    ty = np.cross(tz, tx)
+    Rg = np.stack([tx, ty, tz], 1) @ np.stack([ex, ey, ez], 1).T
+    tl = np.linalg.norm(JE[2] - JP[0])          # template: wrist to middle fingertip
+    s = (own_ext if own_ext else hl) / tl
+    s = float(np.clip(s, 0.75 * hl / tl, 1.3 * hl / tl))
+    org = JP[0]
+    place = lambda X: (X - org) @ Rg.T * s + wc - adir * 0.06 * hl   # (the wrist reaches into the arm)
+    # bones: 0 hand, then thumb1..3, index1..3, middle1..3, ring1..3, little1..3
+    chains = [(1, 2, 3), (4, 5, 6), (7, 8, 9), (10, 11, 12), (13, 14, 15)]
+    heads = place(JP); tails = np.zeros_like(heads)
+    for f, ch in enumerate(chains):
+        tails[ch[0]] = heads[ch[1]]; tails[ch[1]] = heads[ch[2]]; tails[ch[2]] = place(JE[f:f + 1])[0]
+    Rb = [np.eye(3) for _ in range(16)]; newhead = heads.copy()
+    for f, ch in enumerate(chains):
+        kch = FINGERS[f]
+        Racc = np.eye(3)
+        prev_tail = None
+        for i, b in enumerate(ch):
+            h0 = heads[b]; t0 = tails[b]
+            hd = h0 if i == 0 else prev_tail                 # the finger's root stays where the template has it
+            rest = Racc @ (t0 - h0)
+            want = K[kch[i + 1]] - K[kch[i]]
+            if np.linalg.norm(want) < 1e-6:
+                want = rest
+            # (game hands bend gently: a joint turns at most 70 degrees away from its rest direction, and the
+            #  drawing's direction is followed only most of the way)
+            rn = rest / np.linalg.norm(rest); wn = want / np.linalg.norm(want)
+            ang = np.arccos(np.clip(rn @ wn, -1, 1))
+            lim = np.radians(70)
+            k_ = 0.85 if ang * 0.85 <= lim else lim / max(ang, 1e-9)
+            wd = rn * (1 - k_) + wn * k_
+            Rstep = _rot_between(rest, wd)
+            Racc = Rstep @ Racc
+            Rb[b] = Racc; newhead[b] = hd
+            prev_tail = hd + Racc @ (t0 - h0)
+    # skin: every vertex follows its bones
+    Vp = place(V0)
+    Vn = np.zeros_like(Vp)
+    for b in range(16):
+        w = W[:, b]
+        if not w.any():
+            continue
+        Vn += w[:, None] * ((Vp - heads[b]) @ Rb[b].T + newhead[b])
+    # smooth normals
+    fn = np.cross(Vn[F0[:, 1]] - Vn[F0[:, 0]], Vn[F0[:, 2]] - Vn[F0[:, 0]])
+    N = np.zeros_like(Vn)
+    for k in range(3):
+        np.add.at(N, F0[:, k], fn)
+    N /= np.linalg.norm(N, axis=1, keepdims=True) + 1e-12
+    if (np.einsum("ij,ij->i", fn, Vn[F0].mean(1) - Vn.mean(0)) > 0).mean() < 0.5:
+        F0 = F0[:, ::-1]; N = -N
+    lin = [float(c_) for c_ in _srgb_to_linear(skin_srgb)]
+    mi = next((i for i, mt in enumerate(model.materials) if mt.get("name") == "hand_skin"), None)
+    if mi is None:
+        model.materials.append({"name": "hand_skin", "pbrMetallicRoughness": {"baseColorFactor": [*lin, 1.0],
+                                                                               "metallicFactor": 0.0, "roughnessFactor": 0.65}})
+        mi = len(model.materials) - 1
+    pr = glb.Prim(); pr.pos = Vn.astype(np.float32); pr.nrm = N.astype(np.float32)
+    pr.idx = F0.reshape(-1).astype(np.uint32); pr.material = mi
+    model.prims.append(pr)
+    # (the template's wrist simply reaches into the arm or sleeve: a plug there would poke through the flat
+    #  wrist or the cuff)
+    try:
+        raise RuntimeError("no plug")
+        from skimage.measure import marching_cubes
+        from scipy import ndimage
+        a = wc - adir * 0.12 * hl; b = wc + adir * 0.1 * hl
+        lo = np.minimum(a, b) - 0.15 * hl; hi = np.maximum(a, b) + 0.15 * hl
+        vox = hl / 60; n = np.ceil((hi - lo) / vox).astype(int) + 1
+        G = np.stack(np.meshgrid(*[lo[i] + np.arange(n[i]) * vox for i in range(3)], indexing="ij"), -1).reshape(-1, 3)
+        # the template's own wrist: its open end, nearest the arm
+        w0 = newhead[0]; ax_ = tx
+        along = (Vn - w0) @ ax_
+        ring_ = Vn[along < along.min() + 0.04 * hl]
+        rad_ = np.linalg.norm((ring_ - w0) - np.outer((ring_ - w0) @ ax_, ax_), axis=1)
+        r_end = float(np.median(rad_)) if len(rad_) > 3 else 0.08 * hl
+        b = w0 + ax_ * (along.min() + 0.15 * hl)
+        D = _rcone(G, a, b, min(0.85 * wr_r, 0.92 * r_end), 0.88 * r_end)     # (a slim wrist, never a ball)
+        vol = ndimage.gaussian_filter(D.reshape(tuple(n)), 0.7)
+        if vol.min() < 0:
+            Vq, Fq, Nq, _ = marching_cubes(vol, 0.0, spacing=(vox, vox, vox))
+            Vq = Vq + lo; Nq = -Nq; Fq = fix_winding(Vq, Nq, Fq)
+            q = glb.Prim(); q.pos = Vq.astype(np.float32); q.nrm = Nq.astype(np.float32)
+            q.idx = Fq.reshape(-1).astype(np.uint32); q.material = mi
+            model.prims.append(q)
+    except Exception:
+        pass
+    # nails: small and flush near each fingertip, on the back of the finger
+    try:
+        from . import nails as _nails
+        items = []
+        for f, ch in enumerate(chains):
+            b = ch[2]
+            tip = newhead[b] + Rb[b] @ (tails[b] - heads[b])
+            d = tip - newhead[b]; ln = np.linalg.norm(d); d /= ln + 1e-12
+            up = Rb[b] @ (Rg @ ey); up -= d * (up @ d); up /= np.linalg.norm(up) + 1e-12
+            # radius of the fingertip from the template's own vertices there
+            sel = W[:, b] > 0.6
+            if sel.sum() < 6:
+                continue
+            Vb = Vn[sel]
+            tip_x = ((Vb - newhead[b]) @ d).max()                     # the real end of the fingertip
+            nl = min(ln * 0.55, 0.45 * tip_x)
+            cx = tip_x - 0.62 * nl                                       # the nail's middle, back from the tip
+            near_ = Vb[np.abs((Vb - newhead[b]) @ d - cx) < 0.25 * nl]
+            if len(near_) < 3:
+                continue
+            # surface height on the back of the finger there, and the finger's width
+            hgt = float(((near_ - newhead[b]) @ up).max())
+            wid = float(np.ptp((near_ - newhead[b]) @ np.cross(d, up)))
+            c_ = newhead[b] + d * cx + up * (hgt - 0.12 * nl)
+            items.append((c_ + d * nl * 0.55, -d, up, nl, 0.62 * wid, 0.16 * nl))
+        _nails.add_nails(model, items, skin_srgb)
+    except Exception:
+        pass
     return True

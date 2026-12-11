@@ -86,3 +86,9 @@
 - 生成グラフは Comfy-Org の公式テンプレート「Pixal3D & TRELLIS.2: Image to Model」「Pixal3D: Multi Views to 3D」(MIT) をもとにしています
 - AI モデル(Pixal3D / TRELLIS.2 / MoGe / BiRefNet / DINOv3 / Animagine XL 4.0(CreativeML Open RAIL++-M)/ ControlNet Union ProMax(Apache-2.0)/ Real-ESRGAN)はそれぞれの作者のライセンスに従います(Hugging Face の各ページを確認してください)
 - 3D 表示: three.js(MIT, `web/vendor/LICENSE-three.txt`)
+
+## 同梱データについて
+
+- `app/assets/hand_template.npz` … 手の形のテンプレート。pixiv Inc. の VRoid サンプルモデル
+  「VRM1_Constraint_Twist_Sample」（© 2022 pixiv Inc.、VRM Public License 1.0：改変・再配布・商用利用可、
+  クレジット表記不要）の手の部分だけを取り出したものです。絵の指のポーズに合わせて曲げて使います。
