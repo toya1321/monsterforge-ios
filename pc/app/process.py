@@ -325,15 +325,23 @@ def face_shape(m, marks, head_r, nose_x=None, log=print):
         (P[:, 1] < eye[1] - 0.2 * span) & (P[:, 1] > eye[1] - 0.55 * span)
     if cheek.sum() < 10:
         return False
-    off = np.median(P[cheek, 2] - zt[cheek])
-    target = zt + off
+    target = None
     # weights: full over nose/mouth/chin, fading toward the eyes, the sides and under the chin
     wx = np.clip((2.2 * abs(eL[0] - eR[0]) * 0.5 * 2 - np.abs(P[:, 0] - cx) * 2) / (abs(eL[0] - eR[0]) * 1.2), 0, 1)
     wy_top = np.clip((eye[1] - 0.1 * span - P[:, 1]) / (0.25 * span), 0, 1)
     wy_bot = np.clip((P[:, 1] - (chin_y - 0.25 * span)) / (0.25 * span), 0, 1)
     w = np.where(surf, wx * wy_top * wy_bot, 0.0)
     w = w * w * (3 - 2 * w)
-    dz = (target - P[:, 2]) * w
+    # (the face keeps its own depth on average: only its relief - nose, mouth, chin - takes the game face's
+    #  shape. A template anchored on a few cheek points could push the whole lower face in.)
+    core = surf & (w > 0.5)
+    if core.sum() < 20:
+        return False
+    off = np.median(P[core, 2] - zt[core])
+    target = zt + off
+    dz = np.clip(target - P[:, 2], -0.06 * head_r, 0.06 * head_r) * w
+    if np.mean(dz[core]) < -0.015 * head_r:          # never a sunken face
+        dz -= np.mean(dz[core]) * w
     # (by position: the face piece and the head under it move together)
     k = 0
     for p in m.prims:

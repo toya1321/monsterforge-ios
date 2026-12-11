@@ -376,7 +376,7 @@ def _place_template(model, name, mode, X2, orb, wc, adir, hl, own, skin_srgb):
             fv = W[:, list(CHAINS[f])].sum(1) > 0.5
             # (try curling both ways: whichever brings the fingertip toward the ball is the palm side)
             pick = 0.0; best_d = None
-            for sgn_ in ((1.0,) if f == 0 else (1.0, -1.0)):
+            for sgn_ in (1.0,):                 # (fingers only ever bend toward the palm)
                 last = 0.0; dmin = None
                 for th in np.arange(0.0, 1.21, 0.04):
                     cc = [0.0] * 5; cc[f] = sgn_ * th * (1.0 if f > 0 else 0.6)
