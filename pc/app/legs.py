@@ -182,6 +182,8 @@ def build_legs_smooth(M, top_y, voxel=None):
     # crotch / hips: a soft wide capsule between the two hip joints
     pel_c = (ul + ur) * 0.5 + up * 0.03 * L
     D = _rcone(P, pel_c + (ul - pel_c) * 1.2, pel_c + (ur - pel_c) * 1.2, 0.115 * L, 0.115 * L)
+    fwd_c = (M["toe_L"] + M["toe_R"]) * 0.5 - (M["ankle_L"] + M["ankle_R"]) * 0.5; fwd_c[1] = 0
+    fwd_c = fwd_c / (np.linalg.norm(fwd_c) + 1e-12) if np.linalg.norm(fwd_c) > 1e-6 else np.array([0, 0, 1.0])
     for s, side in (("L", 1), ("R", -1)):
         hip, knee, ankle, toe = (np.asarray(M[k + s], float) for k in ("upleg_", "knee_", "ankle_", "toe_"))
         f = toe - ankle; f[1] = 0; f = f / (np.linalg.norm(f) + 1e-12) if np.linalg.norm(f) > 1e-6 else np.array([0, 0, 1.0])
@@ -192,6 +194,9 @@ def build_legs_smooth(M, top_y, voxel=None):
         # (proportions of a slim anime figure: full thighs that nearly meet at the top, a slim knee, a calf
         #  with some shape, a fine ankle - never stick legs)
         calf = knee + (ankle - knee) * 0.28; shin = knee + (ankle - knee) * 0.7
+        # a leg is not a straight tube: the thigh bows forward, the calf muscle sits at the back
+        midt = midt + f * 0.025 * L
+        calf = calf - f * 0.022 * L
         chain = [(top, 0.15), (hip, 0.145), (midt, 0.118), (knee, 0.082), (calf, 0.09), (shin, 0.066), (ankle, 0.05)]
         d = np.full(len(P), 1e9)
         # the radius follows a smooth curve along the leg (many short pieces): no ring at the knee, no
@@ -199,8 +204,8 @@ def build_legs_smooth(M, top_y, voxel=None):
         from scipy.interpolate import PchipInterpolator
         cp = np.array([c_ for c_, _ in chain]); cr = np.array([r_ for _, r_ in chain]) * L
         cs_ = np.r_[0, np.cumsum(np.linalg.norm(np.diff(cp, axis=0), axis=1))]
-        ss = np.linspace(0, cs_[-1], 36)
-        pts_ = np.stack([np.interp(ss, cs_, cp[:, k]) for k in range(3)], 1)
+        ss = np.linspace(0, cs_[-1], 60)
+        pts_ = PchipInterpolator(cs_, cp, axis=0)(ss)            # a smooth bend, no kink where the leg turns
         rr_ = PchipInterpolator(cs_, cr)(ss)
         for k in range(len(ss) - 1):
             d = np.minimum(d, _rcone(P, pts_[k], pts_[k + 1], rr_[k], rr_[k + 1]))
@@ -222,7 +227,18 @@ def build_legs_smooth(M, top_y, voxel=None):
             b0 = ball + inner * off * Lf + f * 0.02 * Lf - up * 0.02 * Lf
             tip = b0 + f * ln * Lf - up * 0.015 * Lf
             d = _smin(d, _rcone(P, b0, tip, r * Lf, r * 0.85 * Lf), 0.012 * L)
-        D = _smin(D, d, 0.04 * L)
+        D = _smin(D, d, 0.07 * L)          # (a rounded crotch, not a square notch)
+        # buttock: a round mass behind and a little below the hip joint (with a fold where it meets the thigh)
+        lat_out = lat * side
+        bc = hip - f * 0.075 * L + lat_out * 0.025 * L
+        D = _smin(D, _rcone(P, bc + up * 0.03 * L, bc - up * 0.06 * L - f * 0.01 * L, 0.115 * L, 0.1 * L), 0.035 * L)
+        # the outer hip (where the thigh bone sticks out) gives the hips their width
+        D = _smin(D, _rcone(P, hip + lat_out * 0.06 * L + up * 0.03 * L, hip + lat_out * 0.02 * L - up * 0.2 * L,
+                            0.1 * L, 0.075 * L), 0.06 * L)
+        # kneecap
+        D = _smin(D, _rcone(P, knee + f * 0.05 * L + up * 0.015 * L, knee + f * 0.05 * L - up * 0.015 * L, 0.035 * L, 0.03 * L), 0.02 * L)
+    # the lower belly in front, between the hips (the crotch closes higher at the front than at the back)
+    D = _smin(D, _rcone(P, pel_c + fwd_c * 0.03 * L + up * 0.04 * L, pel_c + fwd_c * 0.035 * L - up * 0.05 * L, 0.12 * L, 0.07 * L), 0.04 * L)
     D = np.maximum(D, -P[:, 1])                     # flat soles
     D = np.maximum(D, P[:, 1] - top_y)              # stop under the skirt lining
     vol = D.reshape(nx, ny, nz)
