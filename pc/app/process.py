@@ -318,7 +318,7 @@ def face_shape(m, marks, head_r, nose_x=None, log=print):
     target = z_eye + (f_(np.stack([np.clip(t, T[0], T[-1]), np.clip(u, U[0], U[-1])], 1)) - d_eye) * span
     covered = have[np.clip(np.round((np.clip(t, T[0], T[-1]) - T[0]) / (T[1] - T[0])).astype(int), 0, len(T) - 1),
                    np.clip(np.round((np.clip(u, U[0], U[-1]) - U[0]) / (U[1] - U[0])).astype(int), 0, len(U) - 1)]
-    region = (t > -0.35) & (t < 1.08) & (np.abs(u) < 2.4) & (P[:, 2] > z_eye - 0.5 * r)
+    region = (t > 0.1) & (t < 1.08) & (np.abs(u) < 2.4) & (P[:, 2] > z_eye - 0.5 * r)
     if region.sum() < 50:
         return False
     key = np.round((P[:, :2] - P[region, :2].min(0)) / (0.02 * r)).astype(int)
@@ -330,7 +330,8 @@ def face_shape(m, marks, head_r, nose_x=None, log=print):
     surf = region & (P[:, 2] > top_z - 0.08 * r) & covered
     surf &= P[:, 2] < target + 0.15 * span             # (hair hanging well in front of the face is not the face)
     wu = np.clip((2.4 - np.abs(u)) / 0.8, 0, 1)
-    wt = np.clip((t + 0.35) / 0.25, 0, 1) * np.clip((1.08 - t) / 0.12, 0, 1)
+    # (the eyes keep the generated shape - their look was right already; the face changes from below them)
+    wt = np.clip((t - 0.12) / 0.2, 0, 1) * np.clip((1.08 - t) / 0.12, 0, 1)
     w = np.where(surf, wu * wt, 0.0); w = w * w * (3 - 2 * w)
     dz = np.clip(target - P[:, 2], -0.35 * span, 0.35 * span) * w
     k = 0

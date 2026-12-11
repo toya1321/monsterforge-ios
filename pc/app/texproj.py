@@ -712,6 +712,9 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
         # far out at the side of the head the drawing shows the ear sticking out sideways, which the model has
         # further back: a drawn ear there would land on the temple as a stray line
         sel &= inner | (np.abs(c[:, 0] - centre[0]) < 0.72 * radius) | (fn[:, 2] > 0.75)
+        # the drawing is a front view: on surfaces turned well to the side it would be smeared out (an eye
+        # stretched over the side of the face). Only surfaces facing the front enough take it.
+        sel &= (fn[:, 2] > 0.55) | (np.abs(c[:, 0] - centre[0]) < 0.2 * radius)
         blocked = ~(inner | (np.abs(c[:, 0] - centre[0]) < 0.72 * radius) | (fn[:, 2] > 0.75))
         rim = sel & ~inner & (np.abs(c[:, 0] - centre[0]) > 0.55 * radius)   # the sides (ears, earrings)
         if rim.any():
@@ -1326,8 +1329,16 @@ def hair_fix(model, views, centre, radius, hair_srgb, skin_srgb, log=print):
     plans = []
     for path, k in views:
         try:
-            _, R = _yaw(Psamp, k)
-            pl = _make_plan(Psamp, Csamp, path, R, 1.0)
+            if isinstance(k, (tuple, list)):          # a side view: whichever side fits the picture
+                best = None
+                for kk in k:
+                    _, R = _yaw(Psamp, kk); pl_ = _make_plan(Psamp, Csamp, path, R, 1.0)
+                    if best is None or pl_["iou"] > best[1]["iou"]:
+                        best = (kk, pl_)
+                k, pl = best
+            else:
+                _, R = _yaw(Psamp, k)
+                pl = _make_plan(Psamp, Csamp, path, R, 1.0)
             if pl["iou"] >= 0.78:
                 g = _gray(pl["rgb"])
                 pl["detail"] = ndimage.gaussian_filter(g, 0.8) - ndimage.gaussian_filter(g, 3)   # strands of the drawing, no colour
@@ -1342,6 +1353,17 @@ def hair_fix(model, views, centre, radius, hair_srgb, skin_srgb, log=print):
     head_s = (np.linalg.norm(dS * [1, 0.8, 1], axis=1) < 1.6 * radius) & (dS[:, 1] > -1.6 * radius)
     changed = 0
     back_pts = []; long_pts = []
+    # where the ears are (skin sticking out at either side of the head)
+    ear_tree = None
+    try:
+        from scipy.spatial import cKDTree as _KD
+        dS_ = Psamp - centre; Ls_ = _srgb2lab(np.clip(Csamp, 0, 1))
+        ear_s = (np.abs(dS_[:, 0]) > 0.9 * radius) & (np.abs(dS_[:, 0]) < 1.7 * radius) & (np.abs(dS_[:, 1]) < 0.7 * radius) \
+            & (np.linalg.norm(Ls_[:, 1:] - skin[1:], axis=1) < 14) & (np.abs(Ls_[:, 0] - skin[0]) < 20)
+        if ear_s.sum() > 30:
+            ear_tree = _KD(Psamp[ear_s])
+    except Exception:
+        ear_tree = None
     # ---- pass 1: where the drawing says "hair" but the model has something else
     jobs = []
     for s in {(_image_of(model, p)) for p in model.prims} - {None}:
@@ -1400,8 +1422,18 @@ def hair_fix(model, views, centre, radius, hair_srgb, skin_srgb, log=print):
                     # (well above the face: where the eyes are depends on the joints, which may only be guessed,
                     #  and an eye painted over as hair would also keep the drawn face off it)
                     okf = (Xi[:, 1] > centre[1] + 0.2 * radius) & ~is_skin[ci]
-                else:
+                elif k == 2:
                     okf = (Xi[:, 2] < centre[2])              # back half of the head
+                else:
+                    # from the side: the side of the head behind the ear and the face (skin-coloured patches in
+                    # the hair there, where the side drawing shows hair; the ear itself is skin in the drawing)
+                    okf = (Xi[:, 2] < centre[2] + 0.15 * radius) & (np.abs(Xi[:, 0] - centre[0]) > 0.45 * radius) \
+                        & (Xi[:, 1] > centre[1] - 1.0 * radius) & ~lh[ci]
+                    # (the ears stick out sideways: skin out there is the ear, whatever the drawing shows over it)
+                    okf &= ~(is_skin[ci] & (np.abs(Xi[:, 0] - centre[0]) > 0.9 * radius))
+                    if ear_tree is not None:
+                        de_, _ = ear_tree.query(Xi)
+                        okf &= de_ > 0.06 * radius
                 rad = Xi - centre
                 rad[lh[ci], 1] = 0.0                       # hair down the back faces backwards, not down
                 rad /= np.linalg.norm(rad, axis=1, keepdims=True) + 1e-9
@@ -1616,3 +1648,43 @@ def ear_fix(model, views, centre, radius, skin_srgb, hair_srgb, log=print):
     if changed:
         log(f"耳を肌の色にしました(髪の色が付いていた {changed} 画素)")
     return changed
+
+
+def soften_edges(model, centre, radius, log=print):
+    """Hard colour steps in the texture around the head (the hair / skin border, patch edges) were made texel
+    by texel and show as staircases: along those steps only, the colour is blended over about one texel."""
+    centre = np.asarray(centre, float)
+    done = 0
+    for s in {(_image_of(model, p)) for p in model.prims} - {None}:
+        prims = [p for p in model.prims if _image_of(model, p) == s and p.uv is not None
+                 and (model.materials[p.material].get("name") or "") != "mf_face"]
+        if not prims:
+            continue
+        T = np.asarray(Image.open(io.BytesIO(model.image_bytes[s])).convert("RGB")).astype(np.float32) / 255
+        th, tw = T.shape[:2]
+        head = np.zeros((th, tw), bool)
+        for p in prims:
+            t = _texels(p, tw, th)
+            if t is None:
+                continue
+            ty, tx, tri, bary = t
+            F = p.idx.reshape(-1, 3)
+            X = np.einsum("nk,nkj->nj", bary, p.pos[F[tri]])
+            near = np.linalg.norm((X - centre) * [1, 0.8, 1], axis=1) < 1.6 * radius
+            head[ty[near], tx[near]] = True
+        if not head.any():
+            continue
+        lab = _srgb2lab(T.reshape(-1, 3)).reshape(th, tw, 3)
+        gx = np.abs(np.diff(lab, axis=1, append=lab[:, -1:])).sum(2)
+        gy = np.abs(np.diff(lab, axis=0, append=lab[-1:])).sum(2)
+        step = ndimage.binary_dilation((np.maximum(gx, gy) > 25), iterations=2) & head
+        if not step.any():
+            continue
+        bl = np.stack([ndimage.gaussian_filter(T[..., c_], 1.4) for c_ in range(3)], -1)
+        T2 = T.copy(); T2[step] = bl[step]
+        b = io.BytesIO(); Image.fromarray((np.clip(T2, 0, 1) * 255 + 0.5).astype(np.uint8)).save(b, "PNG")
+        model.image_bytes[s] = b.getvalue(); model.images[s]["mimeType"] = "image/png"
+        done += int(step.sum())
+    if done:
+        log(f"頭まわりの色の境目のギザギザをなめらかにしました({done} 画素)")
+    return done
