@@ -141,7 +141,7 @@ def _rebuild_one(model, X2, hm, H, skin_srgb, log, name, wm, em):
     n = np.ceil((hi - lo) / vox).astype(int) + 1
     g = [lo[i] + np.arange(n[i]) * vox for i in range(3)]
     G = np.stack(np.meshgrid(*g, indexing="ij"), -1).reshape(-1, 3)
-    r_f = 0.052 * hl
+    r_f = 0.06 * hl                                      # (full, soft fingers - not thin tubes)
     wr = K[0]; mc = K[[5, 9, 13, 17]]
     # the wrist grows out of the arm's open end (a little way back inside it, so no gap can show)
     D = _rcone(G, wc - adir * 0.06 * hl, wr, 0.7 * wr_r, 0.095 * hl)
@@ -151,11 +151,14 @@ def _rebuild_one(model, X2, hm, H, skin_srgb, log, name, wm, em):
     for i in range(3):
         D = _smin(D, _rcone(G, mc[i], mc[i + 1], 0.065 * hl, 0.065 * hl), 0.04 * hl)
     D = _smin(D, _rcone(G, wr, K[1], 0.09 * hl, 0.07 * hl), 0.04 * hl)    # the thumb's base
+    # the ball of the thumb and the web between thumb and index finger (a thumb is no stick on the wrist)
+    D = _smin(D, _rcone(G, K[1], K[5], 0.08 * hl, 0.06 * hl), 0.05 * hl)
+    D = _smin(D, _rcone(G, K[2], K[5], 0.065 * hl, 0.055 * hl), 0.05 * hl)
     for f, ch in enumerate(FINGERS):
         rr = (1.2 if f == 0 else 1.0 - 0.08 * max(0, f - 2)) * r_f
         for i in range(3):
             a, b = K[ch[i]], K[ch[i + 1]]
-            D = _smin(D, _rcone(G, a, b, rr * (1 - 0.08 * i), rr * (0.92 - 0.08 * i)), 0.01 * hl)
+            D = _smin(D, _rcone(G, a, b, rr * (1 - 0.1 * i), rr * (0.9 - 0.1 * i)), 0.02 * hl)
     vol = ndimage.gaussian_filter(D.reshape(tuple(n)), 0.7)
     if vol.min() > 0:
         return False
@@ -188,8 +191,9 @@ def _rebuild_one(model, X2, hm, H, skin_srgb, log, name, wm, em):
             seg = np.linalg.norm(tip - prev)
             toward = (prev - tip) / (seg + 1e-12)
             # (on the surface of the fingertip: its axis + the finger's radius toward the back)
-            items.append((tip + toward * rr * 0.5 + back_n * rr * 0.97, toward, back_n,
-                          min(seg * 0.6, rr * 2.2), rr * 1.45, rr * 0.22))
+            rt = rr * 0.7 / 0.76        # radius at the fingertip
+            items.append((tip + toward * rt * 0.5 + back_n * rt * 0.9, toward, back_n,
+                          min(seg * 0.55, rt * 1.9), rt * 1.3, rt * 0.14))
         _nails.add_nails(model, items, skin_srgb)
     except Exception:
         pass

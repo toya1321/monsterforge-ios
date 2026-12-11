@@ -330,8 +330,9 @@ def build_foot(ankle, toe, side, L, thick=1.0, tube=None, y_cut=None):
     # the ball of the foot across the toes' roots
     D = _smin(D, _rcone(P, at(0.70, 0.11, 0.065), at(0.63, -0.15, 0.05), R(0.068), R(0.05)), R(0.03))
     # toes: (root position forward, sideways, radius, length); kept apart so each one shows
-    toes = [(0.71, 0.12, 0.05, 0.17), (0.72, 0.029, 0.033, 0.135), (0.70, -0.043, 0.031, 0.12),
-            (0.67, -0.111, 0.029, 0.105), (0.63, -0.175, 0.027, 0.09)]
+    # (side by side with only a shallow groove between them, as real toes lie - not separate sausages)
+    toes = [(0.71, 0.11, 0.056, 0.15), (0.72, 0.03, 0.04, 0.12), (0.70, -0.034, 0.038, 0.105),
+            (0.67, -0.094, 0.036, 0.09), (0.63, -0.15, 0.033, 0.075)]
     T = np.full(len(P), 1e9)
     nails = []
     for a, b, r, ln in toes:
@@ -340,8 +341,8 @@ def build_foot(ankle, toe, side, L, thick=1.0, tube=None, y_cut=None):
         tip = at(a + ln, b - 0.01 * np.sign(b + 1e-9), r * 0.92)
         t = _smin(_rcone(P, root, mid, R(r), R(r * 0.95)), _rcone(P, mid, tip, R(r * 0.95), R(r * 0.88)), R(0.01))
         tw = (mid - tip) / (np.linalg.norm(mid - tip) + 1e-12)
-        nails.append((tip + tw * R(r) * 0.35 + up * R(r * 0.88) * 0.97, tw, up, R(r) * 1.35, R(r) * 1.3, R(r) * 0.22))
-        T = np.minimum(T, t)                   # plain union between toes: the gaps stay
+        nails.append((tip + tw * R(r) * 0.35 + up * R(r * 0.88) * 0.9, tw, up, R(r) * 1.25, R(r) * 1.2, R(r) * 0.14))
+        T = _smin(T, t, R(0.006)) if T.min() < 1e8 else t     # a little blend: grooves, not gaps
     D = _smin(D, T, R(0.022))
     D = np.maximum(D, -P[:, 1])                # flat sole
     if y_cut is not None:

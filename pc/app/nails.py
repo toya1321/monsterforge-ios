@@ -8,7 +8,7 @@ from .legs import _ellipsoid, _srgb_to_linear
 
 def nail_colour(skin_srgb):
     s = np.asarray(skin_srgb, float)
-    return np.clip(s * 0.55 + np.array([1.0, 0.86, 0.86]) * 0.45, 0, 1)
+    return np.clip(s * 0.8 + np.array([1.0, 0.88, 0.88]) * 0.2, 0, 1)
 
 
 def add_nails(model, nails, skin_srgb):
@@ -19,7 +19,7 @@ def add_nails(model, nails, skin_srgb):
     mi = next((i for i, m in enumerate(model.materials) if m.get("name") == "nails"), None)
     if mi is None:
         model.materials.append({"name": "nails", "pbrMetallicRoughness": {"baseColorFactor": [*lin, 1.0],
-                                                                           "metallicFactor": 0.0, "roughnessFactor": 0.35}})
+                                                                           "metallicFactor": 0.0, "roughnessFactor": 0.5}})
         mi = len(model.materials) - 1
     Vs, Ns, Fs = [], [], []; off = 0
     for tip, back, up, ln, wd, th in nails:
