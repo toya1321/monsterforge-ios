@@ -139,7 +139,7 @@ def _rebuild_one(model, name, mode, X2, orb, markers, H, skin_srgb, log):
     for p in model.prims:
         if p.pos is None or len(p.pos) == 0:
             continue
-        if (model.materials[p.material].get("name") if p.material is not None else None) in ("orb", "tmpl_hand", "tmpl_lower"):
+        if (model.materials[p.material].get("name") if p.material is not None else None) in ("orb", "tmpl_hand", "tmpl_lower", "tmpl_head", "tmpl_face"):
             continue                    # the clean ball and the new parts are never cut
         Fp = p.idx.reshape(-1, 3)
         c = p.pos[Fp].mean(1)
@@ -421,7 +421,7 @@ def _drop_loose_bits(model, centre, radius, max_faces=400):
     from scipy.sparse.csgraph import connected_components
     n_rm = 0
     for p in model.prims:
-        if p.material is not None and (model.materials[p.material].get("name") or "") in ("orb", "tmpl_hand", "tmpl_lower", "mf_face"):
+        if p.material is not None and (model.materials[p.material].get("name") or "") in ("orb", "tmpl_hand", "tmpl_lower", "mf_face", "tmpl_head", "tmpl_face"):
             continue
         F = p.idx.reshape(-1, 3)
         if len(F) == 0:

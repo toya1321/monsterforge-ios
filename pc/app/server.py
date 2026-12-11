@@ -224,7 +224,15 @@ def with_face(pid, mesh, m, s, markers):
             try:
                 from . import face as face_mod
                 fpts = face_mod.face_points(fp.get("front") if fuv is not None or nuv is not None else fp.get("front"), P["front"], mesh)
-                if fpts is not None:
+                if fpts is not None and s.get("newhead", True):
+                    from . import head as head_mod
+                    try:
+                        new_face = head_mod.put_head(mesh, fpts, head_c, head_r, s.get("skin") or [1, 0.85, 0.75],
+                                                     log=lambda t: status(pid, log=t))
+                    except Exception as ex:
+                        import traceback; traceback.print_exc()
+                        status(pid, log=f"(頭の作り直しはスキップ: {ex})")
+                if fpts is not None and not new_face:
                     new_face = face_mod.put_face(mesh, fpts, head_c, head_r, s.get("skin") or [1, 0.85, 0.75],
                                                  log=lambda t: status(pid, log=t))
             except Exception as ex:
