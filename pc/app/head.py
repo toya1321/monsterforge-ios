@@ -39,7 +39,7 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
     V0 = T["V"].astype(float).copy(); F0 = T["F"].astype(int); te = T["eyes"].astype(float)
     ear = T["ear"].astype(bool)
     # (the template goes on into the shoulders: only the neck is wanted, it ends inside the generated neck)
-    F0 = F0[(V0[F0][:, :, 1] > -1.45).all(1)]
+    F0 = F0[(V0[F0][:, :, 1] > -1.7).all(1)]
     # the template's human ears are flattened onto the skull: the character's own ears (elf ears...) are kept
     sg = np.sign(V0[ear, 0])
     V0[ear, 0] = sg * (1.06 + (np.abs(V0[ear, 0]) - 1.06) * 0.15)
@@ -135,7 +135,7 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
     Rn[cap] = 0.97 * r_old[cap]
     W = hc + Uw * Rn[:, None]
     # ---- the neck: fitted to the generated neck where it goes on into the body
-    neck = (V0[:, 1] < -1.25) & (V0[:, 1] > -1.46)
+    neck = (V0[:, 1] < -1.25) & (V0[:, 1] > -1.42)
     y_bot = W[neck, 1].min() if neck.any() else W[np.unique(F0), 1].min()
     if neck.any():
         nc = W[neck][:, [0, 2]].mean(0)
@@ -156,7 +156,23 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
                 newxz = (onc + rel * s_)
                 W[:, [0, 2]] += (newxz - W[:, [0, 2]]) * k[:, None]
                 _dbg(log, f"neck r_old {r_neck / span:.3f} r_tmpl {r_t / span:.3f}")
-    y_cut = y_bot + 0.2 * span
+    # below that the template widens into the shoulders: there it is kept a plain tube going on down into the
+    # body (no ragged end showing above a choker or the collar)
+    if neck.any():
+        nc2 = W[neck][:, [0, 2]].mean(0)
+        rn = np.linalg.norm(W[neck][:, [0, 2]] - nc2, axis=1)
+        dirs = W[neck][:, [0, 2]] - nc2
+        low = V0[:, 1] < -1.42
+        if low.any():
+            rel = W[low][:, [0, 2]] - nc2
+            rl = np.linalg.norm(rel, axis=1, keepdims=True) + 1e-12
+            # the neck's radius in that direction
+            ang_n = np.arctan2(dirs[:, 1], dirs[:, 0]); ang_l = np.arctan2(rel[:, 1], rel[:, 0])
+            j = np.argmin(np.abs(np.angle(np.exp(1j * (ang_l[:, None] - ang_n[None, :])))), 1)
+            rmax = 0.97 * rn[j][:, None]
+            W[np.where(low)[0][:, None], [0, 2]] = nc2 + rel / rl * np.minimum(rl, rmax)
+        y_bot = W[np.unique(F0), 1].min()
+    y_cut = y_bot + 0.2 * span      # (the old neck overlaps the new one's lower end and hides it)
     # ---- normals of the whole head (so the painted face and the rest meet without a shading seam)
     fn = np.cross(W[F0[:, 1]] - W[F0[:, 0]], W[F0[:, 2]] - W[F0[:, 0]])
     N = np.zeros_like(W)
@@ -191,10 +207,10 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
         sticks_out = sd > 0.18 * span
         # (the character's own ears: skin standing out sideways beside the head at eye height)
         sticks_out |= (np.abs(c[cand, 0] - cx) > 0.95 * span * sx) & (c[cand, 1] < ey + 0.8 * span) & (c[cand, 1] > ey - 0.75 * span) & (wf[nn] < 0.9)
-        front = wf[nn] > 0.5
+        front = (wf[nn] > 0.5) & (c[cand, 1] > ey - 1.05 * span)
         kill = (skinish & ~sticks_out) | (front & ~hairish & (sd > -0.15 * span) & (sd < 0.12 * span))
         # (inside the new head nothing can be seen; it goes too unless it is hair, which may come through it)
-        kill |= (sd < -0.02 * span) & ~hairish & (c[cand, 1] > y_cut + 0.2 * span)
+        kill |= (sd < -0.02 * span) & ~hairish & (c[cand, 1] > ey - 1.05 * span)   # (not round the neck: a choker stays)
         if kill.any():
             k_ = np.zeros(len(Fp), bool); k_[cand[kill]] = True
             p.idx = Fp[~k_].reshape(-1).astype(np.uint32); removed += int(kill.sum())
