@@ -42,7 +42,7 @@ def find_sphere(X, N, H, dens):
     return best
 
 
-def replace_orbs(model, markers, samples, log=print, pic_path=None):
+def replace_orbs(model, markers, samples, log=print, pic_path=None, skin=None):
     """samples: (points, normals, srgb colours) on the surface, area-uniform"""
     M = {k: np.asarray(v, float) for k, v in markers.items()}
     allP = model.all_pos; H = allP[:, 1].max() - allP[:, 1].min()
@@ -81,7 +81,7 @@ def replace_orbs(model, markers, samples, log=print, pic_path=None):
                 def on_ball(X, fn, c=c, r=r):
                     d = X - c; dl = np.linalg.norm(d, axis=1)
                     return (np.abs(dl - r) < 0.006 * H) & (np.einsum("ij,ij->i", fn, d / np.maximum(dl, 1e-9)[:, None]) > 0.75)
-                texproj.part_colour_transfer(model, on_ball, pic_path, log=log, name="手に持った玉", circle=(c, r))
+                texproj.part_colour_transfer(model, on_ball, pic_path, log=log, name="手に持った玉", circle=(c, r), avoid_srgb=skin)
             except Exception as ex:
                 log(f"(玉の色合わせはスキップ: {ex})")
     return model

@@ -191,15 +191,64 @@ def flatten_nose(m, head_centre, head_r, strength=40):
     painted over it (the drawn nose ends up beside the bump). Anime faces carry the nose in the drawing, so
     the bump is pressed down to a gentle rise."""
     P = np.concatenate([p.pos for p in m.prims])
-    c = np.asarray(head_centre, float)
+    c = np.asarray(head_centre, float); r = head_r
     # below the eyes and above the mouth, near the middle (the fringe above must not be taken for it)
-    box = (np.abs(P[:, 0] - c[0]) < 0.15 * head_r) & (P[:, 1] < c[1] - 0.4 * head_r) & (P[:, 1] > c[1] - 0.8 * head_r) \
+    box = (np.abs(P[:, 0] - c[0]) < 0.15 * r) & (P[:, 1] < c[1] - 0.4 * r) & (P[:, 1] > c[1] - 0.8 * r) \
         & (P[:, 2] > c[2])
     if box.sum() < 20:
         return None
     tip = P[box][np.argmax(P[box][:, 2])]
-    smooth_region(m, tip, 0.22 * head_r, strength, shrink=True)
+    # the cheeks around the nose: the face surface the bump stands on (a smooth quadratic fit)
+    dx = P[:, 0] - tip[0]; dy = P[:, 1] - tip[1]
+    zone = (np.abs(P[:, 0] - c[0]) < 0.5 * r) & (P[:, 1] < c[1] - 0.2 * r) & (P[:, 1] > c[1] - 1.0 * r) & (P[:, 2] > c[2] + 0.1 * r)
+    # front-most surface only (not hair behind, not the inside of the mouth)
+    # (the nose ends just under its tip: the mouth and chin below are not part of it)
+    syl = np.where(dy > 0, 0.45, 0.16)
+    ring = zone & (np.hypot(dx / 0.34, dy / syl) > r) & (np.hypot(dx / 0.5, dy / (syl + 0.15)) < r)
+    if ring.sum() > 30:
+        X = P[ring]
+        # keep the front-most point in each little column (the skin, not hair strands behind)
+        key = np.round((X[:, :2] - c[:2]) / (0.03 * r)).astype(int)
+        order = np.lexsort((-X[:, 2], key[:, 1], key[:, 0]))
+        ks = key[order]; first = np.ones(len(ks), bool); first[1:] = np.any(ks[1:] != ks[:-1], axis=1)
+        X = X[order][first]
+        u = (X[:, 0] - c[0]) / r; v = (X[:, 1] - c[1]) / r
+        A = np.stack([np.ones_like(u), u, v, u * u, u * v, v * v], 1)
+        coef, *_ = np.linalg.lstsq(A, X[:, 2], rcond=None)
+        uu = (P[:, 0] - c[0]) / r; vv = (P[:, 1] - c[1]) / r
+        fitz = np.stack([np.ones_like(uu), uu, vv, uu * uu, uu * vv, vv * vv], 1) @ coef
+        d = np.hypot(dx / 0.34, dy / syl) / r          # 0 at the tip, 1 at the ring
+        w = np.clip((1.0 - d) / 0.35, 0, 1)              # full inside, fading out towards the ring
+        # (a lock of the fringe hanging in front of the face is far above the cheeks: left alone)
+        above = zone & (P[:, 2] > fitz) & ((P[:, 2] < fitz + 0.22 * r) | (dy < 0.2 * r)) & (w > 0)
+        newz = P[:, 2].copy()
+        newz[above] = fitz[above] + (P[above, 2] - fitz[above]) * (1 - 0.92 * w[above])
+        k = 0
+        for p in m.prims:
+            n = len(p.pos); p.pos = p.pos.copy(); p.pos[:, 2] = newz[k:k + n]; k += n
+        recompute_normals(m)
+    smooth_region(m, tip, 0.22 * r, 10, shrink=False)
     return tip
+
+
+def add_nose(m, tip, head_r, height=0.06):
+    """a small anime nose exactly where the drawing has its nose: a soft ridge from between the eyes down to
+    the tip, and a short drop below it (moved by position, so the face piece and the head stay joined)"""
+    tip = np.asarray(tip, float); r = head_r
+    for p in m.prims:
+        P = p.pos
+        dx = (P[:, 0] - tip[0]) / r; dy = (P[:, 1] - tip[1]) / r
+        near = (np.abs(dx) < 0.3) & (dy > -0.25) & (dy < 0.55) & (P[:, 2] > tip[2] - 0.35 * r)
+        if not near.any():
+            continue
+        sy = np.where(dy > 0, 0.26, 0.06)             # long bridge above, short drop below
+        sx = np.where(dy > 0, 0.05 + 0.03 * np.clip(dy / 0.26, 0, 1), 0.065)
+        h = height * np.exp(-0.5 * ((dx / sx) ** 2 + (dy / sy) ** 2))
+        h *= np.where(dy > 0, 1 - 0.6 * np.clip(dy / 0.4, 0, 1), 1.0)   # the bridge fades towards the eyes
+        P = P.copy(); P[near, 2] += h[near] * r
+        p.pos = P
+    recompute_normals(m)
+    return m
 
 
 def smooth_region(m, centre, radius, iters=15, shrink=False):

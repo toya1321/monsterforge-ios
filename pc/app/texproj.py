@@ -600,7 +600,7 @@ def flow(A, ma, B, mb, levels=(4, 2, 1), radius=(8, 4, 3), win=(9, 11, 13), log=
 
 
 # ---------------------------------------------------------------- face decal
-def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_path=None, enhance=None):
+def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_path=None, enhance=None, nose_uv=None):
     """The generator's texture atlas gives the face only a few dozen texels, so drawn eyes turn into blocks.
     Cut the camera-facing part of the head out into its own piece whose texture IS the drawing (upscaled),
     mapped through the same fitted + flow-corrected projection: the face keeps every pixel of the picture."""
@@ -688,6 +688,8 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
         near = np.linalg.norm(dv, axis=1) < radius
         # the head only: nothing in front of the face (a held ball, a hand) and nothing below the chin (chest)
         near &= (c[:, 2] < face_front + 0.15 * radius) & (c[:, 1] > cut_y)
+        # nothing high up in the hair: the face ends at the forehead under the fringe
+        near &= c[:, 1] < centre[1] + 0.1 * radius
         # generous depth test: eye sockets and mouth sit a little behind the cheeks
         px, py, vis, seam = _lookup(pl, c, eps=0.05, use_seams=False, use_flow="rigid")
         # the inner face takes every forward-ish face: creases at the eyes/nose must not leave slits that show
@@ -695,6 +697,8 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
         # the face proper (eyes, nose, mouth) sits in the lower part of the head circle
         fcen = centre + np.array([0.0, -0.35 * radius, 0.0])
         inner = np.linalg.norm((c - fcen)[:, :2], axis=1) < radius * 0.62
+        # (only the front of the head: the side behind the eyes, toward the ear, is not the face)
+        inner &= c[:, 2] > face_front - 0.4 * radius
         # (in the inner face anything seen from the front counts, even folded little flaps facing away)
         # (the underside of the chin faces down: the drawing's chin line would be smeared over it)
         sel = near & ((fn[:, 2] > 0.25) | (inner & (c[:, 1] > fcen[1] - 0.25 * radius))) & vis
@@ -705,6 +709,10 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
         # outside the inner face (eyes, nose, mouth) the drawing may show things that hang IN FRONT of the
         # model there: hair over the ears, earrings beside the jaw. Where the drawing and the model disagree
         # strongly in colour, the model keeps its own.
+        # far out at the side of the head the drawing shows the ear sticking out sideways, which the model has
+        # further back: a drawn ear there would land on the temple as a stray line
+        sel &= inner | (np.abs(c[:, 0] - centre[0]) < 0.72 * radius) | (fn[:, 2] > 0.75)
+        blocked = ~(inner | (np.abs(c[:, 0] - centre[0]) < 0.72 * radius) | (fn[:, 2] > 0.75))
         rim = sel & ~inner & (np.abs(c[:, 0] - centre[0]) > 0.55 * radius)   # the sides (ears, earrings)
         if rim.any():
             ix = np.clip(np.round(py[rim]).astype(int), 0, rgb_full.shape[0] - 1)
@@ -713,6 +721,7 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
             _, nn = _ctree.query(c[rim]); bc = Csamp[nn]
             de = np.linalg.norm(_srgb2lab(np.clip(pc, 0, 1)) - _srgb2lab(np.clip(bc, 0, 1)), axis=1)
             r_idx = np.where(rim)[0]; sel[r_idx[de > 28]] = False
+            blocked[r_idx[de > 28]] = True
         # where the MODEL has hair (a lock of the fringe), the drawing behind it - an eye, the tiara, the
         # forehead - must not be painted onto that lock: the lock keeps its hair colour
         if hair_lab is not None and sel.any():
@@ -721,19 +730,71 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
             jx = np.clip(np.round(px[si]).astype(int), 0, rgb_full.shape[1] - 1)
             pl_ = _srgb2lab(np.clip(rgb_full[ix, jx], 0, 1))
             _, nn = _ctree.query(c[si]); bl_ = _srgb2lab(np.clip(Csamp[nn], 0, 1))
-            base_hair = np.linalg.norm(bl_ - hair_lab, axis=1) < 22
+            # (shaded hair is darker or lighter but keeps its hue: compare colour, not brightness)
+            # (inside the face proper - eyes, nose, mouth - only a clear match counts: red blush or a pink eye
+            #  corner of the generator's own face must not punch holes into the drawing)
+            base_hair = (np.linalg.norm(bl_ - hair_lab, axis=1) < 22) | \
+                (~inner[si] & (np.linalg.norm(bl_[:, 1:] - hair_lab[1:], axis=1) < 16) & (np.abs(bl_[:, 0] - hair_lab[0]) < 30))
             pic_hair = np.linalg.norm(pl_ - hair_lab, axis=1) < 30
             # (hair that is hair in both keeps the model's own strands too: mixing the drawn strands with the
             #  model's leaves jagged patches; the drawing is for the face itself)
             sel[si[base_hair]] = False
+            # (a single hair-coloured face alone in the face is the generator's lip or eye corner, not a lock:
+            #  the hole filling below may give it back to the drawing; real locks are many faces together)
             n_lock = int((base_hair & ~pic_hair).sum())
             if n_lock:
                 log(f"前髪など髪の部分に顔の絵が貼られないようにしました({n_lock} 面)")
+        # single faces left out in the middle of the face (a tiny fold under the lip...) would show the
+        # generator's own colour as a speck: a face whose neighbours are all in the drawing joins it
+        if sel.any():
+            try:
+                vid = p.idx.reshape(-1, 3)
+                ext = (p.pos.max(0) - p.pos.min(0)).max()
+                _, weld = np.unique(np.round(p.pos / (ext * 1e-5)).astype(np.int64), axis=0, return_inverse=True)
+                Fw = weld.reshape(-1)[vid]
+                for _ in range(2):
+                    e = np.sort(np.concatenate([Fw[:, [0, 1]], Fw[:, [1, 2]], Fw[:, [2, 0]]]), 1)
+                    key = e[:, 0] * (Fw.max() + 1) + e[:, 1]
+                    fid = np.tile(np.arange(len(Fw)), 3)
+                    order = np.argsort(key); ks = key[order]; fs_ = fid[order]
+                    same = ks[1:] == ks[:-1]
+                    a_, b_ = fs_[:-1][same], fs_[1:][same]
+                    cnt = np.zeros(len(Fw)); tot = np.zeros(len(Fw))
+                    np.add.at(tot, a_, 1); np.add.at(tot, b_, 1)
+                    np.add.at(cnt, a_, sel[b_]); np.add.at(cnt, b_, sel[a_])
+                    fill = ~sel & ~blocked & (tot >= 2) & (cnt >= tot) & near & vis
+                    if not fill.any():
+                        break
+                    sel = sel | fill
+            except Exception:
+                pass
         sel_all.append(sel)
     n = int(sum(x.sum() for x in sel_all))
     if n < 50:
         log("顔の高精細化: 顔が見つからないのでスキップ")
         return False
+    # where is the drawn nose on the model? (so the model's nose can be put exactly under it)
+    model._nose_tip = None
+    if nose_uv is not None:
+        try:
+            npx = np.array([nose_uv[0] * rgb_full.shape[1], nose_uv[1] * rgb_full.shape[0]])
+            best = None
+            for p, sel in zip(model.prims, sel_all):
+                if not sel.any():
+                    continue
+                v = np.unique(p.idx.reshape(-1, 3)[sel])
+                px, py, _, _ = _lookup(pl, p.pos[v], use_flow="rigid")
+                d = np.hypot(px - npx[0], py - npx[1])
+                # the front-most of the points that land on the drawn nose
+                close = d < max(1.5, d.min() + 1.0)
+                k = v[close][np.argmax(p.pos[v[close], 2])]
+                if best is None or d.min() < best[0]:
+                    best = (d.min(), p.pos[k].copy())
+            span = 0.06 * rgb_full.shape[0]
+            if best is not None and best[0] < span:
+                model._nose_tip = best[1]
+        except Exception:
+            model._nose_tip = None
     # picture region the face covers
     pts = []
     for p, sel in zip(model.prims, sel_all):
@@ -1009,7 +1070,7 @@ def lineart(img):
     return Image.fromarray((np.clip(ln * 1.4, 0, 1) * 255).astype(np.uint8)).convert("RGB")
 
 
-def clean_skin(model, skin_srgb, hair_srgb, log=print, frac=0.62):
+def clean_skin(model, skin_srgb, hair_srgb, log=print, frac=0.62, head=None):
     """stray hair-coloured specks and streaks on bare skin (chest, ears...): the generator paints them where
     hair hangs nearby. A hair-coloured texel whose surroundings on the body are mostly skin becomes skin
     (the local skin colour, so the shading stays). Real hair - big connected masses - is never touched."""
@@ -1054,6 +1115,11 @@ def clean_skin(model, skin_srgb, hair_srgb, log=print, frac=0.62):
         cell = (ij[:, 0], ij[:, 1], ij[:, 2])
         fs = Sb[cell] / np.maximum(Sb[cell] + Hb[cell], 1e-6)
         fix = is_hair & (fs > frac) & (Sb[cell] > 0)
+        if head is not None:
+            # the top of the head: the scalp under the hair is skin-coloured in the generator's texture, so
+            # the hair lying on it would look like specks on skin - it is the hair itself, never touched
+            hc, hr_ = np.asarray(head[0], float), float(head[1])
+            fix &= ~((np.linalg.norm(X - hc, axis=1) < 1.4 * hr_) & (X[:, 1] > hc[1] + 0.05 * hr_))
         # also the soft fringe of such a speck (between hair and skin colour)
         if not fix.any():
             continue
@@ -1097,7 +1163,7 @@ def match_score(model, pics, side_facing=None):
     return best
 
 
-def part_colour_transfer(model, inside, pic_path, log=print, name="部品", circle=None):
+def part_colour_transfer(model, inside, pic_path, log=print, name="部品", circle=None, avoid_srgb=None):
     """Give one part (e.g. a held orb) the colours the drawing gives it: the part's texels keep their own
     light and shade but their colour statistics (Lab mean / spread) are moved to those of the same part in
     the front picture. inside(points, face_normals) -> bool mask selects the part's surface in 3-D.
@@ -1162,6 +1228,16 @@ def part_colour_transfer(model, inside, pic_path, log=print, name="部品", circ
             continue
         # also the texels at the edges of those patches (seams would keep the old colour as thin lines)
         grown = _nd.binary_dilation(allm, iterations=1)
+        if avoid_srgb is not None:
+            # fingers resting on the part (a hand holding the ball) keep their skin colour
+            av = _srgb2lab(np.clip(np.asarray(avoid_srgb, float)[None], 0, 1))[0]
+            if np.linalg.norm(av - med) > 30:
+                Lc = _srgb2lab(img)
+                skinlike = np.linalg.norm(Lc - av, axis=-1) < 22
+                skinlike = _nd.binary_dilation(skinlike, iterations=1)
+                allm &= ~skinlike; grown &= ~skinlike
+                if not allm.any():
+                    continue
         L = _srgb2lab(img[allm])
         mu_s, sd_s = L.mean(0), L.std(0) + 1e-3
         ratio = np.clip(sd_t / sd_s, 0.5, 1.0); ratio[1:] = np.minimum(ratio[1:], 0.2)   # one clean colour, own shading
@@ -1210,3 +1286,118 @@ def paint_region(model, inside, rgb, avoid_lab=None, keep_shading=0.35):
         b = io.BytesIO(); Image.fromarray((img * 255 + 0.5).astype(np.uint8)).save(b, "PNG")
         model.image_bytes[s] = b.getvalue()
     return n
+
+
+def hair_fix(model, views, centre, radius, hair_srgb, skin_srgb, log=print):
+    """Patches on the head that are not hair-coloured although the drawing shows hair there (a pale, feather-like
+    lump the generator puts on the back of the head, light specks in the fringe) get the drawing's hair colour.
+    views: [(picture path, yaw k)] - back (2) and front (0). Ears (skin), the tiara, earrings (not hair in the
+    drawing) and the face are left alone."""
+    centre = np.asarray(centre, float)
+    hair = _srgb2lab(np.clip(np.asarray(hair_srgb, float)[None], 0, 1))[0]
+    skin = _srgb2lab(np.clip(np.asarray(skin_srgb, float)[None], 0, 1))[0]
+    Psamp, Nsamp, Csamp = sample_colours(model, 400000)
+    plans = []
+    for path, k in views:
+        try:
+            _, R = _yaw(Psamp, k)
+            pl = _make_plan(Psamp, Csamp, path, R, 1.0)
+            if pl["iou"] >= 0.78:
+                plans.append((k, pl))
+        except Exception:
+            pass
+    if not plans:
+        return 0
+    changed = 0
+    back_pts = []
+    for s in {(_image_of(model, p)) for p in model.prims} - {None}:
+        prims = [p for p in model.prims if _image_of(model, p) == s and p.uv is not None
+                 and (model.materials[p.material].get("name") or "") != "mf_face"]
+        if not prims:
+            continue
+        T = np.asarray(Image.open(io.BytesIO(model.image_bytes[s])).convert("RGB")).astype(np.float32) / 255
+        th, tw = T.shape[:2]
+        acc = np.zeros((th, tw, 3), np.float32); wsum = np.zeros((th, tw), np.float32)
+        for p in prims:
+            t = _texels(p, tw, th)
+            if t is None:
+                continue
+            ty, tx, tri, bary = t
+            F = p.idx.reshape(-1, 3)
+            X = np.einsum("nk,nkj->nj", bary, p.pos[F[tri]])
+            fn = np.cross(p.pos[F[tri, 1]] - p.pos[F[tri, 0]], p.pos[F[tri, 2]] - p.pos[F[tri, 0]])
+            fn /= np.linalg.norm(fn, axis=1, keepdims=True) + 1e-12
+            d = X - centre
+            # the head and, behind it, the hair down the back of the neck
+            head = ((np.linalg.norm(d * [1, 0.8, 1], axis=1) < 1.35 * radius) & (d[:, 1] > -0.9 * radius)) | \
+                ((d[:, 1] > -1.5 * radius) & (d[:, 1] <= -0.9 * radius) & (np.abs(d[:, 0]) < 0.9 * radius) & (d[:, 2] < -0.2 * radius))
+            if not head.any():
+                continue
+            hi = np.where(head)[0]
+            col = T[ty[hi], tx[hi]]; lab = _srgb2lab(col)
+            ab_h = np.linalg.norm(lab[:, 1:] - hair[1:], axis=1)
+            not_hair = (ab_h > 22) | (np.abs(lab[:, 0] - hair[0]) > 32)
+            chroma = np.hypot(lab[:, 1], lab[:, 2])
+            # bare skin (ears, forehead, the face) keeps its colour; so do coloured things that are not hair
+            # (the tiara, earrings): only whitish / greyish patches and off-shade hair are repainted
+            # (the drawing has the last word below: a texel is repainted only where the drawing shows hair)
+            is_skin = (np.linalg.norm(lab[:, 1:] - skin[1:], axis=1) < 8) & (chroma > 10) & (np.abs(lab[:, 0] - skin[0]) < 15)
+            # (from behind, a pale patch can be as light as skin: there the drawing alone decides - ears are skin
+            #  in the drawing too)
+            cand = not_hair & ((chroma < 32) | (ab_h < 22))
+            if not cand.any():
+                continue
+            ci = hi[cand]
+            for k, pl in plans:
+                Xi = X[ci]
+                if k == 0:     # from the front only the hair above the eyes (the face is the face decal's job)
+                    okf = (Xi[:, 1] > centre[1] - 0.1 * radius) & ~is_skin[cand]
+                else:
+                    okf = (Xi[:, 2] < centre[2])              # back half of the head
+                # (the lump is bumpy: judge facing by the direction from the head's centre, not by each little face)
+                rad = Xi - centre; rad /= np.linalg.norm(rad, axis=1, keepdims=True) + 1e-9
+                nrm = rad @ pl["R"].T
+                px, py, vis, seam = _lookup(pl, Xi, eps=0.03)
+                use = okf & vis & (nrm[:, 2] > 0.3)
+                if not use.any():
+                    continue
+                rgb = pl["rgb"]
+                jj = np.clip(np.round(py[use]).astype(int), 0, rgb.shape[0] - 1)
+                ii = np.clip(np.round(px[use]).astype(int), 0, rgb.shape[1] - 1)
+                # a little blur: the drawing's hair colour, not its single strands
+                pc = np.stack([ndimage.uniform_filter(rgb[..., c_], 5)[jj, ii] for c_ in range(3)], 1) if False else rgb[jj, ii]
+                pl_lab = _srgb2lab(np.clip(pc, 0, 1))
+                pic_hair = (np.linalg.norm(pl_lab[:, 1:] - hair[1:], axis=1) < 24) & (np.abs(pl_lab[:, 0] - hair[0]) < 35)
+                sel = np.where(use)[0][pic_hair]
+                if not len(sel):
+                    continue
+                w = np.clip(nrm[sel, 2], 0.3, 1)
+                gi = ci[sel]
+                if k == 2:
+                    back_pts.append(Xi[sel])
+                np.add.at(acc, (ty[gi], tx[gi]), pc[pic_hair] * w[:, None]); np.add.at(wsum, (ty[gi], tx[gi]), w)
+        m = wsum > 0
+        if m.sum() < 20:
+            continue
+        new = acc[m] / wsum[m][:, None]
+        # keep a hint of the model's own shading so the patch is not flat
+        Lm = _gray(T[m]); Ln = _gray(new)
+        new = np.clip(new * np.clip((0.75 + 0.25 * Lm / np.maximum(Ln, 1e-3))[:, None], 0.85, 1.15), 0, 1)
+        T2 = T.copy(); T2[m] = new
+        # soften the border of each patch into the hair around it
+        mm = ndimage.binary_dilation(m, iterations=2) & ~m
+        if mm.any():
+            bl = np.stack([ndimage.uniform_filter(T2[..., c_], 3) for c_ in range(3)], -1)
+            T2[mm] = bl[mm]
+        b = io.BytesIO(); Image.fromarray((np.clip(T2, 0, 1) * 255 + 0.5).astype(np.uint8)).save(b, "PNG")
+        model.image_bytes[s] = b.getvalue(); model.images[s]["mimeType"] = "image/png"
+        changed += int(m.sum())
+    model._hair_lump = None
+    if back_pts:
+        B = np.concatenate(back_pts)
+        if len(B) > 1500:       # a big patch on the back of the head: also the lumpy shape under it
+            cen = np.median(B, 0)
+            model._hair_lump = (cen.tolist(), float(np.clip(np.percentile(np.linalg.norm(B - cen, axis=1), 80), 0.3 * radius, 0.9 * radius)))
+    if changed:
+        log(f"頭の髪で、絵では髪なのに違う色になっていた所を髪の色にしました({changed} 画素)")
+    return changed

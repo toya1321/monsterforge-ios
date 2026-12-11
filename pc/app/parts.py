@@ -520,3 +520,19 @@ def extra_arm_score(P, C, poses, side_facing, masks, hair_rgb=None):
     cnt = np.array([len(i) for i in tree.query_ball_point(Y[::max(1, len(Y) // 4000)], 0.05 * H)])
     thin_frac = float((cnt < np.percentile([len(i) for i in tree.query_ball_point(X[::max(1, len(X) // 4000)], 0.05 * H)], 40)).mean())
     return float(len(Y) / max(len(P), 1) * thin_frac * 100)
+
+
+def nose_uv(pose, min_score=0.5):
+    """the drawn nose tip in a picture (0..1 of its width/height), from the face points of the pose reader"""
+    if not pose:
+        return None
+    kp, sc = np.asarray(pose["kp"]), np.asarray(pose["sc"])
+    if len(kp) < 91:
+        return None
+    face = 23                                  # COCO-WholeBody: 17 body + 6 feet, then 68 face points
+    idx = [face + 30, face + 33]               # nose tip, nose bottom
+    if min(sc[idx]) < min_score:
+        return None
+    x, y = kp[face + 30]
+    h, w = pose["shape"][:2]
+    return float(x / w), float(y / h)
