@@ -131,9 +131,29 @@ def _rebuild_one(model, X2, hm, H, skin_srgb, log, name, wm, em):
     A = np.c_[X2, np.ones(21)]
     coef, *_ = np.linalg.lstsq(A, z, rcond=None)
     zp = A @ coef
-    z = zp + np.clip(z - zp, -0.12 * hl, 0.12 * hl)
+    # (game hands are flat and calm: fingers follow the hand's plane, they do not wander in depth)
+    z = zp + np.clip(z - zp, -0.04 * hl, 0.04 * hl)
+    z_raw = z.copy()
     z = z - z[0] + wc[2]                         # the wrist joins the arm where it is
     K = np.c_[X2, z]
+    # Fingers pointing toward (or away from) the viewer look short in a drawing. A finger is given its real
+    # length again (proportions of an anime game hand: segments as fractions of the palm's length), the
+    # missing part going into depth - toward where the generated hand's fingertips are.
+    SEG = [(0.71, 0.43, 0.33), (0.5, 0.31, 0.35), (0.56, 0.35, 0.37), (0.53, 0.33, 0.36), (0.47, 0.27, 0.29)]
+    palm = np.linalg.norm(X2[9] - X2[0])         # (the drawing's own palm sets the scale)
+    for f, ch in enumerate(FINGERS):
+        sgn = 1.0 if z_raw[ch[3]] >= z_raw[ch[0]] else -1.0
+        prev2 = X2[ch[0]]; prev3 = K[ch[0]].copy()
+        for i in range(3):
+            b = ch[i + 1]
+            v2 = X2[b] - prev2; l2 = np.linalg.norm(v2)
+            want = SEG[f][i] * palm
+            dz = (z[b] - z[ch[i]])
+            if f > 0 and l2 < 0.85 * want:   # clearly short: the rest goes into depth (not for the thumb)
+                dz = dz + sgn * min(np.sqrt(max(want ** 2 - l2 ** 2, 0.0)), 0.8 * want)
+            prev2 = X2[b]
+            nb = prev3 + np.r_[v2, dz]
+            K[b] = nb; prev3 = nb
     # implicit hand
     allK = np.vstack([K, wc - adir * 0.1 * hl])
     lo = allK.min(0) - 0.25 * hl; hi = allK.max(0) + 0.25 * hl
@@ -141,24 +161,26 @@ def _rebuild_one(model, X2, hm, H, skin_srgb, log, name, wm, em):
     n = np.ceil((hi - lo) / vox).astype(int) + 1
     g = [lo[i] + np.arange(n[i]) * vox for i in range(3)]
     G = np.stack(np.meshgrid(*g, indexing="ij"), -1).reshape(-1, 3)
-    r_f = 0.06 * hl                                      # (full, soft fingers - not thin tubes)
+    # proportions measured on an anime game model (VRoid sample): fingers ~0.09 of the hand's length thick,
+    # palm ~0.22 thick at the knuckles, fingers side by side with only small gaps
+    r_f = 0.047 * hl
     wr = K[0]; mc = K[[5, 9, 13, 17]]
     # the wrist grows out of the arm's open end (a little way back inside it, so no gap can show)
     D = _rcone(G, wc - adir * 0.06 * hl, wr, 0.7 * wr_r, 0.095 * hl)
     # palm: a soft slab between wrist and knuckles
     for m in mc:
-        D = _smin(D, _rcone(G, wr, m, 0.095 * hl, 0.06 * hl), 0.04 * hl)
+        D = _smin(D, _rcone(G, wr, m, 0.1 * hl, 0.085 * hl), 0.04 * hl)
     for i in range(3):
-        D = _smin(D, _rcone(G, mc[i], mc[i + 1], 0.065 * hl, 0.065 * hl), 0.04 * hl)
+        D = _smin(D, _rcone(G, mc[i], mc[i + 1], 0.08 * hl, 0.08 * hl), 0.04 * hl)
     D = _smin(D, _rcone(G, wr, K[1], 0.09 * hl, 0.07 * hl), 0.04 * hl)    # the thumb's base
     # the ball of the thumb and the web between thumb and index finger (a thumb is no stick on the wrist)
     D = _smin(D, _rcone(G, K[1], K[5], 0.08 * hl, 0.06 * hl), 0.05 * hl)
-    D = _smin(D, _rcone(G, K[2], K[5], 0.065 * hl, 0.055 * hl), 0.05 * hl)
+    D = _smin(D, _rcone(G, K[1] + 0.35 * (K[2] - K[1]), K[5], 0.06 * hl, 0.05 * hl), 0.05 * hl)
     for f, ch in enumerate(FINGERS):
         rr = (1.2 if f == 0 else 1.0 - 0.08 * max(0, f - 2)) * r_f
         for i in range(3):
             a, b = K[ch[i]], K[ch[i + 1]]
-            D = _smin(D, _rcone(G, a, b, rr * (1 - 0.1 * i), rr * (0.9 - 0.1 * i)), 0.02 * hl)
+            D = _smin(D, _rcone(G, a, b, rr * (1 - 0.08 * i), rr * (0.92 - 0.08 * i)), 0.015 * hl)
     vol = ndimage.gaussian_filter(D.reshape(tuple(n)), 0.7)
     if vol.min() > 0:
         return False
@@ -191,7 +213,7 @@ def _rebuild_one(model, X2, hm, H, skin_srgb, log, name, wm, em):
             seg = np.linalg.norm(tip - prev)
             toward = (prev - tip) / (seg + 1e-12)
             # (on the surface of the fingertip: its axis + the finger's radius toward the back)
-            rt = rr * 0.7 / 0.76        # radius at the fingertip
+            rt = rr * 0.76 / 0.76       # radius at the fingertip
             items.append((tip + toward * rt * 0.5 + back_n * rt * 0.9, toward, back_n,
                           min(seg * 0.55, rt * 1.9), rt * 1.3, rt * 0.14))
         _nails.add_nails(model, items, skin_srgb)
