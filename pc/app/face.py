@@ -20,6 +20,10 @@ def _template():
     return _T
 
 
+NOSE = (0.0, -0.428)      # the template's nose tip (x, y), in eye-to-chin spans from the eyes' middle
+MOUTH = (0.0, -0.64)      # the template's lips meet here
+
+
 def face_points(pose, front_path, model):
     """eye centres and chin of the drawing, placed on the model's front (x, y) - or None"""
     if not pose or len(pose["kp"]) < 91:
@@ -35,7 +39,14 @@ def face_points(pose, front_path, model):
     if iou < 0.6:
         return None
     to = lambda p: np.array([lo[0] + p[0] * cs, lo[1] - p[1] * cs])
-    return {"eye_L": to(kp[eL].mean(0)), "eye_R": to(kp[eR].mean(0)), "chin": to(kp[chin])}
+    out = {"eye_L": to(kp[eL].mean(0)), "eye_R": to(kp[eR].mean(0)), "chin": to(kp[chin])}
+    # the nose's tip and the mouth's middle, so the 3-D nose and lips sit under the drawn ones
+    if sc[f + 30] >= 0.35:
+        out["nose"] = to(kp[f + 30])
+    mo = [f + 62, f + 66, f + 48, f + 54]
+    if sc[mo].mean() >= 0.35:
+        out["mouth"] = to(0.5 * (kp[[f + 62, f + 66]].mean(0) + kp[[f + 48, f + 54]].mean(0)))
+    return out
 
 
 def put_face(model, pts, head_c, head_r, skin_srgb, log=print):
@@ -65,7 +76,7 @@ def put_face(model, pts, head_c, head_r, skin_srgb, log=print):
     if abs(cx - head_c[0]) > 0.12 * r:
         cx = head_c[0]
     half = abs(eL[0] - eR[0]) * 0.5
-    sx = float(np.clip(half / (te[0, 0] * span), 0.85, 1.2))
+    sx = float(np.clip(half / (te[0, 0] * span), 0.7, 1.2))
     # depth: the template's eye front at the generated face's surface between the eyes and the nose
     band = (np.abs(P[:, 0] - cx) < 0.6 * half) & (P[:, 1] < ey + 0.05 * span) & (P[:, 1] > ey - 0.3 * span)
     if band.sum() < 10:
@@ -73,6 +84,28 @@ def put_face(model, pts, head_c, head_r, skin_srgb, log=print):
     z_face = float(np.percentile(P[band, 2], 90))
     zt_mid = float(np.max(V0[(np.abs(V0[:, 0]) < 0.3) & (V0[:, 1] < 0.05) & (V0[:, 1] > -0.3), 2]))
     W = np.stack([cx + V0[:, 0] * span * sx, ey + V0[:, 1] * span, z_face + (V0[:, 2] - zt_mid) * span], 1)
+    # bend the template so its eyes, nose tip, mouth and chin land exactly under the drawn ones (drawn anime faces
+    # put the nose and mouth higher, the eyes closer and often turn the face a little); the rim stays put
+    src, dst = [], []
+    for key, tp in (("eye_L", (te[0, 0], te[0, 1])), ("eye_R", (te[1, 0], te[1, 1])), ("nose", NOSE), ("mouth", MOUTH),
+                    ("chin", (0.0, -1.0))):
+        if key not in pts:
+            continue
+        if key.startswith("eye") and (te[0, 0] > 0) != (eL[0] > eR[0]):
+            tp = (-tp[0], tp[1])
+        b = np.array([cx + tp[0] * span * sx, ey + tp[1] * span])
+        d = np.clip(np.asarray(pts[key][:2], float) - b, -0.22 * span, 0.22 * span)
+        src.append(b); dst.append(d)
+    if len(src) >= 3:
+        from scipy.interpolate import RBFInterpolator
+        ang = np.linspace(0, 2 * np.pi, 16, endpoint=False)
+        ring = np.stack([cx + 1.25 * span * np.cos(ang), ey - 0.45 * span + 0.95 * span * np.sin(ang)], 1)
+        A = np.concatenate([np.array(src), ring]); D = np.concatenate([np.array(dst), np.zeros((len(ring), 2))])
+        f_ = RBFInterpolator(A / span, D / span, kernel="thin_plate_spline", smoothing=1e-4)
+        W[:, :2] += f_(W[:, :2] / span) * span
+        if __import__("os").environ.get("MF_DEBUG"):
+          log("DBG face warp " + " ".join(f"{k}:{np.round(d / span, 3)}" for k, d in zip(
+            [k for k in ("eye_L", "eye_R", "nose", "mouth", "chin") if k in pts], dst)))
     # the template's front surface as a height map (x, y) -> z, to know what it hides
     gx = np.linspace(W[:, 0].min(), W[:, 0].max(), 120); gy = np.linspace(W[:, 1].min(), W[:, 1].max(), 160)
     H = np.full((len(gy), len(gx)), np.nan)
