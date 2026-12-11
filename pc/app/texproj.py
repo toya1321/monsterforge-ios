@@ -600,7 +600,7 @@ def flow(A, ma, B, mb, levels=(4, 2, 1), radius=(8, 4, 3), win=(9, 11, 13), log=
 
 
 # ---------------------------------------------------------------- face decal
-def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_path=None, enhance=None, nose_uv=None):
+def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_path=None, enhance=None, nose_uv=None, face_uvs=None):
     """The generator's texture atlas gives the face only a few dozen texels, so drawn eyes turn into blocks.
     Cut the camera-facing part of the head out into its own piece whose texture IS the drawing (upscaled),
     mapped through the same fitted + flow-corrected projection: the face keeps every pixel of the picture."""
@@ -795,6 +795,29 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
                 model._nose_tip = best[1]
         except Exception:
             model._nose_tip = None
+    # the drawn eyes on the model (for shaping the face like a game character's)
+    model._face_marks = None
+    if face_uvs:
+        try:
+            marks = {}
+            for nm_, uv_ in face_uvs.items():
+                tp_ = np.array([uv_[0] * rgb_full.shape[1], uv_[1] * rgb_full.shape[0]])
+                best = None
+                for p, sel in zip(model.prims, sel_all):
+                    if not sel.any():
+                        continue
+                    v = np.unique(p.idx.reshape(-1, 3)[sel])
+                    px, py, _, _ = _lookup(pl, p.pos[v], use_flow="rigid")
+                    d = np.hypot(px - tp_[0], py - tp_[1])
+                    if best is None or d.min() < best[0]:
+                        best = (d.min(), p.pos[v[np.argmin(d)]].copy())
+                if best is not None and best[0] < 0.08 * rgb_full.shape[0]:
+                    marks[nm_] = best[1]
+            if "eye_L" in marks and "eye_R" in marks:
+                marks["chin_y"] = float(chin_y)
+                model._face_marks = marks
+        except Exception:
+            model._face_marks = None
     # picture region the face covers
     pts = []
     for p, sel in zip(model.prims, sel_all):
@@ -1318,7 +1341,7 @@ def hair_fix(model, views, centre, radius, hair_srgb, skin_srgb, log=print):
     dS = Psamp - centre
     head_s = (np.linalg.norm(dS * [1, 0.8, 1], axis=1) < 1.6 * radius) & (dS[:, 1] > -1.6 * radius)
     changed = 0
-    back_pts = []
+    back_pts = []; long_pts = []
     # ---- pass 1: where the drawing says "hair" but the model has something else
     jobs = []
     for s in {(_image_of(model, p)) for p in model.prims} - {None}:
@@ -1359,6 +1382,9 @@ def hair_fix(model, views, centre, radius, hair_srgb, skin_srgb, log=print):
             hue = np.degrees(np.arctan2(lab[:, 2], lab[:, 1]))
             gold = (chroma > 30) & (hue > 55) & (hue < 110)
             cand = not_hair & ((chroma < 32) | (ab_h < 22))
+            # long hair down the back that the generator half made as feathers: all of it is repainted where
+            # the back drawing shows hair, so it comes out as one even mass (not a patchwork)
+            cand |= lh & ~gold & ~is_skin
             took = np.zeros(len(hi), bool)
             for k, pl in plans:
                 ci = np.where(cand & ~took)[0]
@@ -1397,8 +1423,12 @@ def hair_fix(model, views, centre, radius, hair_srgb, skin_srgb, log=print):
                 took[ci[sel]] = True
                 if k == 2:
                     back_pts.append(X[gi])
-            r_ = ~took & ~is_skin & ~gold & ~lh          # (down the back only what the drawing confirmed)
-            rest.append((ty[hi[r_]], tx[hi[r_]], X[hi[r_]], not_hair[r_] & (chroma[r_] < 32) & (lab[r_, 0] > 50)))
+                    long_pts.append(X[gi][lh[ci[sel]]])
+            # (down the back only pale bits right next to confirmed hair: the wings beside it stay white)
+            r_ = ~took & ~is_skin & ~gold
+            pale_ = not_hair[r_] & (chroma[r_] < 32) & (lab[r_, 0] > 50)
+            r_lh = lh[r_]
+            rest.append((ty[hi[r_]], tx[hi[r_]], X[hi[r_]], pale_, r_lh))
         jobs.append((s, T, found, rest))
     allfound = [f[2] for _, _, fl, _ in jobs for f in fl]
     if not allfound:
@@ -1425,11 +1455,11 @@ def hair_fix(model, views, centre, radius, hair_srgb, skin_srgb, log=print):
         for ty_, tx_, X_, det in found:
             c_ = np.clip(local_hair(X_) * (1 + 0.6 * det)[:, None], 0, 1)
             np.add.at(acc, (ty_, tx_), c_); np.add.at(wsum, (ty_, tx_), 1.0)
-        for ty_, tx_, X_, pale in rest:
+        for ty_, tx_, X_, pale, in_lh in rest:
             if not len(X_):
                 continue
             dd, _ = ftree.query(X_)
-            inside = (dd < 0.1 * radius) | (pale & (dd < 0.25 * radius))
+            inside = np.where(in_lh, pale & (dd < 0.06 * radius), (dd < 0.1 * radius) | (pale & (dd < 0.25 * radius)))
             if inside.any():
                 c_ = local_hair(X_[inside])
                 np.add.at(acc, (ty_[inside], tx_[inside]), c_); np.add.at(wsum, (ty_[inside], tx_[inside]), 1.0)
@@ -1468,6 +1498,15 @@ def hair_fix(model, views, centre, radius, hair_srgb, skin_srgb, log=print):
         b = io.BytesIO(); Image.fromarray((np.clip(T2, 0, 1) * 255 + 0.5).astype(np.uint8)).save(b, "PNG")
         model.image_bytes[s] = b.getvalue(); model.images[s]["mimeType"] = "image/png"
         changed += int(m.sum())
+    # long hair down the back that came out as feather scales: smoothed into a mass of hair, slice by slice
+    model._hair_long = []
+    if long_pts:
+        Lp = np.concatenate(long_pts)
+        if len(Lp) > 800:
+            for y0 in np.arange(Lp[:, 1].min(), Lp[:, 1].max(), 0.4 * radius):
+                sl = Lp[(Lp[:, 1] >= y0) & (Lp[:, 1] < y0 + 0.4 * radius)]
+                if len(sl) > 200:
+                    model._hair_long.append((np.median(sl, 0).tolist(), float(0.6 * radius)))
     model._hair_lump = None
     if back_pts:
         B = np.concatenate(back_pts)
@@ -1476,4 +1515,99 @@ def hair_fix(model, views, centre, radius, hair_srgb, skin_srgb, log=print):
             model._hair_lump = (cen.tolist(), float(np.clip(np.percentile(np.linalg.norm(B - cen, axis=1), 80), 0.3 * radius, 0.9 * radius)))
     if changed:
         log(f"頭の髪で、絵では髪なのに違う色になっていた所を周りの髪に合わせて直しました({changed} 画素)")
+    return changed
+
+
+def ear_fix(model, views, centre, radius, skin_srgb, hair_srgb, log=print):
+    """Ears that came out partly (or, at the back, wholly) in the hair's colour: where the side and back
+    drawings show skin at the ear, the ear becomes skin. The ears are found as the skin-coloured parts sticking
+    out at either side of the head; only texels near them are touched."""
+    from scipy.spatial import cKDTree
+    centre = np.asarray(centre, float)
+    skin = _srgb2lab(np.clip(np.asarray(skin_srgb, float)[None], 0, 1))[0]
+    hair = _srgb2lab(np.clip(np.asarray(hair_srgb, float)[None], 0, 1))[0]
+    Ps, Ns, Cs = sample_colours(model, 400000)
+    Ls = _srgb2lab(np.clip(Cs, 0, 1))
+    d = Ps - centre
+    zone = (np.abs(d[:, 0]) > 0.6 * radius) & (np.abs(d[:, 0]) < 1.6 * radius) & (np.abs(d[:, 1]) < 0.7 * radius) & \
+        (np.abs(d[:, 2]) < 1.0 * radius)
+    sk_s = (np.linalg.norm(Ls[:, 1:] - skin[1:], axis=1) < 12) & (np.abs(Ls[:, 0] - skin[0]) < 18)
+    ears = []
+    for sg in (1, -1):
+        e = zone & sk_s & (np.sign(d[:, 0]) == sg)
+        if e.sum() > 40:
+            # the ear sticks out: the outermost skin there
+            pts = Ps[e]; far = pts[np.abs(pts[:, 0] - centre[0]) >= np.percentile(np.abs(pts[:, 0] - centre[0]), 50)]
+            ears.append(np.median(far, 0))
+    if not ears:
+        return 0
+    plans = []
+    for path, ks in views:
+        best = None
+        for k in ks:
+            try:
+                _, R = _yaw(Ps, k)
+                pl = _make_plan(Ps, Cs, path, R, 1.0)
+                if pl["iou"] >= 0.75 and (best is None or pl["iou"] > best["iou"]):
+                    best = pl
+            except Exception:
+                pass
+        if best is not None:
+            plans.append(best)
+    if not plans:
+        return 0
+    E = np.array(ears)
+    skin_pts = Ps[zone & sk_s]
+    stree = cKDTree(skin_pts) if len(skin_pts) else None
+    changed = 0
+    for s in {(_image_of(model, p)) for p in model.prims} - {None}:
+        prims = [p for p in model.prims if _image_of(model, p) == s and p.uv is not None
+                 and (model.materials[p.material].get("name") or "") not in ("mf_face",) and
+                 not (model.materials[p.material].get("name") or "").startswith("tmpl_")]
+        if not prims:
+            continue
+        T = np.asarray(Image.open(io.BytesIO(model.image_bytes[s])).convert("RGB")).astype(np.float32) / 255
+        th, tw = T.shape[:2]
+        acc = np.zeros((th, tw, 3), np.float32); wsum = np.zeros((th, tw), np.float32)
+        for p in prims:
+            t = _texels(p, tw, th)
+            if t is None:
+                continue
+            ty, tx, tri, bary = t
+            F = p.idx.reshape(-1, 3)
+            X = np.einsum("nk,nkj->nj", bary, p.pos[F[tri]])
+            dE = np.min(np.linalg.norm(X[:, None, :] - E[None], axis=2), axis=1)
+            near = dE < 0.6 * radius
+            if not near.any():
+                continue
+            ni = np.where(near)[0]
+            lab = _srgb2lab(T[ty[ni], tx[ni]])
+            not_skin = (np.linalg.norm(lab[:, 1:] - skin[1:], axis=1) > 12) | (np.abs(lab[:, 0] - skin[0]) > 20)
+            ni = ni[not_skin]
+            if not len(ni):
+                continue
+            fn = np.cross(p.pos[F[tri[ni], 1]] - p.pos[F[tri[ni], 0]], p.pos[F[tri[ni], 2]] - p.pos[F[tri[ni], 0]])
+            fn /= np.linalg.norm(fn, axis=1, keepdims=True) + 1e-12
+            # hair-coloured strokes ON the ear: texels lying right next to the ear's own skin (closer than the
+            # ear is thick), out at the side where only the ear is. Hair beside the ear is further away.
+            if stree is None:
+                continue
+            ds_, _ = stree.query(X[ni])
+            on_ear = (ds_ < 0.07 * radius) & (np.abs(X[ni, 0] - centre[0]) > 0.8 * radius)
+            ri = ni[on_ear]
+            if len(ri):
+                np.add.at(acc, (ty[ri], tx[ri]), np.tile(np.asarray(skin_srgb, float) * 0.95, (len(ri), 1)))
+                np.add.at(wsum, (ty[ri], tx[ri]), 1.0)
+        m = wsum > 0
+        if m.sum() < 10:
+            continue
+        T2 = T.copy(); T2[m] = acc[m] / wsum[m][:, None]
+        mm = ndimage.binary_dilation(m, iterations=2) & ~m
+        if mm.any():
+            bl = np.stack([ndimage.uniform_filter(T2[..., c_], 3) for c_ in range(3)], -1); T2[mm] = bl[mm]
+        b = io.BytesIO(); Image.fromarray((np.clip(T2, 0, 1) * 255 + 0.5).astype(np.uint8)).save(b, "PNG")
+        model.image_bytes[s] = b.getvalue(); model.images[s]["mimeType"] = "image/png"
+        changed += int(m.sum())
+    if changed:
+        log(f"耳を肌の色にしました(髪の色が付いていた {changed} 画素)")
     return changed

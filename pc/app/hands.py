@@ -103,22 +103,67 @@ def _rebuild_one(model, name, mode, X2, orb, markers, H, skin_srgb, log):
     ctree = cKDTree(Ps_); Ls_ = texproj._srgb2lab(np.clip(Cs_, 0, 1))
     removed = 0; ring = []; backup = []
     wc_guess = cut; hax = hm - cut; hax /= np.linalg.norm(hax) + 1e-12
+    # the sleeve's colour, read on the forearm
+    fa = em + (wm - em) * 0.55
+    dfa, nfa = ctree.query(fa, k=200)
+    sleeve_lab = np.median(Ls_[nfa], axis=0) if np.median(dfa) < 0.1 * hl0 * 3 else None
+    if sleeve_lab is not None and np.linalg.norm(sleeve_lab - sk) < 7:
+        sleeve_lab = None                                 # a bare arm: skin is skin
+    sleeve_end = None
+    if sleeve_lab is not None:
+        # where the sleeve (or glove) really ends along the arm: the generated hand starts there, whatever
+        # the joint guess says
+        ax0 = em; axd = hm - em; axl = np.linalg.norm(axd); axd = axd / (axl + 1e-12)
+        rel_ = Ps_ - ax0; t_ = rel_ @ axd
+        dax = np.linalg.norm(rel_ - np.outer(t_, axd), axis=1)
+        tube = (t_ > 0.3 * axl) & (t_ < 1.3 * axl) & (dax < 0.45 * hl0)
+        if orb is not None:
+            tube &= np.linalg.norm(Ps_ - orb[0], axis=1) > 1.05 * orb[1]
+        slv = tube & (np.linalg.norm(Ls_ - sleeve_lab, axis=1) < 16)
+        if slv.sum() > 30:
+            # walk along the arm in thin slices: the sleeve ends at the first slice where it is no longer
+            # mostly sleeve (pale highlights on the hand further on don't count)
+            step = 0.04 * hl0; t_end = None
+            for t0 in np.arange(0.3 * axl, 1.3 * axl, step):
+                sl = tube & (t_ >= t0) & (t_ < t0 + step)
+                if sl.sum() < 15:
+                    continue
+                frac = slv[sl].mean()
+                if frac >= 0.5:
+                    t_end = t0 + step
+                elif t_end is not None:
+                    break
+            if t_end is not None:
+                endpts = Ps_[slv & (t_ > t_end - 0.06 * hl0) & (t_ <= t_end)]
+                sleeve_end = (t_end, endpts.mean(0) if len(endpts) > 5 else ax0 + axd * t_end, axd)
     for p in model.prims:
         if p.pos is None or len(p.pos) == 0:
             continue
+        if (model.materials[p.material].get("name") if p.material is not None else None) in ("orb", "tmpl_hand", "tmpl_lower"):
+            continue                    # the clean ball and the new parts are never cut
         Fp = p.idx.reshape(-1, 3)
         c = p.pos[Fp].mean(1)
         along = (c - cut) @ adir
         # (skin of the old hand a little before the cut, around the hand's own axis, goes too: the generated
         #  hand does not always end where the wrist joint was put)
         rel = c - wc_guess; dist_ax = np.linalg.norm(rel - np.outer(rel @ hax, hax), axis=1)
-        zone = (np.linalg.norm(c - hm, axis=1) < 1.3 * hl) & (along > -0.12 * hl) & (dist_ax < 0.65 * hl)
+        # (inside a sleeve the old hand may start well before the joint: anything not sleeve there goes)
+        if sleeve_end is not None:
+            # everything past the sleeve's end (minus a little overlap) near the arm's line
+            ta = (c - em) @ sleeve_end[2]
+            along = ta - (sleeve_end[0] - 0.02 * hl)
+            zone = (np.linalg.norm(c - hm, axis=1) < 1.5 * hl) & (along > -0.15 * hl) & (dist_ax < 0.65 * hl)
+        else:
+            zone = (np.linalg.norm(c - hm, axis=1) < 1.5 * hl) & (along > -0.12 * hl) & (dist_ax < 0.65 * hl)
         cand = zone & ((along > 0) | True)
         past = np.zeros(len(c), bool)
         if cand.any():
             ip = np.where(cand)[0]
             _, nn = ctree.query(c[ip])
             skin_like = (np.linalg.norm(Ls_[nn] - sk, axis=1) < 28) & (np.hypot(Ls_[nn, 1], Ls_[nn, 2]) > 0.55 * np.hypot(sk[1], sk[2]))
+            # (anything there that is not the sleeve's own cloth belongs to the old hand, pale or not)
+            if sleeve_lab is not None:
+                skin_like |= np.linalg.norm(Ls_[nn] - sleeve_lab, axis=1) > 18
             ball = keep_ball(c[ip])
             # past the wrist: everything but a cuff and the ball's own surface; before it: only skin
             cuff = ~skin_like & (along[ip] < 0.15 * hl) & (dist_ax[ip] < 0.5 * hl)
@@ -126,16 +171,30 @@ def _rebuild_one(model, name, mode, X2, orb, markers, H, skin_srgb, log):
             if orb is not None:     # bits of the old fingers left floating just outside the ball
                 dd = np.linalg.norm(c[ip] - orb[0], axis=1)
                 debris = (dd >= 1.03 * orb[1]) & (dd < 1.25 * orb[1])
+            orb_made = any((mt.get("name") == "orb") for mt in model.materials)
+            if orb_made:
+                ball = np.zeros_like(ball)          # (the generated ball is gone already: what is left there is the old hand)
             take = np.where(along[ip] > 0, ~cuff & ~ball, (skin_like & ~ball) | debris)
             past[ip[take]] = True
         if past.any():
             vin = np.zeros(len(p.pos), bool); vin[Fp[past].ravel()] = True
             vout = np.zeros(len(p.pos), bool); vout[Fp[~past].ravel()] = True
-            ring.append(p.pos[vin & vout & ((p.pos - cut) @ adir > -0.15 * hl)])
+            rv = vin & vout & ((p.pos - cut) @ adir > -0.4 * hl)
+            if orb is not None:      # (the edge left round the ball is not the wrist)
+                rv &= np.linalg.norm(p.pos - orb[0], axis=1) > 1.15 * orb[1]
+            ring.append(p.pos[rv])
             backup.append((p, p.idx.copy()))
             p.idx = Fp[~past].reshape(-1).astype(np.uint32); removed += int(past.sum())
     ring = np.concatenate(ring) if ring else np.zeros((0, 3))
-    wc = ring.mean(0) if len(ring) >= 6 else cut
+    if sleeve_end is not None:
+        wc = sleeve_end[1]
+        adir = sleeve_end[2] * 0.5 + adir * 0.5; adir /= np.linalg.norm(adir)
+    elif len(ring) >= 6:
+        # the open end of the sleeve/arm: the ring furthest along the arm (bits cut deeper inside don't count)
+        al = (ring - cut) @ adir
+        wc = ring[al >= np.percentile(al, 60)].mean(0)
+    else:
+        wc = cut
     try:
         ok = _place_template(model, name, mode, X2, orb, wc, adir, hl, own, skin_srgb)
     except Exception:
@@ -144,6 +203,9 @@ def _rebuild_one(model, name, mode, X2, orb, markers, H, skin_srgb, log):
         for p, idx in backup:
             p.idx = idx
         return False
+    import os as _os
+    if _os.environ.get("MF_DEBUG"):
+        log(f"DBG {name} sleeve_end={None if sleeve_end is None else np.round(sleeve_end[1],3)} wc={np.round(wc,3)} cut={np.round(cut,3)} hm={np.round(hm,3)} removed={removed}")
     side = "左手" if sd == "L" else "右手"
     how = {"drawing": "絵の指のポーズ", "hold": "玉を握る形", "rest": "自然に開いた形"}[mode]
     log(f"{side}をゲームキャラの手で作り直しました({how}、元の手 {removed} 面を置き換え)")
@@ -225,28 +287,44 @@ def _place_template(model, name, mode, X2, orb, wc, adir, hl, own, skin_srgb):
         # tilt the hand about its side axis so the palm rests on the ball
         c, rad = orb
         best = None
-        for phi in np.radians(np.arange(-45, 46, 5)):
-            Rt = _rot_axis(tz, phi)
-            tx2, ty2 = Rt @ tx, Rt @ ty
-            Rg2 = frame_R(tx2, ty2, tz)
-            palm_c = ((JP[7] + JP[0]) * 0.5 - org) @ Rg2.T * s + wc - adir * 0.06 * hl - ty2 * 0.03 * hl
-            err = abs(np.linalg.norm(palm_c - c) - (rad + 0.06 * hl))
-            if best is None or err < best[0]:
-                best = (err, Rg2, tx2, ty2)
-        _, Rg, tx, ty = best
+        # the wrist stays where the sleeve ends; the hand turns there until its palm rests on the ball (its
+        # knuckles just outside it), bending as little as it can
+        best = None
+        for phi in np.radians(np.arange(-70, 71, 5)):
+            for psi in np.radians(np.arange(-40, 41, 10)):
+                Rt = _rot_axis(ty, psi) @ _rot_axis(tz, phi)
+                tx2, ty2, tz2 = Rt @ tx, Rt @ ty, Rt @ tz
+                Rg2 = frame_R(tx2, ty2, tz2)
+                pl_ = lambda X: (X - org) @ Rg2.T * s + wc - adir * 0.12 * hl
+                palm_c = pl_((JP[7] + JP[0]) * 0.5) - ty2 * 0.03 * hl
+                knuck = pl_(JP[[4, 7, 10, 13]])
+                err = abs(np.linalg.norm(palm_c - c) - (rad + 0.05 * hl))
+                inside = np.clip(rad + 0.03 * hl - np.linalg.norm(knuck - c, axis=1), 0, None).sum()
+                face = (c - palm_c) @ (-ty2) / (np.linalg.norm(c - palm_c) + 1e-9)    # palm toward the ball
+                # (a ball is held from below: a palm over its front would hide it)
+                below = np.clip((palm_c[1] - (c[1] - 0.3 * rad)) / rad, 0, None)
+                cost = err + 3 * inside + 0.02 * hl * (abs(phi) + abs(psi)) + 0.05 * hl * (1 - face) + 0.08 * hl * below
+                if best is None or cost < best[0]:
+                    best = (cost, Rg2, tx2, ty2, tz2)
+        _, Rg, tx, ty, tz = best
+
+    deep = 0.12 if mode == "hold" else 0.06
 
     def place(X):
-        return (X - org) @ Rg.T * s + wc - adir * 0.06 * hl            # (the wrist reaches into the arm)
+        return (X - org) @ Rg.T * s + wc - adir * deep * hl            # (the wrist reaches into the arm)
 
     heads = place(JP); tails = np.zeros_like(heads)
     for f, ch in enumerate(CHAINS):
         tails[ch[0]] = heads[ch[1]]; tails[ch[1]] = heads[ch[2]]; tails[ch[2]] = place(JE[f:f + 1])[0]
     back_w = ty                                           # back of the hand, world
 
+    # a game hand's thumb rests close along the index finger, not splayed out sideways
+    thumb_in = _rot_axis(ty, np.radians(28 if not right else -28))
+
     def pose_fingers(target_dirs=None, curls=None):
         Rb = [np.eye(3) for _ in range(16)]; newhead = heads.copy(); tips = []
         for f, ch in enumerate(CHAINS):
-            Racc = np.eye(3); prev_tail = None
+            Racc = thumb_in.copy() if f == 0 else np.eye(3); prev_tail = None
             for i, b in enumerate(ch):
                 h0, t0 = heads[b], tails[b]
                 hd = h0 if i == 0 else prev_tail
@@ -254,8 +332,10 @@ def _place_template(model, name, mode, X2, orb, wc, adir, hl, own, skin_srgb):
                 if target_dirs is not None:
                     want = target_dirs[f][i]
                     rn = rest / np.linalg.norm(rest); wn = want / (np.linalg.norm(want) + 1e-12)
-                    ang = np.arccos(np.clip(rn @ wn, -1, 1)); lim = np.radians(70)
-                    k_ = 0.85 if ang * 0.85 <= lim else lim / max(ang, 1e-9)
+                    ang = np.arccos(np.clip(rn @ wn, -1, 1))
+                    # (the thumb's reading is the least sure: it only leans a little toward the drawing)
+                    lim = np.radians(30 if f == 0 else 70); fol = 0.5 if f == 0 else 0.85
+                    k_ = fol if ang * fol <= lim else lim / max(ang, 1e-9)
                     Rstep = _rot_between(rest, rn * (1 - k_) + wn * k_)
                 else:
                     th = curls[f] * (1.0 if i == 0 else 1.1)

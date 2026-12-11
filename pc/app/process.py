@@ -251,8 +251,9 @@ def add_nose(m, tip, head_r, height=0.06):
     return m
 
 
-def smooth_region(m, centre, radius, iters=15, shrink=False):
-    """extra smoothing that fades out at the radius (a clean face surface for toon shading)"""
+def smooth_region(m, centre, radius, iters=15, shrink=False, regions=None):
+    """extra smoothing that fades out at the radius (a clean face surface for toon shading).
+    regions: several (centre, radius) smoothed together in one pass"""
     from scipy import sparse
     P = np.concatenate([p.pos for p in m.prims]); offs = np.cumsum([0] + [len(p.pos) for p in m.prims])
     F = np.concatenate([p.idx.reshape(-1, 3).astype(np.int64) + offs[i] for i, p in enumerate(m.prims)])
@@ -263,7 +264,12 @@ def smooth_region(m, centre, radius, iters=15, shrink=False):
     e = np.concatenate([wid[F[:, [0, 1]]], wid[F[:, [1, 2]]], wid[F[:, [2, 0]]]])
     A = sparse.coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(n, n)).tocsr(); A = ((A + A.T) > 0).astype(float)
     deg = np.asarray(A.sum(1)).ravel(); deg[deg == 0] = 1
-    wgt = np.clip(1.5 - np.linalg.norm(W - np.asarray(centre), axis=1) / radius, 0, 1)[:, None]
+    if regions:
+        wgt = np.zeros((n, 1))
+        for c_, r_ in regions:
+            wgt = np.maximum(wgt, np.clip(1.5 - np.linalg.norm(W - np.asarray(c_), axis=1) / r_, 0, 1)[:, None])
+    else:
+        wgt = np.clip(1.5 - np.linalg.norm(W - np.asarray(centre), axis=1) / radius, 0, 1)[:, None]
     for _ in range(iters):
         for lam in ((0.5,) if shrink else (0.5, -0.53)):     # shrink: plain Laplacian, flattens bumps
             W = W + lam * wgt * ((A @ W) / deg[:, None] - W)
@@ -272,3 +278,66 @@ def smooth_region(m, centre, radius, iters=15, shrink=False):
         p.pos = newP[offs[i]:offs[i + 1]]
     recompute_normals(m)
     return m
+
+
+def face_shape(m, marks, head_r, nose_x=None, log=print):
+    """The lower face (nose, mouth, cheeks, chin) given the shape of an anime game character's face (VRoid
+    sample: a small nose, a smooth mouth area, a narrow chin), fitted between the drawn eyes and the chin. The
+    eyes and everything above them keep the generated shape; the change fades out toward the sides."""
+    import os
+    from scipy.interpolate import RegularGridInterpolator
+    d = np.load(os.path.join(os.path.dirname(__file__), "assets", "face_template.npz"))
+    xs, ys, Z = d["xs"], d["ys"], d["Z"].copy()
+    # fill the holes of the height map (nearest values)
+    from scipy import ndimage
+    mask = np.isnan(Z)
+    if mask.any():
+        idx = ndimage.distance_transform_edt(mask, return_distances=False, return_indices=True)
+        Z = Z[tuple(idx)]
+    f_t = RegularGridInterpolator((ys, xs), Z, bounds_error=False, fill_value=None)
+    eL, eR = np.asarray(marks["eye_L"], float), np.asarray(marks["eye_R"], float)
+    eye = 0.5 * (eL + eR); chin_y = float(marks["chin_y"])
+    s = (eye[1] - chin_y) / (float(d["eye_y"]) - float(d["chin_y"]))
+    sx = (abs(eL[0] - eR[0]) * 0.5) / float(d["eye_dx"])
+    if not (0.4 < s < 3.0) or not (0.4 < sx < 3.0):
+        return False
+    cx = eye[0] if nose_x is None or abs(nose_x - eye[0]) > 0.15 * head_r else nose_x
+    P = np.concatenate([p.pos for p in m.prims])
+    u = (P[:, 0] - cx) / sx; v = float(d["eye_y"]) + (P[:, 1] - eye[1]) / s
+    span = eye[1] - chin_y
+    region = (P[:, 1] < eye[1] - 0.1 * span) & (P[:, 1] > chin_y - 0.25 * span) & (np.abs(P[:, 0] - cx) < 2.2 * abs(eL[0] - eR[0])) \
+        & (P[:, 2] > eye[2] - 0.6 * head_r)
+    if region.sum() < 50:
+        return False
+    zt = f_t(np.stack([np.clip(v, ys[0], ys[-1]), np.clip(u, xs[0], xs[-1])], 1)) * s
+    # only the face's own surface, not locks of hair hanging in front of it: the front-most layer per column
+    key = np.round((P[:, :2] - P[region, :2].min(0)) / (0.02 * head_r)).astype(int)
+    front = np.zeros(len(P), bool)
+    ri = np.where(region)[0]
+    order = ri[np.lexsort((-P[ri, 2], key[ri, 1], key[ri, 0]))]
+    ks = key[order]; firsts = np.r_[True, np.any(ks[1:] != ks[:-1], axis=1)]
+    top_z = np.zeros(len(P)); grp = np.cumsum(firsts) - 1
+    tz = P[order[firsts], 2]
+    top_z[order] = tz[grp]
+    surf = region & (P[:, 2] > top_z - 0.06 * head_r)
+    # depth offset: template and model agree on the cheeks below the eyes
+    cheek = surf & (np.abs(np.abs(P[:, 0] - cx) - 1.2 * abs(eL[0] - eR[0]) * 0.5) < 0.25 * abs(eL[0] - eR[0])) & \
+        (P[:, 1] < eye[1] - 0.2 * span) & (P[:, 1] > eye[1] - 0.55 * span)
+    if cheek.sum() < 10:
+        return False
+    off = np.median(P[cheek, 2] - zt[cheek])
+    target = zt + off
+    # weights: full over nose/mouth/chin, fading toward the eyes, the sides and under the chin
+    wx = np.clip((2.2 * abs(eL[0] - eR[0]) * 0.5 * 2 - np.abs(P[:, 0] - cx) * 2) / (abs(eL[0] - eR[0]) * 1.2), 0, 1)
+    wy_top = np.clip((eye[1] - 0.1 * span - P[:, 1]) / (0.25 * span), 0, 1)
+    wy_bot = np.clip((P[:, 1] - (chin_y - 0.25 * span)) / (0.25 * span), 0, 1)
+    w = np.where(surf, wx * wy_top * wy_bot, 0.0)
+    w = w * w * (3 - 2 * w)
+    dz = (target - P[:, 2]) * w
+    # (by position: the face piece and the head under it move together)
+    k = 0
+    for p in m.prims:
+        n = len(p.pos); p.pos = p.pos.copy(); p.pos[:, 2] += dz[k:k + n]; k += n
+    recompute_normals(m)
+    log(f"顔の鼻・口・あごの形をゲームキャラの顔の形に合わせました(深さの変更 最大 {np.abs(dz).max() * 100:.1f}cm)")
+    return True

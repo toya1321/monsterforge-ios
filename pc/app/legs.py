@@ -296,7 +296,7 @@ def lower_body_from_template(model, M, top_y, H, L, Pall, skin_srgb, log=print, 
     """Hips, both legs and both feet in one piece: the lower body of an anime game model (VRoid sample),
     each bone of it turned and stretched onto this character's joints. Thickness follows the character's own
     arms; the feet are sized to the body and stand on the ground."""
-    from . import templates
+    from . import templates, texproj
     T = templates.load("lowerbody")
     V0 = T["V"].astype(float); F0 = T["F"].astype(int); W = T["W"].astype(float); JP = T["JP"].astype(float)
     # 0 hips, 1-4 left upper leg / lower leg / foot / toe, 5-8 right
@@ -655,7 +655,7 @@ def _open_skirt(model, M, H, hip_y, log):
         # the lid looks DOWN; a thin cloth wall (inside and outside surfaces close together) must survive
         fn = np.cross(p.pos[F[:, 1]] - p.pos[F[:, 0]], p.pos[F[:, 2]] - p.pos[F[:, 0]])
         fn = fn / (np.linalg.norm(fn, axis=1, keepdims=True) + 1e-12)
-        lid = first & inside & (c[:, 1] < hip_y - 0.04 * H) & (fn[:, 1] < -0.5)
+        lid = first & inside & (c[:, 1] < min(hip_y - 0.04 * H, 0.5 * (M['upleg_L'][1] + M['knee_L'][1]))) & (fn[:, 1] < -0.5)   # (never the frills round the hips)
         if lid.any():
             if p.material is not None:
                 model.materials[p.material]["doubleSided"] = True
@@ -687,8 +687,9 @@ def replace_hidden_legs(model, markers, skin_srgb, log=print, lining=None):
         # only the hidden pieces around the legs - hidden folds of the skirt itself must stay, or it gets holes
         legzone = np.zeros(len(c), bool)
         for sd in ("L", "R"):
-            legzone |= _dist_to_polyline(c, [M["upleg_" + sd], M["knee_" + sd], M["ankle_" + sd], M["toe_" + sd]]) < 0.2 * L
-        kill = ~v & (c[:, 1] < hip_y - 0.03 * H) & legzone
+            legzone |= _dist_to_polyline(c, [M["upleg_" + sd], M["knee_" + sd], M["ankle_" + sd], M["toe_" + sd]]) < min(0.2 * L, 0.055 * H)
+        # (well below the waist: the frills round the hips are the dress, seen or not)
+        kill = ~v & (c[:, 1] < min(hip_y - 0.03 * H, M["upleg_L"][1] - 0.08 * H)) & legzone
         # the guessed feet that peek out under the hem go too (the new feet take their place)
         near = np.zeros(len(c), bool)
         for sd in ("L", "R"):
@@ -773,10 +774,12 @@ def replace_hidden_legs(model, markers, skin_srgb, log=print, lining=None):
             bi = (a_ / (2 * np.pi) * nseg).astype(int) % nseg
             for k in range(nseg):
                 sel = r_[bi == k]
-                sel = sel[sel > 0.06 * H]            # not the legs
+                sel = sel[sel > 0.035 * H]           # not the legs
                 if len(sel):
-                    rr[k] = np.percentile(sel, 8) * 0.94   # the innermost surface there is the skirt itself
-        rr = np.clip(rr, 0.06 * H, None)
+                    # the innermost surface there is the skirt itself (near the waist the dress lies close to
+                    # the body: the lining must stay inside it there too)
+                    rr[k] = np.percentile(sel, 3) * 0.9
+        rr = np.clip(rr, 0.035 * H, None)
         for _ in range(2):
             rr = 0.5 * rr + 0.25 * (np.roll(rr, 1) + np.roll(rr, -1))
         return rr

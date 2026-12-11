@@ -92,5 +92,5 @@
 - `app/assets/hand_template.npz` … 手の形のテンプレート。pixiv Inc. の VRoid サンプルモデル
   「VRM1_Constraint_Twist_Sample」（© 2022 pixiv Inc.、VRM Public License 1.0：改変・再配布・商用利用可、
   クレジット表記不要）の手の部分だけを取り出したものです。絵の指のポーズに合わせて曲げて使います。
-- `app/assets/foot_template.npz` `lowerbody_template.npz` … 足・下半身の形のテンプレート（同じ VRoid サンプルモデル）。
+- `app/assets/foot_template.npz` `lowerbody_template.npz` `face_template.npz` … 足・下半身・顔の形のテンプレート（同じ VRoid サンプルモデル）。
   手・足とも、モデルの塗り（指の線・爪）は肌の色に合わせて塗り直して使います。

@@ -536,3 +536,22 @@ def nose_uv(pose, min_score=0.5):
     x, y = kp[face + 30]
     h, w = pose["shape"][:2]
     return float(x / w), float(y / h)
+
+
+def face_uv(pose, min_score=0.45):
+    """eye centres (character's left/right) and nose tip in a picture, 0..1 of its size"""
+    if not pose:
+        return None
+    kp, sc = np.asarray(pose["kp"]), np.asarray(pose["sc"])
+    if len(kp) < 91:
+        return None
+    f = 23
+    h, w = pose["shape"][:2]
+    out = {}
+    # (68-point face: 36-41 the eye on the picture's left = the character's right)
+    for name, ids in (("eye_R", range(f + 36, f + 42)), ("eye_L", range(f + 42, f + 48))):
+        ids = list(ids)
+        if sc[ids].mean() < min_score:
+            return None
+        x, y = kp[ids].mean(0); out[name] = (float(x / w), float(y / h))
+    return out

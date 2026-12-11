@@ -145,16 +145,17 @@ def clean_skin_cached(pid, mesh, s, ht, nk):
         return
     hair = np.median(Cc[sel], 0); skin = np.asarray(s.get("skin") or [1.0, 0.85, 0.75])
     idxs = [i for i, b in enumerate(mesh.image_bytes) if b is not None]
-    h = hashlib.sha1(b"v3" + b"".join(mesh.image_bytes[i] for i in idxs) + np.round(np.r_[hair, skin], 2).tobytes()).hexdigest()[:16]
+    h = hashlib.sha1(b"v5" + b"".join(mesh.image_bytes[i] for i in idxs) + np.round(np.r_[hair, skin], 2).tobytes()).hexdigest()[:16]
     paths = {i: os.path.join(pdir(pid), f"clean_{h}_{i}.png") for i in idxs}
     lump_path = os.path.join(pdir(pid), f"clean_{h}.json")
     if all(os.path.exists(p) for p in paths.values()):
         for i, p in paths.items():
             mesh.image_bytes[i] = open(p, "rb").read()
         try:
-            mesh._hair_lump = json.load(open(lump_path)).get("lump")
+            jj_ = json.load(open(lump_path))
+            mesh._hair_lump = jj_.get("lump"); mesh._hair_long = jj_.get("long") or []
         except Exception:
-            mesh._hair_lump = None
+            mesh._hair_lump = None; mesh._hair_long = []
         return
     texproj.clean_skin(mesh, skin, hair, log=lambda t: status(pid, log=t), head=(nk + (ht - nk) * 0.5, 0.68 * hr))
     try:
@@ -163,6 +164,12 @@ def clean_skin_cached(pid, mesh, s, ht, nk):
         texproj.hair_fix(mesh, views, nk + (ht - nk) * 0.5, 0.68 * hr, hair, skin, log=lambda t: status(pid, log=t))
     except Exception as ex:
         status(pid, log=f"(髪の色直しはスキップ: {ex})")
+    try:
+        P = pics(pid)
+        ev = [(P[n], ks) for n, ks in (("side", (1, 3)), ("side2", (1, 3)), ("back", (2,))) if n in P]
+        texproj.ear_fix(mesh, ev, nk + (ht - nk) * 0.5, 0.68 * hr, skin, hair, log=lambda t: status(pid, log=t))
+    except Exception as ex:
+        status(pid, log=f"(耳の色直しはスキップ: {ex})")
     lump = getattr(mesh, "_hair_lump", None)
     for f in os.listdir(pdir(pid)):
         if f.startswith("clean_"):
@@ -173,7 +180,7 @@ def clean_skin_cached(pid, mesh, s, ht, nk):
     for i, p in paths.items():
         open(p, "wb").write(mesh.image_bytes[i])
     try:
-        json.dump({"lump": lump}, open(lump_path, "w"))
+        json.dump({"lump": lump, "long": getattr(mesh, "_hair_long", [])}, open(lump_path, "w"))
     except Exception:
         pass
 
@@ -194,6 +201,9 @@ def with_face(pid, mesh, m, s, markers):
         if lump:       # the bumpy lump the generator puts on the back of the head: smoothed into the hair
             process.smooth_region(mesh, np.array(lump[0]), 1.2 * lump[1], 80)
             status(pid, log="後頭部のでこぼこをなめらかにしました")
+        if getattr(mesh, "_hair_long", None):
+            process.smooth_region(mesh, None, None, 250, regions=[(np.array(c_), r_) for c_, r_ in mesh._hair_long])
+            status(pid, log="背中の髪のうろこ状のでこぼこをなめらかにしました")
         if s.get("look", "toon") == "toon":      # a clean, round face surface for toon shading
             process.smooth_region(mesh, nk + (ht - nk) * 0.55, 0.45 * np.linalg.norm(ht - nk), 12)
         head_c, head_r = nk + (ht - nk) * 0.5, 0.68 * np.linalg.norm(ht - nk)
@@ -202,8 +212,9 @@ def with_face(pid, mesh, m, s, markers):
             sf = (m.get("gen") or {}).get("side_facing", "right")
             fp = parts.read_pictures({"front": P["front"]}, ROOT, sf, os.path.join(pdir(pid), "poses.json"), log=lambda t: None)
             nuv = parts.nose_uv(fp.get("front"))
+            fuv = parts.face_uv(fp.get("front"))
         except Exception:
-            nuv = None
+            nuv = None; fuv = None
         # the generated nose bump never sits exactly under the drawn nose: pressed flat, and a small nose
         # is raised again right under the drawing's nose once the face is placed
         process.flatten_nose(mesh, head_c, head_r)
@@ -224,9 +235,17 @@ def with_face(pid, mesh, m, s, markers):
             n_img = len(mesh.images)
             enh = anime_face_fn(pid, s) if s.get("look", "toon") == "toon" else None
             texproj.face_decal(mesh, P["front"], nk + (ht - nk) * 0.5, 0.68 * np.linalg.norm(ht - nk), log=lambda t: status(pid, log=t),
-                               hires_path=hp if os.path.exists(hp) else None, enhance=enh, nose_uv=nuv)
+                               hires_path=hp if os.path.exists(hp) else None, enhance=enh, nose_uv=nuv, face_uvs=fuv)
             tip = getattr(mesh, "_nose_tip", None)
-            if tip is not None and abs(tip[0] - head_c[0]) < 0.3 * head_r:
+            shaped = False
+            marks = getattr(mesh, "_face_marks", None)
+            if marks and s.get("faceshape", True):
+                try:
+                    shaped = process.face_shape(mesh, marks, head_r, nose_x=None if tip is None else float(tip[0]),
+                                                log=lambda t: status(pid, log=t))
+                except Exception as ex:
+                    status(pid, log=f"(顔の形合わせはスキップ: {ex})")
+            if not shaped and tip is not None and abs(tip[0] - head_c[0]) < 0.3 * head_r:
                 process.add_nose(mesh, tip, head_r)
                 status(pid, log="鼻の高さを絵の鼻の位置に合わせました")
             if s.get("look", "toon") == "toon" and len(mesh.images) > n_img and not getattr(mesh, "_face_enhanced", False):

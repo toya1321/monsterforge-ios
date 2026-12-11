@@ -203,8 +203,12 @@ def guess_markers(P, F, kind, wings, tail):
                 wbest = (r[1] - r[0], V.Y(j))
         waist_y = wbest[1] if wbest else 0.6 * neck_y
         if dress:
-            crotch = min(0.45 * neck_y, waist_y - 0.12 * H) if waist_y > 0.5 * neck_y else 0.45 * neck_y
-        hips_y = crotch + 0.06 * H
+            # legs hidden under a long skirt: placed by the proportions of an anime game body (VRoid sample:
+            # crotch at 0.58, hip joints at 0.63, hips at 0.66 of the neck's height), below the dress's waist
+            crotch = 0.58 * neck_y
+            if waist_y > 0.5 * neck_y:
+                crotch = min(crotch, waist_y - 0.1 * neck_y)
+        hips_y = crotch + 0.06 * H if not dress else crotch + 0.08 * neck_y
         waist = V.center_run(V.gy((hips_y + neck_y) / 2))
         half = (waist[1] - waist[0]) * V.cs / 2 if waist else 0.12 * H
         sh_y = neck_y - 0.045 * H
@@ -231,12 +235,18 @@ def guess_markers(P, F, kind, wings, tail):
             else:
                 r = [rr for rr in V.runs(V.gy(crotch * 0.5)) if (V.X((rr[0] + rr[1]) / 2) * sgn) > 0]
                 lx = V.X((r[0][0] + r[0][1]) / 2) if r else sgn * half * 0.45
-            M["upleg_" + side] = _P(lx * 1.0, hips_y - 0.04 * H, 0)
-            M["knee_" + side] = _P(lx, crotch * 0.5, 0)
-            M["ankle_" + side] = _P(lx, 0.06 * H, 0)
+            if dress:
+                lx = sgn * 0.056 * neck_y
+                M["upleg_" + side] = _P(lx, crotch + 0.05 * neck_y, 0)
+                M["knee_" + side] = _P(lx, 0.373 * neck_y, 0)
+                M["ankle_" + side] = _P(lx, 0.073 * neck_y, 0)
+            else:
+                M["upleg_" + side] = _P(lx * 1.0, hips_y - 0.04 * H, 0)
+                M["knee_" + side] = _P(lx, crotch * 0.5, 0)
+                M["ankle_" + side] = _P(lx, 0.06 * H, 0)
             low = pts[(pts[:, 1] < 0.05 * H) & (np.sign(pts[:, 0]) == sgn)]
             if dress:   # feet hidden under the skirt: a natural foot length in front of the ankle
-                M["toe_" + side] = _P(lx * 1.05, 0.02 * H, V.midz(lx, 0.06 * H) + 0.11 * H)
+                M["toe_" + side] = _P(lx * 1.05, 0.02 * H, V.midz(lx, 0.06 * H) + 0.08 * neck_y)
             else:
                 tz = np.percentile(low[:, 2], 97) if len(low) > 20 else 0.08 * H
                 M["toe_" + side] = _P(lx, 0.02 * H, tz)
@@ -251,7 +261,7 @@ def guess_markers(P, F, kind, wings, tail):
                 p[2] = V.midz(p[0], p[1])
         if dress:
             for sd in ("L", "R"):
-                M["toe_" + sd][2] = M["ankle_" + sd][2] + 0.11 * H
+                M["toe_" + sd][2] = M["ankle_" + sd][2] + 0.08 * neck_y
         body = M["chest"]
     elif kind == "quadruped":
         zf, zb = V.lo[2], V.hi[2]; L = zb - zf
