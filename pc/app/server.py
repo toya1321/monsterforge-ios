@@ -347,17 +347,25 @@ def with_legs(pid, mesh, m, s, markers):
     if s.get("kind") == "humanoid" and any(k.startswith("hand_") for k in markers):
         try:
             orb.replace_orbs(mesh, markers, texproj.sample_colours(mesh, 400000), log=lambda t: status(pid, log=t),
-                             pic_path=pics(pid).get("front"), skin=s.get("skin"))
+                             pic_path=pics(pid).get("front"), skin=s.get("skin"),
+                             rebuild=bool(s.get("newhands", True)))
         except Exception as ex:
             status(pid, log=f"玉の置き換えはスキップ: {ex}")
     # open hands whose fingers the generator melted together: rebuilt along the drawing's finger points
-    if s.get("kind") == "humanoid" and s.get("newhands", True) and "front" in pics(pid) and s.get("yaw") == s.get("yaw_auto"):
+    # both hands rebuilt alike with a game character's hand (posed to the drawing, round a held ball, or relaxed)
+    if s.get("kind") == "humanoid" and s.get("newhands", True):
         try:
             from . import hands
-            sf = (m.get("gen") or {}).get("side_facing", "right")
-            fp = parts.read_pictures({"front": pics(pid)["front"]}, ROOT, sf, os.path.join(pdir(pid), "poses.json"), log=lambda t: None)
-            hands.rebuild_hands(mesh, fp, pics(pid)["front"], markers, s.get("skin") or [1.0, 0.85, 0.75],
-                                log=lambda t: status(pid, log=t), held=getattr(mesh, "_held", set()))
+            fp = {}
+            if "front" in pics(pid) and s.get("yaw") == s.get("yaw_auto"):
+                try:
+                    sf = (m.get("gen") or {}).get("side_facing", "right")
+                    fp = parts.read_pictures({"front": pics(pid)["front"]}, ROOT, sf, os.path.join(pdir(pid), "poses.json"), log=lambda t: None)
+                except Exception:
+                    fp = {}
+            hands.rebuild_hands(mesh, fp, pics(pid).get("front"), markers, s.get("skin") or [1.0, 0.85, 0.75],
+                                log=lambda t: status(pid, log=t), held=getattr(mesh, "_held", set()),
+                                orbs=getattr(mesh, "_orbs", {}))
         except Exception as ex:
             status(pid, log=f"(手の作り直しはスキップ: {ex})")
     return mesh

@@ -42,7 +42,7 @@ def find_sphere(X, N, H, dens):
     return best
 
 
-def replace_orbs(model, markers, samples, log=print, pic_path=None, skin=None):
+def replace_orbs(model, markers, samples, log=print, pic_path=None, skin=None, rebuild=False):
     """samples: (points, normals, srgb colours) on the surface, area-uniform"""
     M = {k: np.asarray(v, float) for k, v in markers.items()}
     allP = model.all_pos; H = allP[:, 1].max() - allP[:, 1].min()
@@ -62,6 +62,7 @@ def replace_orbs(model, markers, samples, log=print, pic_path=None, skin=None):
             continue
         done.append((c, r))
         model._held = getattr(model, "_held", set()) | {"hand_" + side}
+        orbs_ = getattr(model, "_orbs", {}); orbs_["hand_" + side] = (np.asarray(c, float), float(r)); model._orbs = orbs_
         # round it off in place: the ball's own surface (on the sphere, facing out) is pulled onto the sphere.
         # Nothing is cut out - fingers wrapped round it and its painted colours stay as generated.
         moved = 0
@@ -85,7 +86,82 @@ def replace_orbs(model, markers, samples, log=print, pic_path=None, skin=None):
                 texproj.part_colour_transfer(model, on_ball, pic_path, log=log, name="手に持った玉", circle=(c, r), avoid_srgb=skin)
             except Exception as ex:
                 log(f"(玉の色合わせはスキップ: {ex})")
+        if rebuild:
+            try:
+                rebuild_ball(model, c, r, skin, log)
+            except Exception as ex:
+                log(f"(玉の作り直しはスキップ: {ex})")
     return model
+
+
+def rebuild_ball(model, c, r, skin=None, log=print):
+    """The generated ball has no surface where the hand covered it. It is replaced by a clean sphere in the
+    ball's own colour (read from it after the colour match), lit like a glassy orb: lighter at the top, a
+    soft highlight, a lighter rim at the bottom."""
+    import io
+    from PIL import Image
+    from . import texproj, glb
+    P, N, C = texproj.sample_colours(model, 300000)
+    d = P - c; dl = np.linalg.norm(d, axis=1)
+    on = (np.abs(dl - r) < 0.02 * r) & (d[:, 1] > 0.2 * r)                 # its upper part, never under a hand
+    if skin is not None:
+        L = texproj._srgb2lab(np.clip(C, 0, 1)); sk = texproj._srgb2lab(np.clip(np.asarray(skin, float)[None], 0, 1))[0]
+        on &= np.linalg.norm(L - sk, axis=1) > 20
+    if on.sum() < 30:
+        return False
+    base = np.median(C[on], axis=0)
+    # remove the old ball (everything inside its shell)
+    removed = 0
+    for p in model.prims:
+        F = p.idx.reshape(-1, 3)
+        if not len(F):
+            continue
+        cc = p.pos[F].mean(1)
+        kill = np.linalg.norm(cc - c, axis=1) < 1.03 * r
+        if kill.any():
+            p.idx = F[~kill].reshape(-1).astype(np.uint32); removed += int(kill.sum())
+    # sphere with a painted texture (longitude x latitude)
+    nu, nv = 64, 32
+    th = np.linspace(0, 2 * np.pi, nu + 1); ph = np.linspace(0, np.pi, nv + 1)
+    TT, PP = np.meshgrid(th, ph)
+    U = np.stack([np.sin(PP) * np.sin(TT), np.cos(PP), np.sin(PP) * np.cos(TT)], -1).reshape(-1, 3)
+    V = c + U * r
+    UV = np.stack([TT.ravel() / (2 * np.pi), PP.ravel() / np.pi], 1)
+    F = []
+    for i in range(nv):
+        for k in range(nu):
+            a = i * (nu + 1) + k; b = a + 1; a2 = a + nu + 1; b2 = a2 + 1
+            F += [[a, a2, b], [b, a2, b2]]
+    F = np.array(F)
+    tri = V[F]; fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    if (np.einsum("ij,ij->i", fn, tri.mean(1) - c) < 0).mean() > 0.5:
+        F = F[:, ::-1]
+    # texture: light from the upper front-left
+    tw, th_ = 512, 256
+    uu, vv = np.meshgrid((np.arange(tw) + 0.5) / tw, (np.arange(th_) + 0.5) / th_)
+    T_ = uu * 2 * np.pi; P_ = vv * np.pi
+    n_ = np.stack([np.sin(P_) * np.sin(T_), np.cos(P_), np.sin(P_) * np.cos(T_)], -1)
+    light = np.array([-0.4, 0.7, 0.6]); light /= np.linalg.norm(light)
+    lam = np.clip(n_ @ light, -1, 1)
+    col = base[None, None] * (0.78 + 0.32 * lam[..., None])
+    spec = np.clip((n_ @ (light + np.array([0, 0, 1.0])) / np.linalg.norm(light + np.array([0, 0, 1.0])) - 0.93) / 0.07, 0, 1) ** 2
+    col = col * (1 - spec[..., None] * 0.8) + spec[..., None] * 0.8
+    rim = np.clip((-n_[..., 1] - 0.3) / 0.7, 0, 1) * 0.25                 # light caught in the bottom of a glass ball
+    col = col * (1 - rim[..., None]) + np.clip(base * 1.35, 0, 1)[None, None] * rim[..., None]
+    img = Image.fromarray((np.clip(col, 0, 1) * 255 + 0.5).astype(np.uint8))
+    b_ = io.BytesIO(); img.save(b_, "PNG")
+    model.image_bytes.append(b_.getvalue()); model.images.append({"mimeType": "image/png"})
+    tex = {"source": len(model.images) - 1}
+    if model.samplers:
+        tex["sampler"] = 0
+    model.textures.append(tex)
+    model.materials.append({"name": "orb", "pbrMetallicRoughness": {"baseColorTexture": {"index": len(model.textures) - 1},
+                                                                    "metallicFactor": 0.0, "roughnessFactor": 0.3}})
+    pr = glb.Prim(); pr.pos = V.astype(np.float32); pr.nrm = U.astype(np.float32); pr.uv = UV.astype(np.float32)
+    pr.idx = F.reshape(-1).astype(np.uint32); pr.material = len(model.materials) - 1
+    model.prims.append(pr)
+    log(f"手に持った玉をきれいな球で作り直しました(元の玉 {removed} 面)")
+    return True
 
 
 def detect_in_mesh(P, F, markers, n=300000, seed=0):

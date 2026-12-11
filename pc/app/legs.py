@@ -241,9 +241,23 @@ def build_legs_smooth(M, top_y, voxel=None, thick=1.0):
     N /= np.linalg.norm(N, axis=1, keepdims=True) + 1e-12
     F = np.asarray(F).reshape(-1, 3)
     build_legs_smooth.nails = []
+    build_legs_smooth.feet = []
+    use_tmpl = True
+    try:
+        from . import templates
+        templates.load("foot")
+    except Exception:
+        use_tmpl = False
     for s_, side in (("L", 1), ("R", -1)):
-        ft = build_foot(np.asarray(M["ankle_" + s_], float), np.asarray(M["toe_" + s_], float), side, L, thick,
-                       tube=_leg_tube(M, s_, L, thick), y_cut=_shin_cut(M))
+        ank_, toe_ = np.asarray(M["ankle_" + s_], float), np.asarray(M["toe_" + s_], float)
+        tube_ = _leg_tube(M, s_, L, thick)
+        if use_tmpl:
+            # the foot of a game character (template), the lower leg down to it made finely here
+            placement = foot_placement(ank_, toe_, side, L, thick)
+            ft = build_shin(tube_, _shin_cut(M), placement["shin_bottom"], L)
+            build_legs_smooth.feet.append((placement, tube_))
+        else:
+            ft = build_foot(ank_, toe_, side, L, thick, tube=tube_, y_cut=_shin_cut(M))
         if ft is not None:
             Vf, Nf, Ff = ft
             build_legs_smooth.nails += getattr(build_foot, "nails", [])
@@ -276,6 +290,98 @@ def _leg_tube(M, s, L, thick):
     cs_ = np.r_[0, np.cumsum(np.linalg.norm(np.diff(cp, axis=0), axis=1))]
     ss = np.linspace(0, cs_[-1], 60)
     return PchipInterpolator(cs_, cp, axis=0)(ss), PchipInterpolator(cs_, cr)(ss)
+
+
+def foot_placement(ankle, toe, side, L, thick):
+    """where and how big the template foot goes (sole on the ground, pointing where the toes point)"""
+    from . import templates
+    T = templates.load("foot")
+    f = toe - ankle; f[1] = 0
+    f = f / np.linalg.norm(f) if np.linalg.norm(f) > 1e-6 else np.array([0, 0, 1.0])
+    w = 0.5 + 0.5 * thick
+    Vt = T["V"]; sole = float(Vt[:, 1].min())
+    length_t = float(np.ptp(Vt[T["W"][:, 2] < 0.5][:, 2]))
+    s = 0.44 * L * w / length_t
+    stub_top = (float(Vt[:, 1].max()) - sole) * s
+    ank_h = (float(T["JP"][0][1]) - sole) * s
+    return dict(ankle=ankle, f=f, side=side, s=s, sole=sole, stub_top=stub_top, L=L,
+                shin_bottom=ank_h + 0.25 * (stub_top - ank_h))
+
+
+def build_shin(tube, y_top, y_bottom, L):
+    """the lower leg between the leg (above y_top) and the template foot's own ankle (below y_bottom)"""
+    try:
+        from skimage.measure import marching_cubes
+    except Exception:
+        return None
+    from scipy import ndimage
+    tp, tr = tube
+    sel = (tp[:, 1] < y_top + 0.1 * L) & (tp[:, 1] > y_bottom - 0.1 * L)
+    if sel.sum() < 2:
+        return None
+    k0, k1 = max(0, np.where(sel)[0].min() - 1), min(len(tp), np.where(sel)[0].max() + 2)
+    pts, rr = tp[k0:k1], tr[k0:k1] * 0.985
+    lo = pts.min(0) - rr.max() - 0.05 * L; hi = pts.max(0) + rr.max() + 0.05 * L
+    lo[1] = max(lo[1], y_bottom - 0.03 * L); hi[1] = min(hi[1], y_top + 0.06 * L)
+    vox = 0.004 * L
+    n = np.ceil((hi - lo) / vox).astype(int) + 1
+    P = np.stack(np.meshgrid(*[lo[i] + np.arange(n[i]) * vox for i in range(3)], indexing="ij"), -1).reshape(-1, 3)
+    D = _sweep(P, pts, rr)
+    D = np.maximum(D, P[:, 1] - (y_top + 0.04 * L))
+    D = np.maximum(D, y_bottom - P[:, 1])
+    vol = ndimage.gaussian_filter(D.reshape(tuple(n)), 0.6)
+    if vol.min() > 0:
+        return None
+    V, Fm, Nm, _ = marching_cubes(vol, 0.0, spacing=(vox, vox, vox))
+    V = V + lo
+    fn = np.cross(V[Fm[:, 1]] - V[Fm[:, 0]], V[Fm[:, 2]] - V[Fm[:, 0]])
+    N = np.zeros_like(V)
+    for k in range(3):
+        np.add.at(N, Fm[:, k], fn)
+    N /= np.linalg.norm(N, axis=1, keepdims=True) + 1e-12
+    return V.astype(np.float32), N.astype(np.float32), Fm
+
+
+def add_template_feet(model, feet, skin_srgb, log=print):
+    """the game character's feet (one painted texture for both), each standing where its leg ends; the top
+    of its ankle is fitted into the leg's own lower end"""
+    from . import templates
+    T = templates.load("foot")
+    mi = templates.material(model, "tmpl_foot", T, skin_srgb)
+    for pl, (tp, tr) in feet:
+        V = T["V"].astype(float).copy(); F = T["F"].astype(int).copy()
+        ank_t = T["JP"][0].astype(float).copy()
+        if pl["side"] < 0:                                   # the template is a left foot
+            V[:, 0] *= -1; ank_t[0] *= -1; F = F[:, ::-1]
+        s = pl["s"]
+        # turn about the vertical so the template's +Z points where the toes point
+        f = pl["f"]; ang = np.arctan2(f[0], f[2])
+        ca, sa = np.cos(ang), np.sin(ang)
+        Ry = np.array([[ca, 0, sa], [0, 1, 0], [-sa, 0, ca]])
+        Vw = ((V - np.array([ank_t[0], pl["sole"], ank_t[2]])) * s) @ Ry.T + np.array([pl["ankle"][0], 0.0, pl["ankle"][2]])
+        # the ankle's upper part slides into the leg: same centre line and (a hair less) the leg's radius
+        # (full fit from where the leg's own end sits, fading into the foot's shape over a short way below)
+        yb = pl["shin_bottom"]
+        wgt = np.clip((Vw[:, 1] - (yb - 0.03 * pl["L"])) / (0.03 * pl["L"]), 0, 1)
+        if wgt.any():
+            sel = wgt > 0
+            yy = Vw[sel, 1]
+            cx = np.interp(yy, tp[::-1, 1], tp[::-1, 0]) if tp[0, 1] > tp[-1, 1] else np.interp(yy, tp[:, 1], tp[:, 0])
+            cz = np.interp(yy, tp[::-1, 1], tp[::-1, 2]) if tp[0, 1] > tp[-1, 1] else np.interp(yy, tp[:, 1], tp[:, 2])
+            rt = np.interp(yy, tp[::-1, 1], tr[::-1]) if tp[0, 1] > tp[-1, 1] else np.interp(yy, tp[:, 1], tr)
+            ring = Vw[sel]
+            cen = np.stack([cx, cz], 1)
+            rel = ring[:, [0, 2]] - cen
+            rad = np.linalg.norm(rel, axis=1, keepdims=True)
+            lim = rt[:, None] * 0.97
+            # (whatever stands out of the leg is pulled in to the leg's own surface; nothing is pushed out)
+            target = cen + rel / np.maximum(rad, 1e-6) * np.minimum(rad, lim)
+            ww = wgt[sel][:, None]
+            new = ring.copy(); new[:, [0, 2]] = ring[:, [0, 2]] * (1 - ww) + target * ww
+            Vw[sel] = new
+        tri = Vw[F]; fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        templates.add_prim(model, Vw, F, T["UV"], mi)
+    log("足をゲームキャラの足の形で作り直しました(左右とも同じ形)")
 
 
 def build_foot(ankle, toe, side, L, thick=1.0, tube=None, y_cut=None):
@@ -543,11 +649,17 @@ def replace_hidden_legs(model, markers, skin_srgb, log=print, lining=None):
         V, N, F = smooth
         pr = glb.Prim(); pr.pos = V; pr.nrm = N; pr.idx = F.reshape(-1).astype(np.uint32); pr.material = mi
         model.prims.append(pr)
-        try:
-            from . import nails as _nails
-            _nails.add_nails(model, getattr(build_legs_smooth, "nails", []), skin_srgb)
-        except Exception:
-            pass
+        if getattr(build_legs_smooth, "feet", None):
+            try:
+                add_template_feet(model, build_legs_smooth.feet, skin_srgb, log)
+            except Exception as ex:
+                log(f"(足のテンプレートは使えませんでした: {ex})")
+        else:
+            try:
+                from . import nails as _nails
+                _nails.add_nails(model, getattr(build_legs_smooth, "nails", []), skin_srgb)
+            except Exception:
+                pass
     else:
         for s, side in (("L", 1), ("R", -1)):
             top = M["upleg_" + s] + (M["upleg_" + s] - M["knee_" + s]) * 0.2   # up into the lining
