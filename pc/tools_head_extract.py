@@ -77,6 +77,14 @@ def extract(fn):
     near=sel&(np.abs(yv-mouth_y)<0.07)
     base=np.median(gl[near])
     kg=np.where(near)[0][np.argmin(gl[near])]
+    # the mouth's half width: the drawn line's extent along its row (texture render)
+    row=im[int(round(S/2-(mouth_y-c[1])*sc-0.5))]
+    lr=row.mean(1); dk=np.where(lr<np.median(lr[S//2-int(0.6*sc):S//2+int(0.6*sc)])-0.12)[0]
+    dk=dk[np.abs(dk-S/2)<0.7*sc]
+    mouth_half=float(max(abs(dk.min()-S/2),abs(dk.max()-S/2))/sc) if len(dk) else 0.25
+    mp=N[(L==1)&(np.abs(N[:,1]-mouth_y)<0.06)&(N[:,2]>-0.6)]
+    if len(mp)>5: mouth_half=float(np.percentile(np.abs(mp[:,0]),97))
+    print('   mouth half',round(mouth_half,3))
     print('   texture line',round(mouth_y,3),'geometry crease',round(float(yv[kg]),3),'contrast',round(float(base-gl[kg]),3))
     if base-gl[kg]>0.02: mouth_y=float(yv[kg])
     wt=np.abs(N[(N[:,1]>0.5)&(N[:,1]<0.7),0]).max()
@@ -87,7 +95,7 @@ def extract(fn):
         widths.append(float(np.ptp(N[b,0])) if b.sum()>3 else np.nan)
     name=os.path.basename(fn)[:-4]
     np.savez(f'{OUT}/{name}.npz',V=N.astype(np.float32),F=F.astype(np.int32),eyes=eyes.astype(np.float32),ear=ear,
-             nose_y=nose_y,mouth_y=mouth_y,widths=np.array(widths),span_m=span)
+             nose_y=nose_y,mouth_y=mouth_y,mouth_half=mouth_half,widths=np.array(widths),span_m=span)
     print(f'{name:28s} span {span:.3f} eyeX {eyes[0,0]:.3f} nose {nose_y:.3f} mouth {mouth_y:.3f} widths',np.round(widths,2),'verts',len(N),'ears',ear.sum())
 for fn in sorted(glob.glob('/tmp/tm/*.vrm')):
     try: extract(fn)

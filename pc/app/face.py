@@ -63,6 +63,10 @@ def refined_kp(pose, path):
             d = (c - mo) / k
             if np.abs(d).max() < 0.6 * (chin[1] - nose[1]) / k:
                 kp[48:68] += d
+                # the corners: the stroke's two ends
+                il, ir = np.argmin(xx), np.argmax(xx)
+                kp[48] = np.array([xx[il] + xa, yy[il] + ya]) / k
+                kp[54] = np.array([xx[ir] + xa, yy[ir] + ya]) / k
     except Exception:
         pass
     pose["_kp_ref"] = kp
@@ -108,6 +112,19 @@ def face_points(pose, front_path, model):
     # the nose's tip and the mouth's middle, so the 3-D nose and lips sit under the drawn ones
     if sc[f + 30] >= 0.35:
         out["nose"] = to(kp[f + 30])
+    # the drawn eyes' boxes (lashes included), for checking whether hair covers them
+    boxes = []
+    for ids in (eR, eL):
+        q = kp[ids]; w_ = q[:, 0].max() - q[:, 0].min()
+        lo_ = np.array([q[:, 0].min() - 0.1 * w_, q[:, 1].min() - 0.35 * w_]); hi_ = np.array([q[:, 0].max() + 0.1 * w_, q[:, 1].max() + 0.2 * w_])
+        a_, b_ = to(lo_), to(hi_)
+        boxes.append((np.minimum(a_, b_), np.maximum(a_, b_), (lo_, hi_)))
+    out["eye_boxes"] = boxes
+    if sc[[f + 48, f + 54]].mean() >= 0.35:
+        ml, mr = kp[f + 48], kp[f + 54]
+        if ml[0] > mr[0]:
+            ml, mr = mr, ml
+        out["mouth_l"], out["mouth_r"] = to(ml), to(mr)
     mo = [f + 62, f + 66, f + 48, f + 54]
     if sc[mo].mean() >= 0.35:
         out["mouth"] = to(0.5 * (kp[[f + 62, f + 66]].mean(0) + kp[[f + 48, f + 54]].mean(0)))
@@ -303,7 +320,7 @@ def put_face(model, pts, head_c, head_r, skin_srgb, log=print):
     return True
 
 
-def _feature_alpha(im, skin_srgb, kp68):
+def _feature_alpha(im, skin_srgb, kp68, hair_lab=None):
     """0..1 per pixel: 1 where the drawing shows the eyes, brows, nose tip or mouth (kp68 = the 68 face points
     in this image's pixels), 0 for plain skin, jaw outline, cheek hatching and hair shadows"""
     from scipy import ndimage as _nd
@@ -324,7 +341,20 @@ def _feature_alpha(im, skin_srgb, kp68):
         ry = (py[ids].max() - py[ids].min()) / 2 + pady * eye_w
         keep |= ((xx - cx_) / max(rx, 1)) ** 2 + ((yy - cy_) / max(ry, 1)) ** 2 < 1
     keepf = _nd.gaussian_filter(keep.astype(np.float32), max(1.0, 0.004 * w))
-    return a * np.clip(keepf * 1.5, 0, 1)
+    a = a * np.clip(keepf * 1.5, 0, 1)
+    if hair_lab is not None:
+        # (the drawn fringe over the brows and eyes: on the 3-D model that hair is the modelled hair, painted on
+        #  the skin it would show as red strokes on the forehead once the strands are lifted off the eyes)
+        hl_ = np.asarray(hair_lab)
+        hue_ok = np.linalg.norm(lab[..., 1:] / (np.linalg.norm(lab[..., 1:], axis=-1, keepdims=True) + 1e-6)
+                                - hl_[1:] / (np.linalg.norm(hl_[1:]) + 1e-6), axis=-1) < 0.35
+        chroma = np.linalg.norm(lab[..., 1:], axis=-1)
+        # hair and its darker outlines (same hue, coloured); black lashes and the white of the eyes stay
+        hr = hue_ok & (chroma > 0.45 * np.linalg.norm(hl_[1:]))
+        hr = _nd.binary_opening(hr, iterations=1)
+        hr &= yy < py[36:48].mean()          # (above the eyes' middle only: the red lips and blush stay)
+        a = a * (1 - _nd.gaussian_filter(hr.astype(np.float32), 1.5))
+    return a
 
 
 def clean_decal(model, skin_srgb, log=print, pose=None):
@@ -398,6 +428,11 @@ def _landmark_texture(V0, te, pts, skin_srgb, log, lm2=None):
         src.append(lm2["nose"]); dst.append(kp[30])
     if sc[[62, 66, 48, 54]].mean() >= 0.35:
         src.append(lm2["mouth"]); dst.append(0.5 * (kp[[62, 66]].mean(0) + kp[[48, 54]].mean(0)))
+        if "mouth_l" in lm2:
+            ml, mr = kp[48], kp[54]
+            if ml[0] > mr[0]:
+                ml, mr = mr, ml
+            src += [lm2["mouth_l"], lm2["mouth_r"]]; dst += [ml, mr]
     src = np.array(src, float); dst = np.array(dst, float)
     # template y is up, picture y is down
     S = src * [1, -1]
@@ -418,7 +453,7 @@ def _landmark_texture(V0, te, pts, skin_srgb, log, lm2=None):
     cw, ch = crop.shape[1], crop.shape[0]
     im = np.asarray(Image.fromarray((crop * 255).astype(np.uint8)).resize((side, side), Image.LANCZOS)).astype(np.float32) / 255
     kpc = np.stack([(kp[:, 0] - int(x0)) / cw * side, (kp[:, 1] - int(y0)) / ch * side], 1)
-    a = _feature_alpha(im, skin_srgb, kpc)[..., None]
+    a = _feature_alpha(im, skin_srgb, kpc, pts.get("_hair_lab"))[..., None]
     out = im * a + np.asarray(skin_srgb, float)[None, None] * (1 - a)
     uv = np.stack([(P[:, 0] - int(x0)) / cw, (P[:, 1] - int(y0)) / ch], 1)
     return np.clip(uv, 0, 1), Image.fromarray((np.clip(out, 0, 1) * 255 + 0.5).astype(np.uint8))

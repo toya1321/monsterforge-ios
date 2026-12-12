@@ -23,9 +23,42 @@ _H = {}
 HEADS = os.path.join(os.path.dirname(__file__), "assets", "heads")
 
 
+def _loop(V, F, flags):
+    """one step of Loop subdivision: 4 triangles for each, every point moved by Loop's rules (a smooth, round
+    surface instead of the flat facets of a low polygon head). Edges on the mesh border stay put."""
+    V = V.astype(float); F = F.astype(int); nv = len(V)
+    E = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
+    opp = np.concatenate([F[:, 2], F[:, 0], F[:, 1]])
+    Es = np.sort(E, 1)
+    key = Es[:, 0] * nv + Es[:, 1]
+    uk, inv, cnt = np.unique(key, return_inverse=True, return_counts=True)
+    ne = len(uk)
+    ea, eb = uk // nv, uk % nv
+    # edge points
+    osum = np.zeros((ne, 3)); np.add.at(osum, inv, V[opp])
+    inner = cnt[np.arange(ne)] == 2
+    EP = np.where(inner[:, None], 0.375 * (V[ea] + V[eb]) + 0.125 * osum, 0.5 * (V[ea] + V[eb]))
+    # vertex points
+    border = np.zeros(nv, bool); border[ea[~inner]] = True; border[eb[~inner]] = True
+    nsum = np.zeros((nv, 3)); deg = np.zeros(nv)
+    np.add.at(nsum, ea, V[eb]); np.add.at(nsum, eb, V[ea]); np.add.at(deg, ea, 1); np.add.at(deg, eb, 1)
+    beta = np.where(deg > 3, 3.0 / (8.0 * np.maximum(deg, 1)), 3.0 / 16.0)
+    VP = np.where(border[:, None], V, (1 - deg * beta)[:, None] * V + beta[:, None] * nsum)
+    NV = np.concatenate([VP, EP])
+    ei = inv.reshape(3, -1).T + nv          # edge point of (0-1), (1-2), (2-0) per face
+    a, b, c = F[:, 0], F[:, 1], F[:, 2]
+    m01, m12, m20 = ei[:, 0], ei[:, 1], ei[:, 2]
+    NF = np.concatenate([np.stack([a, m01, m20], 1), np.stack([m01, b, m12], 1), np.stack([m20, m12, c], 1),
+                         np.stack([m01, m12, m20], 1)])
+    nfl = {k: np.concatenate([v, v[ea] & v[eb]]) for k, v in flags.items()}
+    return NV, NF, nfl
+
+
 def _template(name):
     if name not in _H:
         d = dict(np.load(os.path.join(HEADS, name + ".npz")))
+        Vs, Fs, fl = _loop(d["V"], d["F"], {"ear": d["ear"].astype(bool)})
+        d["V"], d["F"], d["ear"] = Vs.astype(np.float32), Fs.astype(np.int32), fl["ear"]
         V = d["V"]
         # where the neck ends and the shoulders begin: below the chin the width is smallest, then it widens
         ys = np.arange(-1.05, -2.3, -0.05)
@@ -128,7 +161,7 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
     ear = T["ear"].astype(bool)
     NOSE_Y, MOUTH_Y, NLO = float(T["nose_y"]), float(T["mouth_y"]), float(T["neck_lo"])
     # (the template goes on into the shoulders: only the neck is wanted, it ends inside the generated neck)
-    F0 = F0[(V0[F0][:, :, 1] > NLO - 0.25).all(1)]
+    F0 = F0[(V0[F0][:, :, 1] > NLO - 0.08).all(1)]
     # the template's human ears are flattened onto the skull: the character's own ears (elf ears...) are kept
     if ear.any():
         e0 = float(np.abs(V0[ear, 0]).min())
@@ -157,6 +190,11 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
         b = (np.abs(V0[:, 0]) < 0.05) & (np.abs(V0[:, 1] - y) < 0.03) & (V0[:, 2] > -0.6)
         return np.array([0.0, y, float(V0[b, 2].max()) if b.any() else 0.0])
     lm3 = {"nose": _front(NOSE_Y), "mouth": _front(MOUTH_Y), "chin": _front(-1.0)}
+    mh = float(T.get("mouth_half", 0.25))
+    for k_, sx_ in (("mouth_l", -1.0), ("mouth_r", 1.0)):
+        q = np.array([sx_ * mh, MOUTH_Y])
+        j_ = np.argmin(np.where(V0[:, 2] > -0.6, np.hypot(V0[:, 0] - q[0], V0[:, 1] - q[1]), 1e9))
+        lm3[k_] = np.array([q[0], q[1], V0[j_, 2]])
     # turn the template like the drawn face (judged by the nose tip), at most 12 deg
     ez_ = float(te[:, 2].mean())
     th = 0.0
@@ -202,7 +240,7 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
     # bend the face part onto the drawn eyes, nose, mouth and chin (the skull and neck do not bend)
     src, dst = [], []
     for k_, tp in (("eye_L", (te[0, 0], te[0, 1])), ("eye_R", (te[1, 0], te[1, 1])), ("nose", lm2["nose"]),
-                   ("mouth", lm2["mouth"]), ("chin", lm2["chin"])):
+                   ("mouth", lm2["mouth"]), ("chin", lm2["chin"]), ("mouth_l", lm2["mouth_l"]), ("mouth_r", lm2["mouth_r"])):
         if k_ not in pts:
             continue
         if k_.startswith("eye") and (te[0, 0] > 0) != (eL[0] > eR[0]):
@@ -235,7 +273,7 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
     near_head = R0 < 2.6 * span
     ut = cKDTree(U0[near_head]); R0h = R0[near_head]
     Dw = W - hc; Rw = np.linalg.norm(Dw, axis=1); Uw = Dw / (Rw[:, None] + 1e-12)
-    idxs = ut.query_ball_point(Uw, 0.07)
+    idxs = ut.query_ball_point(Uw, 0.1)
     r_old = np.array([np.percentile(R0h[i], 25) if len(i) >= 3 else np.nan for i in idxs])
     ok = np.isfinite(r_old) & (wsk > 0)
     target = np.where(ok, 0.96 * np.nan_to_num(r_old), Rw)
@@ -243,6 +281,23 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
     # (and never out of the generated surface anywhere behind the face: a skull bulging through the hair)
     cap = np.isfinite(r_old) & (V0[:, 2] < -0.5) & (V0[:, 1] > -0.2) & (Rn > 0.97 * np.nan_to_num(r_old, nan=1e9))   # (the skull only, not the jaw)
     Rn[cap] = 0.97 * r_old[cap]
+    # (the generated surface is lumpy and the hair layered: the radii are smoothed over the template's surface,
+    #  or the skull would come out as spikes between the locks)
+    try:
+        import scipy.sparse as _sp
+        ee = np.concatenate([F0[:, [0, 1]], F0[:, [1, 2]], F0[:, [2, 0]]])
+        A_ = _sp.coo_matrix((np.ones(len(ee) * 2), (np.r_[ee[:, 0], ee[:, 1]], np.r_[ee[:, 1], ee[:, 0]])),
+                            shape=(len(W), len(W))).tocsr()
+        A_.data[:] = 1.0
+        deg = np.asarray(A_.sum(1)).ravel()
+        movable = wsk > 0
+        for _ in range(40):
+            avg = (A_ @ Rn) / np.maximum(deg, 1)
+            Rn = np.where(movable & (deg > 0), 0.5 * Rn + 0.5 * avg, Rn)
+        cap2 = np.isfinite(r_old) & (V0[:, 2] < -0.5) & (V0[:, 1] > -0.2)
+        Rn = np.where(cap2, np.minimum(Rn, 0.99 * np.nan_to_num(r_old, nan=1e9)), Rn)
+    except Exception as ex:
+        _dbg(log, f"skull smoothing failed: {ex}")
     W = hc + Uw * Rn[:, None]
     # ---- the neck: fitted to the generated neck where it goes on into the body
     neck = (V0[:, 1] < NLO + 0.2) & (V0[:, 1] > NLO + 0.03)
@@ -259,12 +314,14 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
             tn = W[neck][np.abs(W[neck, 1] - (y_bot + 0.15 * span)) < 0.1 * span]
             if len(tn) > 5:
                 r_t = float(np.median(np.linalg.norm(tn[:, [0, 2]] - nc, axis=1)))
-                k = np.clip((NLO + 0.35 - V0[:, 1]) / 0.25, 0, 1)
+                k = np.clip((NLO + 0.38 - V0[:, 1]) / 0.2, 0, 1)    # (fully on the old neck below the jaw)
                 # (the generated "neck" there may include a choker or the hair: only a moderate change)
                 s_ = float(np.clip(0.97 * r_neck / max(r_t, 1e-6), 0.85, 1.25))
                 rel = W[:, [0, 2]] - nc
-                newxz = (onc + rel * s_)
-                W[:, [0, 2]] += (newxz - W[:, [0, 2]]) * k[:, None]
+                # (the whole neck moves onto the old neck; only the neck proper - not the underside of the jaw -
+                #  takes the old neck's thickness)
+                k2 = np.clip((NLO + 0.2 - V0[:, 1]) / 0.15, 0, 1)
+                W[:, [0, 2]] += (onc - nc)[None] * k[:, None] + rel * (s_ - 1) * k2[:, None]
                 _dbg(log, f"neck r_old {r_neck / span:.3f} r_tmpl {r_t / span:.3f}")
     # below that the template widens into the shoulders: there it is kept a plain tube going on down into the
     # body (no ragged end showing above a choker or the collar)
@@ -279,7 +336,7 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
             # the neck's radius in that direction
             ang_n = np.arctan2(dirs[:, 1], dirs[:, 0]); ang_l = np.arctan2(rel[:, 1], rel[:, 0])
             j = np.argmin(np.abs(np.angle(np.exp(1j * (ang_l[:, None] - ang_n[None, :])))), 1)
-            rmax = 0.97 * rn[j][:, None]
+            rmax = 0.92 * rn[j][:, None]          # (its end a little inside: it disappears into the old neck)
             W[np.where(low)[0][:, None], [0, 2]] = nc2 + rel / rl * np.minimum(rl, rmax)
         y_bot = W[np.unique(F0), 1].min()
     y_cut = y_bot + 0.2 * span      # (the old neck overlaps the new one's lower end and hides it)
@@ -291,6 +348,16 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
     N /= np.linalg.norm(N, axis=1, keepdims=True) + 1e-12
     if (np.einsum("ij,ij->i", N, W - hc) > 0).mean() < 0.5:
         F0 = F0[:, ::-1]; N = -N
+    # round the lips' shading: the small lip shapes catch the light as a pale band over the drawn mouth; their
+    # normals follow the face around them instead
+    mz = (np.abs(V0[:, 0]) < mh + 0.12) & (np.abs(V0[:, 1] - MOUTH_Y) < 0.12) & (V0[:, 2] > -0.6)
+    if mz.any():
+        from scipy.spatial import cKDTree as _KDm
+        tm = _KDm(W)
+        for i_ in np.where(mz)[0]:
+            nb = tm.query_ball_point(W[i_], 0.18 * span)
+            n_ = N[nb].mean(0)
+            N[i_] = n_ / (np.linalg.norm(n_) + 1e-12)
     # ---- remove the generated head's skin: skin coloured surface of the head that does not stick out of the new
     # head (ears, horns stick out and stay), and the generated face's own eyes, nose, mouth near the new face
     used = np.unique(F0)
@@ -321,9 +388,12 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
         kill = (skinish & ~sticks_out) | (front & ~hairish & (sd > -0.15 * span) & (sd < 0.12 * span))
         # (in front of the lower face - the old chin and jaw where the new face is smaller - nothing but hair stays:
         #  left there they float as loose bits beside the new chin)
-        lowf = (c[cand, 1] < ey - 0.3 * span) & (c[cand, 1] > ey - 1.0 * span) & (np.abs(c[cand, 0] - cx) < 0.75 * span * sx) & \
+        lowf = (c[cand, 1] < ey - 0.3 * span) & (c[cand, 1] > ey - 1.0 * span) & (np.abs(c[cand, 0] - cx) < 0.95 * span * sx) & \
                (c[cand, 2] > hc[2])
         kill |= lowf & ~hairish & (sd > -0.1 * span)
+        # (the generator's own lashes and eye corners just outside the new face: dark specks beside the eyes)
+        de = np.minimum(np.hypot(c[cand, 0] - eL[0], c[cand, 1] - eL[1]), np.hypot(c[cand, 0] - eR[0], c[cand, 1] - eR[1]))
+        kill |= (de < 0.55 * span) & (lab[:, 0] < sk[0] - 40) & ~hairish & (c[cand, 2] > hc[2])
         # (under the chin only skin-like bits: a choker or a collar there stays)
         under = (c[cand, 1] <= ey - 1.0 * span) & (c[cand, 1] > ey - 1.25 * span) & (np.abs(c[cand, 0] - cx) < 0.75 * span * sx) & \
                 (c[cand, 2] > hc[2]) & (np.linalg.norm(lab[:, 1:] - sk[1:], axis=1) < 35)
@@ -333,12 +403,20 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
         if kill.any():
             k_ = np.zeros(len(Fp), bool); k_[cand[kill]] = True
             p.idx = Fp[~k_].reshape(-1).astype(np.uint32); removed += int(kill.sum())
+    # ---- the fringe: where the drawing shows the eyes but the generated hair hangs over them, the strands are
+    # lifted (their tips most, nothing at the forehead) until the eyes are free as in the drawing
+    try:
+        _lift_fringe(model, pts, Ps, Ls, hl, tree, W, wf, te, span, log)
+    except Exception as ex:
+        _dbg(log, f"fringe lift failed: {ex}")
     # ---- check from the front: what covers the new face? Bits of the old face left in front of it are removed;
     # hair over the eyes is measured and reported
     rr_ = np.hypot((V0[:, 0]) / 1.0, (V0[:, 1] + 0.45) / 1.05)
-    probe = np.where((wf > 0.95) & (rr_ < 1.0) & (V0[:, 2] > -0.4))[0]
+    probe = np.where((wf > 0.5) & (rr_ < 1.3) & (V0[:, 2] > -0.6))[0]
     eyez = np.where((wf > 0.95) & (np.min(np.hypot(V0[:, None, 0] - te[None, :, 0], V0[:, None, 1] - te[None, :, 1]), 1) < 0.25))[0]
     stats = {}
+    from scipy.spatial import cKDTree as _KDp
+    ptree = _KDp(W[probe][:, :2])
     for p in model.prims:
         if p.material is not None:
             nm = model.materials[p.material].get("name", "")
@@ -356,26 +434,35 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
             continue
         _, sn = tree.query(((A_ + B_ + C_) / 3)[fi]); labf = Ls[sn]
         hairf = (np.linalg.norm(labf[:, 1:] - hl[1:], axis=1) < 18) if hl is not None else np.zeros(len(fi), bool)
-        cover = np.zeros(len(fi), bool)
-        for i0 in range(0, len(probe), 400):
-            q = W[probe[i0:i0 + 400]]
-            a, b, c = A_[fi][None], B_[fi][None], C_[fi][None]
-            v0 = b - a; v1 = c - a; v2 = q[:, None, :] - a
-            d00 = (v0[..., :2] ** 2).sum(-1); d01 = (v0[..., :2] * v1[..., :2]).sum(-1); d11 = (v1[..., :2] ** 2).sum(-1)
-            d20 = (v2[..., :2] * v0[..., :2]).sum(-1); d21 = (v2[..., :2] * v1[..., :2]).sum(-1)
-            den = d00 * d11 - d01 * d01 + 1e-18
-            vv = (d11 * d20 - d01 * d21) / den; ww = (d00 * d21 - d01 * d20) / den; uu = 1 - vv - ww
-            inside = (vv >= 0) & (ww >= 0) & (uu >= 0)
-            z = uu * a[..., 2] + vv * b[..., 2] + ww * c[..., 2]
-            hit = inside & (z > q[:, None, 2] + 0.01 * span)
-            cover |= hit.any(0)
-            if i0 == 0:
-                pass
-        kill = cover & ~hairf
+        # in front of the new face: the nearest point of the face (seen from the front) lies behind the bit
+        cc_ = ((A_ + B_ + C_) / 3)[fi]
+        dxy, ji = ptree.query(cc_[:, :2])
+        cover = (dxy < 0.04 * span) & (cc_[:, 2] > W[probe[ji], 2] + 0.003 * span)
+        # (skin-like or dark bits only: an earring or a choker in front of the cheek stays)
+        loose = (np.linalg.norm(labf[:, 1:] - sk[1:], axis=1) < 40) | (labf[:, 0] < sk[0] - 40)
+        # (below the nose, in the middle of the face, no hair hangs in front of it: there a "hair" coloured bit is the
+        #  generator's own shaded chin or lips)
+        lowmid = (V0[probe[ji], 1] < NOSE_Y - 0.05) & (np.abs(V0[probe[ji], 0]) < 0.9)
+        kill = cover & ((~hairf & loose) | lowmid)
+        if os.environ.get("MF_DEBUG_PT"):
+            q = np.array([float(x) for x in os.environ["MF_DEBUG_PT"].split(",")])
+            h_ = np.where(np.linalg.norm(cc_[:, :2] - q[:2], axis=1) < 0.006)[0]
+            for i_ in h_[:4]:
+                _dbg(log, f"chk z {cc_[i_, 2]:.4f} probe z {W[probe[ji[i_]], 2]:.4f} dxy {dxy[i_] / span:.3f} hair {hairf[i_]} loose {loose[i_]} lab {np.round(labf[i_], 1).tolist()} sk {np.round(sk, 1).tolist()}")
         if kill.any():
             k_ = np.zeros(len(Fp), bool); k_[fi[kill]] = True
             p.idx = Fp[~k_].reshape(-1).astype(np.uint32)
             stats["bits"] = stats.get("bits", 0) + int(kill.sum())
+    if os.environ.get("MF_DEBUG_PT"):
+        q = np.array([float(x) for x in os.environ["MF_DEBUG_PT"].split(",")])
+        for pi_, p in enumerate(model.prims):
+            Fp = p.idx.reshape(-1, 3)
+            if not len(Fp):
+                continue
+            c = p.pos[Fp].mean(1)
+            hit = np.where(np.linalg.norm(c[:, :2] - q[:2], axis=1) < 0.006)[0]
+            if len(hit):
+                _dbg(log, f"pt prim {pi_} faces {len(hit)} z {np.round(c[hit, 2], 4).tolist()[:6]}")
     # hair over the eyes, seen from the front
     covered = 0
     if len(eyez):
@@ -401,6 +488,7 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
     ff = front_v[F0].all(1)
     uv, img = None, None
     try:
+        pts = dict(pts); pts["_hair_lab"] = hl
         uv, img = F_._landmark_texture(V0, te, pts, skin_srgb, log, lm2)
     except Exception as ex:
         _dbg(log, f"head texture failed: {ex}")
@@ -435,3 +523,63 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
     _dbg(log, f"head turned {np.degrees(th):.1f} deg, cut at {(y_cut - ey) / span:.2f}")
     log(f"頭の肌をアニメ調3Dモデルの頭で作り直しました(元の頭の肌 {removed} 面を置き換え、髪はそのまま)")
     return True
+
+
+def _lift_fringe(model, pts, Ps, Ls, hl, tree, W, wf, te, span, log):
+    if hl is None or "eye_boxes" not in pts:
+        return
+    pose, path = pts.get("_pose"), pts.get("_path")
+    rgb, _ = texproj.picture(path, max(pose["shape"][:2]))
+    lab_pic = texproj._srgb2lab(rgb.reshape(-1, 3)).reshape(rgb.shape)
+    p0 = model.prims[0]
+    for p in model.prims:
+        if p.material is None or not model.materials[p.material].get("name", "").startswith(("tmpl_", "orb")):
+            if len(p.pos) > len(p0.pos):
+                p0 = p
+    if p0.material is not None and model.materials[p0.material].get("name", "").startswith(("tmpl_", "orb")):
+        return
+    P = p0.pos
+    _, nn = tree.query(P)
+    vhair = np.linalg.norm(Ls[nn][:, 1:] - hl[1:], axis=1) < 20
+    face_front = W[wf > 0.9]
+    total_moved = 0
+    for lo, hi, (plo, phi) in pts["eye_boxes"]:
+        # grid over the eye: is it hair in the drawing? is it covered by hair in 3-D?
+        gx = np.linspace(lo[0], hi[0], 14); gy = np.linspace(lo[1], hi[1], 10)
+        GX, GY = np.meshgrid(gx, gy)
+        px = np.linspace(plo[0], phi[0], 14); py = np.linspace(phi[1], plo[1], 10)   # (picture y goes down)
+        PX, PY = np.meshgrid(px, py)
+        ix = np.clip(PY.round().astype(int), 0, rgb.shape[0] - 1); jx = np.clip(PX.round().astype(int), 0, rgb.shape[1] - 1)
+        pic_hair = np.linalg.norm(lab_pic[ix, jx][..., 1:] - hl[1:], axis=-1) < 25
+        # the eye surface's depth there (the new face)
+        from scipy.spatial import cKDTree as _KD
+        ft = _KD(face_front[:, :2]); _, fi = ft.query(np.stack([GX.ravel(), GY.ravel()], 1))
+        zf = face_front[fi, 2].reshape(GX.shape)
+        # hair vertices hanging in front of the eye where the drawing shows the eye
+        inbox = (P[:, 0] > lo[0]) & (P[:, 0] < hi[0]) & (P[:, 1] > lo[1]) & (P[:, 1] < hi[1]) & vhair
+        if not inbox.any():
+            continue
+        cand = np.where(inbox)[0]
+        ci = np.clip(((P[cand, 0] - lo[0]) / (hi[0] - lo[0]) * 13).round().astype(int), 0, 13)
+        cj = np.clip(((P[cand, 1] - lo[1]) / (hi[1] - lo[1]) * 9).round().astype(int), 0, 9)
+        infront = P[cand, 2] > zf[cj, ci] - 0.02 * span
+        bad = infront & ~pic_hair[cj, ci]
+        if bad.sum() < 3:
+            continue
+        lift = float(hi[1] + 0.03 * span - P[cand[bad], 1].min())
+        x0, x1 = P[cand[bad], 0].min(), P[cand[bad], 0].max()
+        top = hi[1] + 0.9 * span
+        # smooth field: full lift for strands over the eye, fading out sideways and towards the forehead
+        wx = np.clip(1 - np.maximum(np.maximum(x0 - P[:, 0], P[:, 0] - x1), 0) / (0.25 * span), 0, 1)
+        wy = np.clip((top - P[:, 1]) / (top - (hi[1] - 0.0 * span)), 0, 1)
+        wz = (P[:, 2] > zf.min() - 0.05 * span) & (P[:, 1] > lo[1] - 0.2 * span) & (P[:, 1] < top)
+        w = wx * np.minimum(wy, 1.0) * wz * vhair
+        # the tips (lowest points) rise by the whole lift, points higher up less, so the strand gets shorter
+        dy = lift * w * np.clip((top - P[:, 1]) / max(top - P[cand[bad], 1].min(), 1e-6), 0, 1)
+        P[:, 1] += dy
+        # (and a little back, so a lifted tip lies on the forehead rather than standing in the air)
+        P[:, 2] -= 0.25 * dy
+        total_moved += int((dy > 1e-6).sum())
+    p0.pos = P
+    if total_moved:
+        log(f"目にかかっていた前髪を、絵と同じく目が見えるように持ち上げました({total_moved} 点)")
