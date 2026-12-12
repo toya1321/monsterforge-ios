@@ -218,6 +218,12 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
         te = _rot(te)
         lm3 = {k: _rot(v)[0] for k, v in lm3.items()}
     lm2 = {k: (float(v[0]), float(v[1])) for k, v in lm3.items()}
+    if "eye_box" in T and np.isfinite(T["eye_box"]).all():
+        eb = np.asarray(T["eye_box"], float).copy()
+        if abs(th) > 1e-3:
+            # (turned with the face: x of each point moves by its depth; the eyes sit near the turning depth)
+            pass
+        lm2["eye_box"] = eb
     band = (np.abs(P[:, 0] - cx) < 0.6 * half) & (P[:, 1] < ey + 0.05 * span) & (P[:, 1] > ey - 0.3 * span)
     if band.sum() < 10:
         return False
@@ -247,6 +253,15 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
             tp = (-tp[0], tp[1])
         b = np.array([cx + tp[0] * span * sx, ey + tp[1] * span])
         src.append(b); dst.append(np.clip(np.asarray(pts[k_][:2], float) - b, -0.22 * span, 0.22 * span))
+    # the eye openings: the template's eye white outline onto the drawn one (so the drawn eye fills the 3-D opening
+    # instead of running over onto the lids)
+    if False and "eye_open" in pts and "eye_box" in lm2:
+        for o, row in zip(pts["eye_open"], (lm2["eye_box"][1], lm2["eye_box"][0])):
+            ox, ix, ty, by, cxe, cye = row
+            l_t, r_t = min(ox, ix), max(ox, ix)
+            for tp, dp in (((l_t, cye), o[0]), ((r_t, cye), o[1]), ((cxe, ty), o[2]), ((cxe, by), o[3])):
+                b = np.array([cx + tp[0] * span * sx, ey + tp[1] * span])
+                src.append(b); dst.append(np.clip(np.asarray(dp[:2], float) - b, -0.22 * span, 0.22 * span))
     if len(src) >= 3:
         from scipy.interpolate import RBFInterpolator
         ang = np.linspace(0, 2 * np.pi, 16, endpoint=False)
@@ -525,7 +540,13 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
         pr.uv = uvs[u_].astype(np.float32); pr.idx = re[Fsel].reshape(-1).astype(np.uint32); pr.material = mat
         model.prims.append(pr)
     if uv is not None and img is not None and ff.any():
-        _prim(F0[ff], _mat("tmpl_face", img), uv)
+        Ff = F0[ff]
+        try:
+            Ff = _eyes_3d(model, W, N, Ff, uv, img, pts.get("_kpc"), span, skin_srgb, _mat, log)
+        except Exception as ex:
+            import traceback; traceback.print_exc()
+            _dbg(log, f"3d eyes failed: {ex}")
+        _prim(Ff, _mat("tmpl_face", img), uv)
         rest = F0[~ff]
     else:
         rest = F0
@@ -597,3 +618,55 @@ def _lift_fringe(model, pts, Ps, Ls, hl, tree, W, wf, te, span, log):
     p0.pos = P
     if total_moved:
         log(f"目にかかっていた前髪を、絵と同じく目が見えるように持ち上げました({total_moved} 点)")
+
+
+def _eyes_3d(model, W, N, Ff, uv, img, kpc, span, skin_srgb, make_mat, log):
+    """Eyes with depth, as on a game model: inside the drawn lash line the face is set back into a socket (smoothly,
+    deepest at the iris), so the eye lies inside the lids instead of being painted flat on the cheek's surface;
+    from the front it is the drawing unchanged."""
+    if kpc is None:
+        return Ff
+    from scipy import ndimage as nd
+    im = np.asarray(img).astype(float) / 255
+    h, w_ = im.shape[:2]
+    lab = texproj._srgb2lab(im.reshape(-1, 3)).reshape(im.shape)
+    sk = texproj._srgb2lab(np.clip(np.asarray(skin_srgb, float)[None], 0, 1))[0]
+    yy, xx = np.mgrid[0:h, 0:w_]
+    depth_map = np.zeros((h, w_))
+    for ids in (range(36, 42), range(42, 48)):
+        q = kpc[list(ids)]
+        cx_, cy_ = q.mean(0); rx = (q[:, 0].max() - q[:, 0].min()) * 0.75 + 2; ry = max(q[:, 1].max() - q[:, 1].min(), 0.4 * rx) * 1.3 + 2
+        ell = ((xx - cx_) / rx) ** 2 + ((yy - cy_) / ry) ** 2 < 1
+        notskin = np.linalg.norm(lab - sk, axis=-1) > 12
+        lash = lab[..., 0] < 30
+        inside = nd.binary_fill_holes(nd.binary_closing(ell & notskin & ~lash, iterations=2))
+        lbl, n = nd.label(inside)
+        if n == 0:
+            continue
+        big = np.argmax(nd.sum(inside, lbl, range(1, n + 1))) + 1
+        m = nd.binary_fill_holes(lbl == big)
+        if m.sum() < 30:
+            continue
+        # depth: 0 at the lash line, most in the middle (a bowl the shape of the opening)
+        dt = nd.distance_transform_edt(m)
+        depth_map = np.maximum(depth_map, np.sqrt(dt / max(dt.max(), 1e-6)))
+    if depth_map.max() <= 0:
+        return Ff
+    depth_map = nd.gaussian_filter(depth_map, 5.0)
+    vs = np.unique(Ff)
+    pix = np.clip((uv[vs] * [w_, h]).astype(int), 0, [w_ - 1, h - 1])
+    d = depth_map[pix[:, 1], pix[:, 0]]
+    n_ = np.array([0, 0, 1.0])
+    W[vs] -= (0.07 * span * d)[:, None] * n_
+    # normals again where the face moved
+    fn = np.cross(W[Ff[:, 1]] - W[Ff[:, 0]], W[Ff[:, 2]] - W[Ff[:, 0]])
+    Nn = np.zeros_like(W)
+    for k in range(3):
+        np.add.at(Nn, Ff[:, k], fn)
+    Nn /= np.linalg.norm(Nn, axis=1, keepdims=True) + 1e-12
+    if (np.einsum("ij,ij->i", Nn[vs], N[vs]) < 0).mean() > 0.5:
+        Nn = -Nn
+    mv = vs[d > 1e-3]
+    N[mv] = Nn[mv]
+    log("目を立体にしました(まぶたの内側にくぼませた目)")
+    return Ff

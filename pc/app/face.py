@@ -69,8 +69,118 @@ def refined_kp(pose, path):
                 kp[54] = np.array([xx[ir] + xa, yy[ir] + ya]) / k
     except Exception:
         pass
+    # the eyes: the point detector (made for photos) can put an anime drawing's eye points anywhere near the
+    # eyes. The drawn eyes are found in the picture itself: the two big non-skin, non-hair blobs (white + iris)
+    # left and right of the nose at eye height
+    try:
+        from scipy import ndimage as nd
+        rgb, _ = texproj.picture(path, 1024)
+        k = rgb.shape[1] / pose["shape"][1]
+        q = kp * k
+        nose, chin = q[30], q[8]
+        ey0 = q[36:48, 1].mean()
+        sp = max(chin[1] - ey0, 10)
+        x0, x1 = int(max(nose[0] - 1.0 * sp, 0)), int(min(nose[0] + 1.0 * sp, rgb.shape[1] - 1))
+        y0, y1 = int(max(ey0 - 0.45 * sp, 0)), int(min(ey0 + 0.3 * sp, rgb.shape[0] - 1))
+        lab = texproj._srgb2lab(rgb.reshape(-1, 3)).reshape(rgb.shape)
+        sy_ = int(ey0 + 0.45 * (chin[1] - ey0)); sx_ = int(nose[0])
+        skin = np.median(lab[max(sy_ - 5, 0):sy_ + 6, max(sx_ - 5, 0):sx_ + 6].reshape(-1, 3), 0)
+        top = lab[max(int(ey0 - 0.9 * sp), 0):max(int(ey0 - 0.6 * sp), 1), x0:x1].reshape(-1, 3)
+        top = top[np.linalg.norm(top - skin, axis=1) > 15]
+        hair = np.median(top, 0) if len(top) > 20 else None
+        L = lab[y0:y1, x0:x1]
+        m = (np.linalg.norm(L - skin, axis=-1) > 16) & (L[..., 0] > 28)
+        if hair is not None:
+            hv = hair[1:] / (np.linalg.norm(hair[1:]) + 1e-6)
+            cv = L[..., 1:] / (np.linalg.norm(L[..., 1:], axis=-1, keepdims=True) + 1e-6)
+            m &= ~((np.linalg.norm(cv - hv, axis=-1) < 0.45) & (np.linalg.norm(L[..., 1:], axis=-1) > 0.4 * np.linalg.norm(hair[1:])))
+        m = nd.binary_opening(m, iterations=1)
+        m = nd.binary_fill_holes(nd.binary_closing(m, iterations=2))
+        lb, n = nd.label(m)
+        if n >= 2:
+            sizes = nd.sum(m, lb, range(1, n + 1))
+            cents = nd.center_of_mass(m, lb, range(1, n + 1))
+            cand = []
+            for i_, (sz, (cy_, cx_)) in enumerate(zip(sizes, cents)):
+                if sz < 0.002 * sp * sp:
+                    continue
+                cand.append((sz, i_ + 1, cx_ + x0, cy_ + y0))
+            L_ = [c for c in cand if c[2] < nose[0]]; R_ = [c for c in cand if c[2] >= nose[0]]
+            if L_ and R_:
+                el = max(L_)[1]; er = max(R_)[1]
+                newp = []
+                for lab_id in (el, er):
+                    ys, xs = np.where(lb == lab_id)
+                    ys = ys + y0; xs = xs + x0
+                    cy_, cx_ = ys.mean(), xs.mean()
+                    row = xs[np.abs(ys - cy_) < 2]; colm = ys[np.abs(xs - cx_) < 2]
+                    w_ = xs.max() - xs.min()
+                    if w_ < 0.1 * sp or not len(row) or not len(colm):
+                        newp = []; break
+                    lft, rgt = np.array([row.min(), cy_]), np.array([row.max(), cy_])
+                    tp, bt = np.array([cx_, colm.min()]), np.array([cx_, colm.max()])
+                    newp.append((lft, rgt, tp, bt))
+                if len(newp) == 2:
+                    # image-left eye = points 36..41 (36 its left corner, 39 its right), image-right eye = 42..47
+                    (l1, r1, t1, b1), (l2, r2, t2, b2) = newp
+                    sixa = [l1, 0.5 * (l1 + t1) + [0, -0.0], t1 * 0 + 0.5 * (t1 + r1), r1, 0.5 * (r1 + b1), 0.5 * (b1 + l1)]
+                    sixa[1] = np.array([0.6 * l1[0] + 0.4 * r1[0], t1[1]]); sixa[2] = np.array([0.4 * l1[0] + 0.6 * r1[0], t1[1]])
+                    sixa[4] = np.array([0.4 * l1[0] + 0.6 * r1[0], b1[1]]); sixa[5] = np.array([0.6 * l1[0] + 0.4 * r1[0], b1[1]])
+                    sixb = [l2, np.array([0.6 * l2[0] + 0.4 * r2[0], t2[1]]), np.array([0.4 * l2[0] + 0.6 * r2[0], t2[1]]), r2,
+                            np.array([0.4 * l2[0] + 0.6 * r2[0], b2[1]]), np.array([0.6 * l2[0] + 0.4 * r2[0], b2[1]])]
+                    kp[36:42] = np.array(sixa) / k
+                    kp[42:48] = np.array(sixb) / k
+                    pose["_eye_open"] = [np.array([l1, r1, t1, b1]) / k, np.array([l2, r2, t2, b2]) / k]
+    except Exception:
+        pass
     pose["_kp_ref"] = kp
     return kp
+
+
+def eye_openings(pose, path):
+    """the drawn eyes' openings (white + iris inside the lash line), per eye: outer corner, inner corner, top and
+    bottom, in pose["shape"] pixels; [eye with the smaller x, eye with the larger x] or None"""
+    refined_kp(pose, path)
+    if "_eye_open" in pose:
+        return pose["_eye_open"]
+    res = None
+    try:
+        from scipy import ndimage as nd
+        rgb, _ = texproj.picture(path, 2048)
+        k = rgb.shape[1] / pose["shape"][1]
+        kp = refined_kp(pose, path) * k
+        em = 0.5 * (kp[36:42].mean(0) + kp[42:48].mean(0)); sp = kp[8, 1] - em[1]
+        lab = texproj._srgb2lab(rgb.reshape(-1, 3)).reshape(rgb.shape)
+        sy, sx_ = int(em[1] + 0.35 * sp), int(em[0])
+        skin = np.median(lab[max(sy - 6, 0):sy + 7, max(sx_ - 6, 0):sx_ + 7].reshape(-1, 3), 0)
+        out = []
+        for ids in (range(36, 42), range(42, 48)):
+            q = kp[list(ids)]
+            c = q.mean(0); rx = (q[:, 0].max() - q[:, 0].min()) * 0.8 + 3; ry = max(q[:, 1].max() - q[:, 1].min(), 0.45 * rx) * 1.4 + 3
+            x0, x1 = int(max(c[0] - rx, 0)), int(min(c[0] + rx, rgb.shape[1] - 1)); y0, y1 = int(max(c[1] - ry, 0)), int(min(c[1] + ry, rgb.shape[0] - 1))
+            L = lab[y0:y1, x0:x1]
+            yy, xx = np.mgrid[y0:y1, x0:x1]
+            ell = ((xx - c[0]) / rx) ** 2 + ((yy - c[1]) / ry) ** 2 < 1
+            inside = ell & (np.linalg.norm(L - skin, axis=-1) > 14) & (L[..., 0] > 30)
+            inside = nd.binary_fill_holes(nd.binary_closing(inside, iterations=2))
+            lb, n = nd.label(inside)
+            if n == 0:
+                out.append(None); continue
+            m = lb == (np.argmax(nd.sum(inside, lb, range(1, n + 1))) + 1)
+            ys, xs = np.where(m)
+            cyy, cxx = ys.mean(), xs.mean()
+            row = xs[np.abs(ys - cyy) < 2]; col = ys[np.abs(xs - cxx) < 2]
+            if not len(row) or not len(col):
+                out.append(None); continue
+            pts_ = np.array([[row.min(), cyy], [row.max(), cyy], [cxx, col.min()], [cxx, col.max()]], float) + [x0, y0]
+            out.append(pts_ / k)        # left, right, top, bottom
+        if len(out) == 2 and all(o is not None for o in out):
+            out.sort(key=lambda o: o[:, 0].mean())
+            res = out
+    except Exception:
+        res = None
+    pose["_eye_open"] = res
+    return res
 
 
 def face_points(pose, front_path, model):
@@ -112,6 +222,9 @@ def face_points(pose, front_path, model):
     # the nose's tip and the mouth's middle, so the 3-D nose and lips sit under the drawn ones
     if sc[f + 30] >= 0.35:
         out["nose"] = to(kp[f + 30])
+    eo = eye_openings(pose, front_path)
+    if eo is not None:
+        out["eye_open"] = [np.array([to(p_) for p_ in o]) for o in eo]     # [smaller x eye, larger x eye] x (l, r, t, b)
     # the drawn eyes' boxes (lashes included), for checking whether hair covers them
     boxes = []
     for ids in (eR, eL):
@@ -332,9 +445,10 @@ def _feature_alpha(im, skin_srgb, kp68, hair_lab=None):
     yy, xx = np.mgrid[0:h, 0:w]
     keep = np.zeros((h, w), bool)
     eye_w = np.hypot(px[45] - px[36], py[45] - py[36]) / 2 + 1e-6
+    # eyes with lashes and brows only: a 3-D face shows its nose and the lips' shape by its own shading, so the
+    # drawing's nose mark, shadows and lip colour are not painted (painted they look drawn on a 3-D surface)
     for ids, padx, pady, up in ((range(17, 22), 0.25, 0.25, 0.0), (range(22, 27), 0.25, 0.25, 0.0),
-                                (range(36, 42), 0.35, 0.55, 0.15), (range(42, 48), 0.35, 0.55, 0.15),
-                                (range(30, 36), 0.08, 0.06, 0.0), (range(48, 68), 0.18, 0.12, 0.0)):
+                                (range(36, 42), 0.35, 0.55, 0.15), (range(42, 48), 0.35, 0.55, 0.15)):
         ids = list(ids)
         cx_, cy_ = px[ids].mean(), py[ids].mean() - up * eye_w
         rx = (px[ids].max() - px[ids].min()) / 2 + padx * eye_w
@@ -342,6 +456,16 @@ def _feature_alpha(im, skin_srgb, kp68, hair_lab=None):
         keep |= ((xx - cx_) / max(rx, 1)) ** 2 + ((yy - cy_) / max(ry, 1)) ** 2 < 1
     keepf = _nd.gaussian_filter(keep.astype(np.float32), max(1.0, 0.004 * w))
     a = a * np.clip(keepf * 1.5, 0, 1)
+    # the mouth: only its drawn line (the dark stroke), thin and clean
+    mo = np.zeros((h, w), bool)
+    ids = list(range(48, 68))
+    cx_, cy_ = px[ids].mean(), py[ids].mean()
+    rx = (px[ids].max() - px[ids].min()) / 2 + 0.12 * eye_w; ry = (py[ids].max() - py[ids].min()) / 2 + 0.1 * eye_w
+    mo = ((xx - cx_) / max(rx, 1)) ** 2 + ((yy - cy_) / max(ry, 1)) ** 2 < 1
+    line = mo & (lab[..., 0] < sk[0] - 22)
+    line = _nd.binary_opening(line, iterations=1) | (line & _nd.binary_erosion(line, iterations=0) if False else line)
+    a = np.maximum(a, 0) * 1.0
+    a = np.where(mo, np.clip(_nd.gaussian_filter(line.astype(np.float32), 0.8) * 1.6, 0, 1), a)
     if hair_lab is not None:
         # (the drawn fringe over the brows and eyes: on the 3-D model that hair is the modelled hair, painted on
         #  the skin it would show as red strokes on the forehead once the strands are lifted off the eyes)
@@ -352,7 +476,13 @@ def _feature_alpha(im, skin_srgb, kp68, hair_lab=None):
         # hair and its darker outlines (same hue, coloured); black lashes and the white of the eyes stay
         hr = hue_ok & (chroma > 0.45 * np.linalg.norm(hl_[1:]))
         hr = _nd.binary_opening(hr, iterations=1)
-        hr &= yy < py[36:48].mean()          # (above the eyes' middle only: the red lips and blush stay)
+        # (not on the eyes themselves, and not down at the mouth: the red lips stay)
+        eyes_ = np.zeros_like(hr)
+        for ids in (range(36, 42), range(42, 48)):
+            q = np.stack([px[list(ids)], py[list(ids)]], 1); c_ = q.mean(0)
+            rx_ = (q[:, 0].max() - q[:, 0].min()) * 0.6 + 2; ry_ = (q[:, 1].max() - q[:, 1].min()) * 0.8 + 2
+            eyes_ |= ((xx - c_[0]) / rx_) ** 2 + ((yy - c_[1]) / ry_) ** 2 < 1
+        hr &= ~eyes_ & (yy < py[48:68].min() - 0.15 * eye_w)
         a = a * (1 - _nd.gaussian_filter(hr.astype(np.float32), 1.5))
     return a
 
@@ -433,6 +563,15 @@ def _landmark_texture(V0, te, pts, skin_srgb, log, lm2=None):
             if ml[0] > mr[0]:
                 ml, mr = mr, ml
             src += [lm2["mouth_l"], lm2["mouth_r"]]; dst += [ml, mr]
+    eo = eye_openings(pose, path)
+    if False and eo is not None and "eye_box" in lm2:
+        for o, row in zip(eo, (lm2["eye_box"][1], lm2["eye_box"][0])):     # smaller-x eye <-> template's -x eye
+            o = o * k
+            # template: outer, inner, top, bottom -> left/right by the eye's side
+            ox, ix, ty, by, cxe, cye = row
+            l_t, r_t = (min(ox, ix), max(ox, ix))
+            src += [(l_t, cye), (r_t, cye), (cxe, ty), (cxe, by)]
+            dst += [o[0], o[1], o[2], o[3]]
     src = np.array(src, float); dst = np.array(dst, float)
     # template y is up, picture y is down
     S = src * [1, -1]
@@ -453,6 +592,7 @@ def _landmark_texture(V0, te, pts, skin_srgb, log, lm2=None):
     cw, ch = crop.shape[1], crop.shape[0]
     im = np.asarray(Image.fromarray((crop * 255).astype(np.uint8)).resize((side, side), Image.LANCZOS)).astype(np.float32) / 255
     kpc = np.stack([(kp[:, 0] - int(x0)) / cw * side, (kp[:, 1] - int(y0)) / ch * side], 1)
+    pts["_kpc"] = kpc
     a = _feature_alpha(im, skin_srgb, kpc, pts.get("_hair_lab"))[..., None]
     out = im * a + np.asarray(skin_srgb, float)[None, None] * (1 - a)
     uv = np.stack([(P[:, 0] - int(x0)) / cw, (P[:, 1] - int(y0)) / ch], 1)

@@ -94,7 +94,18 @@ def extract(fn):
         b=(np.abs(N[:,1]+f)<0.03)&~ear&(N[:,2]>-0.9)
         widths.append(float(np.ptp(N[b,0])) if b.sum()>3 else np.nan)
     name=os.path.basename(fn)[:-4]
-    np.savez(f'{OUT}/{name}.npz',V=N.astype(np.float32),F=F.astype(np.int32),eyes=eyes.astype(np.float32),ear=ear,
+    # the eye openings (the white's outline): outer/inner corner at the middle height, top and bottom at the middle
+    eb=[]
+    for sg in (1,-1):
+        ew=N[(L==2)&(np.sign(N[:,0])==sg)]
+        if len(ew)<5: eb.append([np.nan]*6); continue
+        cxe=float(np.median(ew[:,0])); cye=float(np.median(ew[:,1]))
+        mid=ew[np.abs(ew[:,1]-cye)<0.04]; col=ew[np.abs(ew[:,0]-cxe)<0.04]
+        eb.append([float(mid[:,0].max()) if sg>0 else float(mid[:,0].min()), float(mid[:,0].min()) if sg>0 else float(mid[:,0].max()),
+                   float(col[:,1].max()), float(col[:,1].min()), cxe, cye])
+    eye_box=np.array(eb)   # rows: +x eye, -x eye; cols: outer x, inner x, top y, bottom y, centre x, centre y
+    print('   eye box',np.round(eye_box,3).tolist())
+    np.savez(f'{OUT}/{name}.npz',eye_box=eye_box,V=N.astype(np.float32),F=F.astype(np.int32),eyes=eyes.astype(np.float32),ear=ear,
              nose_y=nose_y,mouth_y=mouth_y,mouth_half=mouth_half,widths=np.array(widths),span_m=span)
     print(f'{name:28s} span {span:.3f} eyeX {eyes[0,0]:.3f} nose {nose_y:.3f} mouth {mouth_y:.3f} widths',np.round(widths,2),'verts',len(N),'ears',ear.sum())
 for fn in sorted(glob.glob('/tmp/tm/*.vrm')):

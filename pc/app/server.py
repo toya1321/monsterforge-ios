@@ -282,6 +282,13 @@ def with_face(pid, mesh, m, s, markers):
                 texproj.toonify_model(mesh, log=lambda t: None, only={len(mesh.images) - 1}, face=True)
         except Exception as e:
             status(pid, log=f"顔の高精細化をスキップ: {e}")
+        if locals().get("new_face") and s.get("restyle", False):   # (off: the rebuilt hair and jewellery still look worse than the generated ones)
+            try:
+                from . import restyle as restyle_mod
+                restyle_mod.restyle(mesh, head_c, head_r, s.get("skin") or [1, 0.85, 0.75], log=lambda t: status(pid, log=t))
+            except Exception as ex:
+                import traceback; traceback.print_exc()
+                status(pid, log=f"(髪と飾りの作り直しはスキップ: {ex})")
     return apply_edits(pid, mesh)
 
 
