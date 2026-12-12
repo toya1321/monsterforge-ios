@@ -87,9 +87,9 @@ def drawn_measures(pts):
     return out
 
 
-def choose_template(pts, log):
-    """the sample head whose proportions are closest to the drawn face's"""
-    names = template_names()
+def choose_template(pts, log, sex="f"):
+    """the sample head whose proportions are closest to the drawn face's (among the heads of that sex)"""
+    names = [n for n in template_names() if str(_template(n).get("sex", "f")) == sex] or template_names()
     m = None
     try:
         m = drawn_measures(pts)
@@ -187,6 +187,18 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
     zt_mid = float(np.max(V0[(np.abs(V0[:, 0]) < 0.3) & (V0[:, 1] < 0.05) & (V0[:, 1] > -0.3) & (V0[:, 2] > -0.6), 2]))
     sz = 0.5 * (1.0 + sx)
     W = np.stack([cx + V0[:, 0] * span * sx, ey + V0[:, 1] * span, z_face + (V0[:, 2] - zt_mid) * span * sz], 1)
+    # the outline: at each height the face is as wide as the drawn face there (round cheeks stay round, a soft
+    # chin stays soft); only the face part, the skull is fitted to the hair below
+    if meas and meas.get("widths"):
+        fs = [f for f in (0.4, 0.55, 0.7, 0.85) if f in meas["widths"]]
+        wt = dict(zip((0.4, 0.55, 0.7, 0.85), np.asarray(T["widths"], float)))
+        rf = [(f, meas["widths"][f] / (wt[f] * sx)) for f in fs if np.isfinite(wt[f]) and wt[f] > 0]
+        if len(rf) >= 2:
+            fy = np.array([-f for f, _ in rf])[::-1]; rv = np.clip(np.array([r for _, r in rf]), 0.85, 1.15)[::-1]
+            rr0 = np.interp(V0[:, 1], fy, rv)
+            g = wf * np.clip((0.1 - V0[:, 1]) / 0.3, 0, 1)
+            W[:, 0] = cx + (W[:, 0] - cx) * (1 + (rr0 - 1) * g)
+            _dbg(log, "outline fit " + " ".join(f"{f}:{r:.2f}" for f, r in rf))
     # bend the face part onto the drawn eyes, nose, mouth and chin (the skull and neck do not bend)
     src, dst = [], []
     for k_, tp in (("eye_L", (te[0, 0], te[0, 1])), ("eye_R", (te[1, 0], te[1, 1])), ("nose", lm2["nose"]),
@@ -312,6 +324,10 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
         lowf = (c[cand, 1] < ey - 0.3 * span) & (c[cand, 1] > ey - 1.0 * span) & (np.abs(c[cand, 0] - cx) < 0.75 * span * sx) & \
                (c[cand, 2] > hc[2])
         kill |= lowf & ~hairish & (sd > -0.1 * span)
+        # (under the chin only skin-like bits: a choker or a collar there stays)
+        under = (c[cand, 1] <= ey - 1.0 * span) & (c[cand, 1] > ey - 1.25 * span) & (np.abs(c[cand, 0] - cx) < 0.75 * span * sx) & \
+                (c[cand, 2] > hc[2]) & (np.linalg.norm(lab[:, 1:] - sk[1:], axis=1) < 35)
+        kill |= under & ~hairish & (sd > -0.1 * span)
         # (inside the new head nothing can be seen; it goes too unless it is hair, which may come through it)
         kill |= (sd < -0.02 * span) & ~hairish & (c[cand, 1] > ey - 1.05 * span)   # (not round the neck: a choker stays)
         if kill.any():

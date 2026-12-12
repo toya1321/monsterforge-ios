@@ -5,13 +5,23 @@ OUT='/home/claude/monsterforge-ios/pc/app/assets/heads'
 def extract(fn):
     j,acc,world=load(fn);B=bones(j,world)
     hd,nk=B['head'],B['neck']
-    Vs=[];Fs=[];Ls=[];off=0;eyeP=[]
+    Vs=[];Fs=[];Ls=[];off=0;eyeP=[];TX=[]
+    import struct,io
+    from PIL import Image
+    b_=open(fn,'rb').read();n_=struct.unpack('<I',b_[12:16])[0];BIN=b_[20+n_+8:]
+    def img(mi):
+        mt=j['materials'][mi];t=(mt.get('pbrMetallicRoughness') or {}).get('baseColorTexture')
+        if not t: return None
+        src=j['textures'][t['index']]['source'];bv=j['bufferViews'][j['images'][src]['bufferView']]
+        o=bv.get('byteOffset',0);return np.asarray(Image.open(io.BytesIO(BIN[o:o+bv['byteLength']])).convert('RGB')).astype(float)/255
     for m in j['meshes']:
         for p in m['primitives']:
             mn=j['materials'][p['material']]['name']
             kind=[k for k,s in ((0,'Face_00_SKIN'),(1,'FaceMouth_00_FACE'),(2,'EyeWhite_00_EYE'),(3,'Body_00_SKIN')) if mn.endswith(s)]
             P=acc(p['attributes']['POSITION']);F=acc(p['indices']).reshape(-1,3).astype(int)
             if mn.endswith('EyeWhite_00_EYE') or mn.endswith('EyeIris_00_EYE'): eyeP.append(P)
+            if mn.endswith('Face_00_SKIN') or mn.endswith('FaceMouth_00_FACE'):
+                TX.append((P.copy(),F.copy(),acc(p['attributes']['TEXCOORD_0']),img(p['material'])))
             if not kind: continue
             if kind[0]==3:
                 k=(P[F][:,:,1]>nk[1]-0.5*(hd[1]-nk[1])).all(1)&(np.linalg.norm(P[F]-hd,axis=2)<0.25).all(1); F=F[k]
@@ -31,27 +41,44 @@ def extract(fn):
     # nose tip: front-most point of the middle line between the eyes and the chin
     mid=(np.abs(N[:,0])<0.05)&(N[:,1]<-0.2)&(N[:,1]>-0.6)&(L==0)
     nose_y=float(N[mid][np.argmax(N[mid,2]),1])
-    # closed lips: the dark slit on the middle line of a front render
+    # closed lips: the drawn mouth line of the model's own face texture, on a front render of the face
+    S=600;sc=600.0;c=np.array([0,-0.6,0]);prims=[]
+    for P_,F_,UV_,IM_ in TX:
+        if IM_ is None: continue
+        Q=np.stack([(P_[:,0]*fwd-cx)/span,(P_[:,1]-ey)/span,(P_[:,2]*fwd-ez)/span],1)
+        F2=F_ if True else F_
+        fn_=np.cross(Q[F2[:,1]]-Q[F2[:,0]],Q[F2[:,2]]-Q[F2[:,0]]);Nn=np.zeros_like(Q)
+        for kk in range(3): np.add.at(Nn,F2[:,kk],fn_)
+        Nn/=np.linalg.norm(Nn,axis=1,keepdims=True)+1e-12
+        if (Nn[:,2]>0).mean()<0.5: Nn=-Nn
+        prims.append((Q,Nn,UV_,F2,IM_))
+    im=np.asarray(rend2.render(prims,0.0,S,c,sc)[0]).astype(float)
+    if im.max()>1.5: im/=255
+    Image.fromarray((np.clip(im,0,1)*255).astype(np.uint8)).save(f'/tmp/tm/tex_{os.path.basename(fn)[:-4]}.png')
+    lum=im[:,S//2-3:S//2+4].mean(1).mean(1); ys=np.arange(S); yv=c[1]+(S/2-ys-0.5)/sc
+    sel=(yv<nose_y-0.12)&(yv>-0.95)
+    k_=np.where(sel)[0][np.argmin(lum[sel])]
+    mouth_y=float(yv[k_])
+    # where the geometry itself makes the line (a crease between the lips, a slit), that is the place: there
+    # the shading draws a line whatever is painted
     Ff=F[(N[F][:,:,2]>-0.8).all(1)]
     fn_=np.cross(N[Ff[:,1]]-N[Ff[:,0]],N[Ff[:,2]]-N[Ff[:,0]]);Nn=np.zeros_like(N)
     for kk in range(3): np.add.at(Nn,Ff[:,kk],fn_)
     Nn/=np.linalg.norm(Nn,axis=1,keepdims=True)+1e-12
-    S=500;sc=500.0;c=np.array([0,-0.6,0])
-    im=np.asarray(rend2.render([(N,Nn,np.zeros((len(N),2))+.5,Ff,np.ones((2,2,3))*0.85)],0.0,S,c,sc)[0]).astype(float)
-    if im.max()>1.5: im/=255
-    col=im[:,S//2-2:S//2+3].mean((1,2)); ys=np.arange(S); yv=c[1]+(S/2-ys-0.5)/sc
-    sel=(yv<nose_y-0.12)&(yv>-0.92)
-    ref=np.median(col[sel]); dark=sel&(col<ref-0.05)
-    mouth_y=None
-    idx=np.where(dark)[0]
-    if len(idx):
-        runs=np.split(idx,np.where(np.diff(idx)>1)[0]+1)
-        r0=min(runs,key=lambda r:r[0])          # the first dark run under the nose (top of the image = highest)
-        if len(r0)>=3: mouth_y=float(yv[r0].mean())
-    mpart=N[(L==1)&(np.abs(N[:,0])<0.15)]
-    mouth_c=float(np.median(mpart[:,1])) if len(mpart) else np.nan
-    print('   slit',mouth_y,'mouth part centre',round(mouth_c,3))
-    if mouth_y is None or abs(mouth_y-mouth_c)>0.08: mouth_y=mouth_c
+    if (Nn[:,2]>0).mean()<0.5: Nn=-Nn
+    gls=[]
+    for yaw in (0.0,0.5,-0.5):
+        gm=np.asarray(rend2.render([(N,Nn,np.zeros((len(N),2))+.5,Ff,np.ones((2,2,3))*0.85)],yaw,S,c,sc)[0]).astype(float)
+        if gm.max()>1.5: gm/=255
+        g2=gm.mean(2)
+        # the darkest of each row's middle part (a crease shows as a dark line across)
+        gls.append(np.median(g2[:,S//2-int(0.25*sc):S//2+int(0.25*sc)],1))
+    gl=np.min(gls,0)
+    near=sel&(np.abs(yv-mouth_y)<0.07)
+    base=np.median(gl[near])
+    kg=np.where(near)[0][np.argmin(gl[near])]
+    print('   texture line',round(mouth_y,3),'geometry crease',round(float(yv[kg]),3),'contrast',round(float(base-gl[kg]),3))
+    if base-gl[kg]>0.02: mouth_y=float(yv[kg])
     wt=np.abs(N[(N[:,1]>0.5)&(N[:,1]<0.7),0]).max()
     ear=(np.abs(N[:,0])>0.97*wt)&(N[:,1]>-0.65)&(N[:,1]<0.4)
     widths=[]
