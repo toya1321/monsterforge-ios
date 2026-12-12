@@ -19,14 +19,99 @@ from PIL import Image
 from . import glb, texproj
 from . import face as F_
 
-_H = None
+_H = {}
+HEADS = os.path.join(os.path.dirname(__file__), "assets", "heads")
 
 
-def _template():
-    global _H
-    if _H is None:
-        _H = dict(np.load(os.path.join(os.path.dirname(__file__), "assets", "head_mesh.npz")))
-    return _H
+def _template(name):
+    if name not in _H:
+        d = dict(np.load(os.path.join(HEADS, name + ".npz")))
+        V = d["V"]
+        # where the neck ends and the shoulders begin: below the chin the width is smallest, then it widens
+        ys = np.arange(-1.05, -2.3, -0.05)
+        w = []
+        for y in ys:
+            b = np.abs(V[:, 1] - y) < 0.04
+            w.append(np.ptp(V[b, 0]) if b.sum() > 3 else np.nan)
+        w = np.array(w)
+        band = (ys < -1.05) & (ys > -1.6) & np.isfinite(w)
+        wn = np.nanmedian(w[band]) if band.any() else 0.8
+        lo = -1.45
+        for y, ww in zip(ys, w):
+            if y < -1.2 and np.isfinite(ww) and ww > 1.4 * wn:
+                lo = float(y) + 0.05; break
+        d["neck_lo"] = lo
+        _H[name] = d
+    return _H[name]
+
+
+def template_names():
+    return sorted(f[:-4] for f in os.listdir(HEADS) if f.endswith(".npz"))
+
+
+def drawn_measures(pts):
+    """the drawn face's proportions, in eye-to-chin spans: nose and mouth heights, half the eye distance and the
+    face's width (skin from outline to outline) at a few heights"""
+    pose, path = pts.get("_pose"), pts.get("_path")
+    if pose is None or path is None:
+        return None
+    rgb, _ = texproj.picture(path, 2048)
+    k = rgb.shape[1] / pose["shape"][1]
+    kp = F_.refined_kp(pose, path) * k
+    eR, eL = kp[36:42].mean(0), kp[42:48].mean(0)
+    em = 0.5 * (eL + eR); sp = kp[8, 1] - em[1]
+    if sp <= 5:
+        return None
+    mo = 0.5 * (kp[[62, 66]].mean(0) + kp[[48, 54]].mean(0))
+    out = {"nose": (kp[30, 1] - em[1]) / sp, "mouth": (mo[1] - em[1]) / sp, "eye_half": abs(eL[0] - eR[0]) / 2 / sp}
+    lab = texproj._srgb2lab(rgb.reshape(-1, 3)).reshape(rgb.shape)
+    sy, sx_ = int(em[1] + 0.35 * sp), int(em[0])
+    skin = np.median(lab[max(sy - 6, 0):sy + 7, max(sx_ - 6, 0):sx_ + 7].reshape(-1, 3), 0)
+    widths = {}
+    for f in (0.4, 0.55, 0.7, 0.85):
+        y = int(round(em[1] + f * sp))
+        if not (0 <= y < rgb.shape[0]):
+            continue
+        row = (np.linalg.norm(lab[y, :, 1:] - skin[1:], axis=1) < 22) & (np.abs(lab[y, :, 0] - skin[0]) < 40)
+        x0 = int(round(kp[30, 0] if f < 0.6 else mo[0]))
+        if not (0 <= x0 < rgb.shape[1]) or not row[x0]:
+            continue
+        l = x0; g = 0
+        while l > 0 and g < 6:
+            l -= 1; g = g + 1 if not row[l] else 0
+        r = x0; g = 0
+        while r < rgb.shape[1] - 1 and g < 6:
+            r += 1; g = g + 1 if not row[r] else 0
+        widths[f] = max(r - l - 12, 1) / sp
+    out["widths"] = widths
+    return out
+
+
+def choose_template(pts, log):
+    """the sample head whose proportions are closest to the drawn face's"""
+    names = template_names()
+    m = None
+    try:
+        m = drawn_measures(pts)
+    except Exception as ex:
+        _dbg(log, f"drawn measures failed: {ex}")
+    if not m:
+        return ("VRM1_Constraint_Twist_Sample" if "VRM1_Constraint_Twist_Sample" in names else names[0]), None
+    fs = (0.4, 0.55, 0.7, 0.85)
+    best = None
+    for n in names:
+        T = _template(n)
+        e = 6.0 * ((float(T["nose_y"]) + m["nose"]) ** 2 + (float(T["mouth_y"]) + m["mouth"]) ** 2)
+        wt = np.asarray(T["widths"], float)
+        pairs = [(m["widths"][f], wt[i]) for i, f in enumerate(fs) if f in m["widths"] and np.isfinite(wt[i])]
+        if len(pairs) >= 2:
+            lr = np.log([a / b for a, b in pairs])
+            e += float(((lr - lr.mean()) ** 2).sum())          # the outline's shape (round or pointed), not its size
+        if best is None or e < best[0]:
+            best = (e, n)
+    _dbg(log, f"drawn face nose {m['nose']:.2f} mouth {m['mouth']:.2f} widths " +
+         " ".join(f"{f}:{w:.2f}" for f, w in m["widths"].items()) + f" -> template {best[1]} ({best[0]:.3f})")
+    return best[1], m
 
 
 def _dbg(log, t):
@@ -35,14 +120,20 @@ def _dbg(log, t):
 
 
 def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
-    T = _template()
+    tname, meas = choose_template(pts, log)
+    if os.environ.get("MF_HEAD") in template_names():
+        tname = os.environ["MF_HEAD"]
+    T = _template(tname)
     V0 = T["V"].astype(float).copy(); F0 = T["F"].astype(int); te = T["eyes"].astype(float)
     ear = T["ear"].astype(bool)
+    NOSE_Y, MOUTH_Y, NLO = float(T["nose_y"]), float(T["mouth_y"]), float(T["neck_lo"])
     # (the template goes on into the shoulders: only the neck is wanted, it ends inside the generated neck)
-    F0 = F0[(V0[F0][:, :, 1] > -1.7).all(1)]
+    F0 = F0[(V0[F0][:, :, 1] > NLO - 0.25).all(1)]
     # the template's human ears are flattened onto the skull: the character's own ears (elf ears...) are kept
-    sg = np.sign(V0[ear, 0])
-    V0[ear, 0] = sg * (1.06 + (np.abs(V0[ear, 0]) - 1.06) * 0.15)
+    if ear.any():
+        e0 = float(np.abs(V0[ear, 0]).min())
+        sg = np.sign(V0[ear, 0])
+        V0[ear, 0] = sg * (e0 + (np.abs(V0[ear, 0]) - e0) * 0.15)
     eL, eR, ch = pts["eye_L"], pts["eye_R"], pts["chin"]
     ey = 0.5 * (eL[1] + eR[1])
     span = ey - ch[1]
@@ -54,11 +145,18 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
         cx = head_c[0]
     half = abs(eL[0] - eR[0]) * 0.5
     sx = float(np.clip(half / (abs(te[0, 0]) * span), 0.7, 1.2))
+    # the face's width from the drawn outline (the eyes are then moved onto the drawn ones by the bend below)
+    if meas and meas.get("widths"):
+        fs = (0.4, 0.55, 0.7, 0.85); wt = np.asarray(T["widths"], float)
+        rs = [meas["widths"][f] / wt[i] for i, f in enumerate(fs) if f in meas["widths"] and np.isfinite(wt[i]) and wt[i] > 0]
+        if rs:
+            sx = float(np.clip(np.median(rs), 0.7, 1.25))
+    _dbg(log, f"head template {tname} x-scale {sx:.2f}")
 
     def _front(y):
         b = (np.abs(V0[:, 0]) < 0.05) & (np.abs(V0[:, 1] - y) < 0.03) & (V0[:, 2] > -0.6)
         return np.array([0.0, y, float(V0[b, 2].max()) if b.any() else 0.0])
-    lm3 = {"nose": _front(F_.NOSE[1]), "mouth": _front(F_.MOUTH[1]), "chin": _front(-1.0)}
+    lm3 = {"nose": _front(NOSE_Y), "mouth": _front(MOUTH_Y), "chin": _front(-1.0)}
     # turn the template like the drawn face (judged by the nose tip), at most 12 deg
     ez_ = float(te[:, 2].mean())
     th = 0.0
@@ -75,7 +173,7 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
         Q[:, 2] = ez_ - x * np.sin(th) + z * np.cos(th)
         return Q
     # (only the face turns: the skull and the neck stay with the body - blend by how far forward a point is)
-    wf = np.clip((V0[:, 2] + 1.1) / 0.7, 0, 1) * np.clip((V0[:, 1] + 1.6) / 0.4, 0, 1)
+    wf = np.clip((V0[:, 2] + 1.1) / 0.7, 0, 1) * np.clip((V0[:, 1] - NLO) / 0.4, 0, 1)
     if abs(th) > 1e-3:
         Vr = _rot(V0)
         V0 = V0 + (Vr - V0) * wf[:, None]
@@ -131,11 +229,11 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
     target = np.where(ok, 0.96 * np.nan_to_num(r_old), Rw)
     Rn = Rw + (target - Rw) * wsk
     # (and never out of the generated surface anywhere behind the face: a skull bulging through the hair)
-    cap = np.isfinite(r_old) & (V0[:, 2] < -0.5) & (Rn > 0.97 * np.nan_to_num(r_old, nan=1e9))
+    cap = np.isfinite(r_old) & (V0[:, 2] < -0.5) & (V0[:, 1] > -0.2) & (Rn > 0.97 * np.nan_to_num(r_old, nan=1e9))   # (the skull only, not the jaw)
     Rn[cap] = 0.97 * r_old[cap]
     W = hc + Uw * Rn[:, None]
     # ---- the neck: fitted to the generated neck where it goes on into the body
-    neck = (V0[:, 1] < -1.25) & (V0[:, 1] > -1.42)
+    neck = (V0[:, 1] < NLO + 0.2) & (V0[:, 1] > NLO + 0.03)
     y_bot = W[neck, 1].min() if neck.any() else W[np.unique(F0), 1].min()
     if neck.any():
         nc = W[neck][:, [0, 2]].mean(0)
@@ -149,7 +247,7 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
             tn = W[neck][np.abs(W[neck, 1] - (y_bot + 0.15 * span)) < 0.1 * span]
             if len(tn) > 5:
                 r_t = float(np.median(np.linalg.norm(tn[:, [0, 2]] - nc, axis=1)))
-                k = np.clip((-V0[:, 1] - 1.1) / 0.25, 0, 1)
+                k = np.clip((NLO + 0.35 - V0[:, 1]) / 0.25, 0, 1)
                 # (the generated "neck" there may include a choker or the hair: only a moderate change)
                 s_ = float(np.clip(0.97 * r_neck / max(r_t, 1e-6), 0.85, 1.25))
                 rel = W[:, [0, 2]] - nc
@@ -162,7 +260,7 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
         nc2 = W[neck][:, [0, 2]].mean(0)
         rn = np.linalg.norm(W[neck][:, [0, 2]] - nc2, axis=1)
         dirs = W[neck][:, [0, 2]] - nc2
-        low = V0[:, 1] < -1.42
+        low = V0[:, 1] < NLO + 0.03
         if low.any():
             rel = W[low][:, [0, 2]] - nc2
             rl = np.linalg.norm(rel, axis=1, keepdims=True) + 1e-12
@@ -209,6 +307,11 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
         sticks_out |= (np.abs(c[cand, 0] - cx) > 0.95 * span * sx) & (c[cand, 1] < ey + 0.8 * span) & (c[cand, 1] > ey - 0.75 * span) & (wf[nn] < 0.9)
         front = (wf[nn] > 0.5) & (c[cand, 1] > ey - 1.05 * span)
         kill = (skinish & ~sticks_out) | (front & ~hairish & (sd > -0.15 * span) & (sd < 0.12 * span))
+        # (in front of the lower face - the old chin and jaw where the new face is smaller - nothing but hair stays:
+        #  left there they float as loose bits beside the new chin)
+        lowf = (c[cand, 1] < ey - 0.3 * span) & (c[cand, 1] > ey - 1.0 * span) & (np.abs(c[cand, 0] - cx) < 0.75 * span * sx) & \
+               (c[cand, 2] > hc[2])
+        kill |= lowf & ~hairish & (sd > -0.1 * span)
         # (inside the new head nothing can be seen; it goes too unless it is hair, which may come through it)
         kill |= (sd < -0.02 * span) & ~hairish & (c[cand, 1] > ey - 1.05 * span)   # (not round the neck: a choker stays)
         if kill.any():
