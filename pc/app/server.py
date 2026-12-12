@@ -220,7 +220,7 @@ def with_face(pid, mesh, m, s, markers):
         except Exception:
             nuv = None; fuv = None
         new_face = False
-        if s.get("newface", True):
+        if s.get("newface", False):   # (the template faces looked worse than the drawn face shaped on the generated head)
             try:
                 from . import face as face_mod
                 fpts = face_mod.face_points(fp.get("front") if fuv is not None or nuv is not None else fp.get("front"), P["front"], mesh)
