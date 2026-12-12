@@ -357,7 +357,7 @@ def symmetrize_face(model, head_c, head_r, mid_x, eye_y, log=print):
         return 0
     P = np.concatenate([p.pos for p in prims]).astype(float)
     hw = 0.8 * head_r
-    y0, y1 = eye_y - 1.05 * head_r, eye_y + 0.25 * head_r
+    y0, y1 = eye_y - 1.05 * head_r, eye_y + 0.1 * head_r
     reg = (np.abs(P[:, 0] - mid_x) < hw) & (P[:, 1] > y0) & (P[:, 1] < y1) & (P[:, 2] > head_c[2])
     if reg.sum() < 200:
         return 0
@@ -376,17 +376,29 @@ def symmetrize_face(model, head_c, head_r, mid_x, eye_y, log=print):
     Zf = nd.median_filter(Zf, 3)
     Zm = Zf[:, ::-1]                                    # the other side, mirrored about the face's middle
     okm = ok[:, ::-1]
-    dz = np.where(ok & okm, np.clip(Zm - Zf, 0, 0.35 * head_r), 0)
+    # (a cheek bulging out further than the other side's - a lump beside the eye - goes back to the other side's
+    #  shape; a sunken one comes forward to it. Both sides meet in the middle.)
+    dz = np.where(ok & okm, np.clip(0.5 * (Zm - Zf), -0.3 * head_r, 0.3 * head_r), 0)
     # (not at the face's own middle - the nose - and fading out to the rim of the region)
     xx = np.abs(gx - mid_x)[None, :] / hw; yy = (gy[:, None] - y0) / (y1 - y0)
     w = np.clip((xx - 0.08) / 0.15, 0, 1) * np.clip((1 - xx) / 0.15, 0, 1) * np.clip(yy / 0.15, 0, 1) * np.clip((1 - yy) / 0.15, 0, 1)
     dz = nd.gaussian_filter(dz * w, 2.0)
-    if dz.max() < 0.01 * head_r:
+    if np.abs(dz).max() < 0.01 * head_r:
         return 0
+    from scipy.spatial import cKDTree
+    from . import texproj
+    Ps_, _, Cs_ = texproj.sample_colours(model, 250000)
+    Ls_ = texproj._srgb2lab(np.clip(Cs_, 0, 1)); tr_ = cKDTree(Ps_)
+    topm = (np.linalg.norm((Ps_ - head_c)[:, [0, 2]], axis=1) < 0.6 * head_r) & (Ps_[:, 1] > head_c[1] + 0.6 * head_r)
+    hl_ = np.median(Ls_[topm], 0) if topm.sum() > 30 else None
     moved = 0
     for p in prims:
         Q = p.pos.astype(float)
         r_ = (np.abs(Q[:, 0] - mid_x) < hw) & (Q[:, 1] > y0) & (Q[:, 1] < y1) & (Q[:, 2] > head_c[2])
+        if hl_ is not None and r_.any():
+            # (skin only: the hair hanging beside the face keeps its place)
+            _, nn_ = tr_.query(Q[r_])
+            r_[np.where(r_)[0][np.linalg.norm(Ls_[nn_][:, 1:] - hl_[1:], axis=1) < 20]] = False
         if not r_.any():
             continue
         jx = np.clip(np.round((Q[r_, 0] - gx[0]) / (gx[1] - gx[0])).astype(int), 0, n - 1)
@@ -397,7 +409,7 @@ def symmetrize_face(model, head_c, head_r, mid_x, eye_y, log=print):
         d = d * front
         ii = np.where(r_)[0]
         Q[ii, 2] += d
-        moved += int((d > 1e-4).sum())
+        moved += int((np.abs(d) > 1e-4).sum())
         p.pos = Q.astype(np.float32)
         if p.nrm is not None and moved:
             F = p.idx.reshape(-1, 3)
@@ -407,10 +419,10 @@ def symmetrize_face(model, head_c, head_r, mid_x, eye_y, log=print):
                 np.add.at(N, F[:, k], fn)
             N /= np.linalg.norm(N, axis=1, keepdims=True) + 1e-12
             sg = np.sign(np.einsum("ij,ij->i", N, p.nrm)); sg[sg == 0] = 1
-            ch = np.zeros(len(Q), bool); ch[ii[d > 1e-4]] = True
+            ch = np.zeros(len(Q), bool); ch[ii[np.abs(d) > 1e-4]] = True
             p.nrm[ch] = (N * sg[:, None])[ch].astype(np.float32)
     if moved:
-        log(f"顔の左右で凹んでいた側の頬を、反対側に合わせて左右対称にしました(最大 {dz.max() / head_r * 100:.0f}% 、{moved} 点)")
+        log(f"頬の左右の盛り上がりとへこみをそろえました(最大 {np.abs(dz).max() / head_r * 100:.0f}% 、{moved} 点)")
     return moved
 
 

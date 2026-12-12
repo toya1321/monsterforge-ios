@@ -1827,7 +1827,7 @@ def decal_side_fix(model, centre, radius, log=print):
         # (faces turned well to the side - the jaw's flank - keep their colour but lose the drawn black outline,
         #  which seen from the side is a dark streak; from the front they are only the silhouette's edge)
         flank = low & ~bad & (np.abs(fn[:, 0]) > 0.75)
-        if not (bad.any() or flank.any()):
+        if not (bad.any() or flank.any() or ((c[:, 1] < centre[1] - 0.55 * radius) & ((fn[:, 2] < 0.6) | (fn[:, 1] < -0.35))).any()):
             continue
         t = _texels(p, tw, th)
         if t is None:
@@ -1836,6 +1836,12 @@ def decal_side_fix(model, centre, radius, log=print):
         X = np.einsum("nk,nkj->nj", bary, p.pos[F[tri]])
         lab = _srgb2lab(T[ty, tx])
         isbad = bad[tri] | (flank[tri] & (lab[:, 0] < 45))
+        # (on the jaw below the mouth, turned away from the front: dark marks are the drawing's jaw shadow)
+        jaw = (c[:, 1] < centre[1] - 0.55 * radius) & ((fn[:, 2] < 0.6) | (fn[:, 1] < -0.35))   # (sides, and the chin's underside)
+        lowf = low[tri] & (fn[tri, 2] > 0.6)
+        if lowf.sum() > 20:
+            refL = np.median(lab[lowf, 0])
+            isbad |= jaw[tri] & (lab[:, 0] < refL - 25)
         good = ~isbad & low[tri] & (fn[tri, 2] > 0.6)
         skinish = good & (lab[:, 0] > 55)
         if skinish.sum() < 20:
