@@ -298,8 +298,13 @@ def with_face(pid, mesh, m, s, markers):
                 if "eye_L" in fm_ and "eye_R" in fm_:
                     eL_, eR_ = np.asarray(fm_["eye_L"], float), np.asarray(fm_["eye_R"], float)
                     # (the face's middle: the nose tip; the eye marks can be off to one side)
-                    mid_ = float(tip[0]) if tip is not None and abs(tip[0] - head_c[0]) < 0.3 * head_r else float(head_c[0])
-                    process.symmetrize_face(mesh, head_c, head_r, mid_, float(0.5 * (eL_[1] + eR_[1])),
+                    # (the face's middle: the head's own middle - the nose tip of the generated face can sit off to
+                    #  one side, and mirroring about it compares the wrong places)
+                    mid_ = float(head_c[0])
+                    if s.get("evenside", True):
+                        process.even_face_sides(mesh, head_c, head_r, mid_, float(0.5 * (eL_[1] + eR_[1])), log=lambda t: status(pid, log=t))
+                    if s.get("cheeksym", False):
+                      process.symmetrize_face(mesh, head_c, head_r, mid_, float(0.5 * (eL_[1] + eR_[1])),
                                             log=lambda t: status(pid, log=t))
             except Exception as ex:
                 status(pid, log=f"(顔の左右対称化はスキップ: {ex})")
