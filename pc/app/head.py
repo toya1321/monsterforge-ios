@@ -54,10 +54,128 @@ def _loop(V, F, flags):
     return NV, NF, nfl
 
 
+def _weld(V, F, flags):
+    """one point per position (the sample's parts and UV seams are split into separate copies)"""
+    key = np.round(V / 1e-4).astype(np.int64)
+    _, first, inv = np.unique(key, axis=0, return_index=True, return_inverse=True)
+    inv = inv.ravel()
+    F2 = inv[F]
+    F2 = F2[(F2[:, 0] != F2[:, 1]) & (F2[:, 1] != F2[:, 2]) & (F2[:, 0] != F2[:, 2])]
+    return V[first], F2, {k: v[first] for k, v in flags.items()}
+
+
+def _fill_eyes(V, F, flags, eye_box):
+    """The sample's eyes are a separate eyeball behind an opening in the skin with lid edges. A drawn eye is bigger
+    and shaped differently: painted over that, the lid edge cuts through the iris as a fold. Here the eyeballs are
+    taken out and each opening is closed with a smooth patch, so the drawn eye lies on one smooth surface (it is
+    then set back into the face following the drawn eye's own outline)."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    V = V.astype(float); F = F.astype(int)
+    boxes = []
+    for row in eye_box:
+        ox, ix, ty, by, cxe, cye = row
+        boxes.append((min(ox, ix) - 0.12, max(ox, ix) + 0.12, by - 0.12, ty + 0.12))
+
+    def in_box(P):
+        m = np.zeros(len(P), bool)
+        for x0, x1, y0, y1 in boxes:
+            m |= (P[:, 0] > x0) & (P[:, 0] < x1) & (P[:, 1] > y0) & (P[:, 1] < y1)
+        return m
+    e = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
+    A = coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(len(V), len(V)))
+    nc, lab = connected_components(A, directed=False)
+    used = np.zeros(len(V), bool); used[F.ravel()] = True
+    drop = np.zeros(len(V), bool)
+    for c in range(nc):
+        mem = (lab == c) & used
+        if 0 < mem.sum() < 0.08 * used.sum() and in_box(V[mem]).mean() > 0.9 and (V[mem, 2] > -0.6).all():
+            drop |= mem
+    F = F[~drop[F].any(1)]
+    # openings left in the skin inside the eye boxes
+    e = np.sort(np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]]), 1)
+    ue, cnt = np.unique(e, axis=0, return_counts=True)
+    bnd = ue[cnt == 1]
+    bnd = bnd[in_box(0.5 * (V[bnd[:, 0]] + V[bnd[:, 1]]))]
+    nb = {}
+    for a, b in bnd:
+        nb.setdefault(a, []).append(b); nb.setdefault(b, []).append(a)
+    seen = set(); loops = []
+    for st in list(nb):
+        if st in seen or len(nb[st]) != 2:
+            continue
+        loop = [st]; seen.add(st); prev = None; cur = st
+        while True:
+            nxt = [x for x in nb[cur] if x != prev and len(nb.get(x, [])) == 2]
+            if not nxt:
+                break
+            n_ = nxt[0]
+            if n_ == st:
+                break
+            if n_ in seen:
+                loop = None; break
+            loop.append(n_); seen.add(n_); prev, cur = cur, n_
+        if loop and len(loop) >= 5:
+            loops.append(loop)
+    newV = [V]; newF = [F]; nfl = {k: [v] for k, v in flags.items()}; off = len(V)
+    filled = 0
+    for loop in loops:
+        L = np.array(loop); P = V[L]
+        cen = P.mean(0)
+        if not in_box(cen[None])[0]:
+            continue
+        # orientation: the new faces must face the same way as the skin around (judged by +z, the front)
+        rings = [L]
+        for t in (0.7, 0.42, 0.18):
+            R = cen + (P - cen) * t
+            newV.append(R); rings.append(np.arange(off, off + len(L))); off += len(L)
+            for k_, v in flags.items():
+                nfl[k_].append(np.zeros(len(L), v.dtype))
+        newV.append(cen[None]); ci = off; off += 1
+        for k_, v in flags.items():
+            nfl[k_].append(np.zeros(1, v.dtype))
+        fs = []
+        n = len(L)
+        for r0, r1 in zip(rings[:-1], rings[1:]):
+            for i in range(n):
+                j = (i + 1) % n
+                fs += [[r0[i], r0[j], r1[i]], [r1[i], r0[j], r1[j]]]
+        r = rings[-1]
+        for i in range(n):
+            fs.append([r[i], r[(i + 1) % n], ci])
+        fs = np.array(fs)
+        allV = np.concatenate(newV)
+        fn = np.cross(allV[fs[:, 1]] - allV[fs[:, 0]], allV[fs[:, 2]] - allV[fs[:, 0]])
+        if fn[:, 2].sum() < 0:
+            fs = fs[:, ::-1]
+        newF.append(fs); filled += 1
+    V2 = np.concatenate(newV); F2 = np.concatenate(newF)
+    # relax the whole eye area (the lid rims and the patch) into one smooth surface; the box's border stays
+    import scipy.sparse as sp
+    e = np.concatenate([F2[:, [0, 1]], F2[:, [1, 2]], F2[:, [2, 0]]])
+    A = sp.coo_matrix((np.ones(len(e) * 2), (np.r_[e[:, 0], e[:, 1]], np.r_[e[:, 1], e[:, 0]])), shape=(len(V2), len(V2))).tocsr()
+    A.data[:] = 1.0
+    deg = np.asarray(A.sum(1)).ravel()
+    w = np.zeros(len(V2))
+    for x0, x1, y0, y1 in boxes:
+        cxb, cyb = 0.5 * (x0 + x1), 0.5 * (y0 + y1); hx, hy = 0.5 * (x1 - x0), 0.5 * (y1 - y0)
+        r = np.maximum(np.abs(V2[:, 0] - cxb) / hx, np.abs(V2[:, 1] - cyb) / hy)
+        w = np.maximum(w, np.clip((1.15 - r) / 0.35, 0, 1))
+    w[V2[:, 2] < -0.6] = 0
+    for _ in range(60):
+        avg = (A @ V2) / np.maximum(deg, 1)[:, None]
+        V2 = V2 + (avg - V2) * (0.6 * w)[:, None]
+    return V2, F2, {k: np.concatenate(v) for k, v in nfl.items()}
+
+
 def _template(name):
     if name not in _H:
         d = dict(np.load(os.path.join(HEADS, name + ".npz")))
-        Vs, Fs, fl = _loop(d["V"], d["F"], {"ear": d["ear"].astype(bool)})
+        Vw, Fw, flw = _weld(d["V"].astype(float), d["F"].astype(int), {"ear": d["ear"].astype(bool)})
+        if "eye_box" in d and np.isfinite(d["eye_box"]).all():
+            Vw, Fw, flw = _fill_eyes(Vw, Fw, flw, np.asarray(d["eye_box"], float))
+        Vs, Fs, fl = _loop(Vw, Fw, flw)
+        Vs, Fs, fl = _loop(Vs, Fs, fl)
         d["V"], d["F"], d["ear"] = Vs.astype(np.float32), Fs.astype(np.int32), fl["ear"]
         V = d["V"]
         # where the neck ends and the shoulders begin: below the chin the width is smallest, then it widens
@@ -546,6 +664,19 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
         except Exception as ex:
             import traceback; traceback.print_exc()
             _dbg(log, f"3d eyes failed: {ex}")
+        # smooth shading over the face (game faces are shaded like one soft surface; small dents of the sample,
+        # its nostrils and the bending show up as spots and smudges otherwise)
+        try:
+            from scipy.spatial import cKDTree as _KDs
+            fv = np.unique(Ff); fv = fv[wf[fv] > 0.3]
+            tks = _KDs(W[fv])
+            nbrs = tks.query_ball_point(W[fv], 0.1 * span)
+            Ns = np.array([N[fv[nb]].mean(0) for nb in nbrs])
+            Ns /= np.linalg.norm(Ns, axis=1, keepdims=True) + 1e-12
+            N[fv] = 0.15 * N[fv] + 0.85 * Ns
+            N[fv] /= np.linalg.norm(N[fv], axis=1, keepdims=True) + 1e-12
+        except Exception as ex:
+            _dbg(log, f"normal smoothing failed: {ex}")
         _prim(Ff, _mat("tmpl_face", img), uv)
         rest = F0[~ff]
     else:

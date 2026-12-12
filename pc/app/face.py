@@ -465,7 +465,19 @@ def _feature_alpha(im, skin_srgb, kp68, hair_lab=None):
     line = mo & (lab[..., 0] < sk[0] - 22)
     line = _nd.binary_opening(line, iterations=1) | (line & _nd.binary_erosion(line, iterations=0) if False else line)
     a = np.maximum(a, 0) * 1.0
+    # (only the mouth's own stroke: the biggest dark piece; nostril marks or specks near it go)
+    lb_, n_ = _nd.label(line)
+    if n_ > 1:
+        sz = _nd.sum(line, lb_, range(1, n_ + 1))
+        line = lb_ == (np.argmax(sz) + 1)
     a = np.where(mo, np.clip(_nd.gaussian_filter(line.astype(np.float32), 0.8) * 1.6, 0, 1), a)
+    # small isolated marks (dots under the eyes and so on) read as moles on a 3-D face: they go
+    big = a > 0.35
+    lb_, n_ = _nd.label(big)
+    if n_ > 0:
+        sz = _nd.sum(big, lb_, range(1, n_ + 1))
+        small = np.isin(lb_, np.where(sz < 0.0004 * h * w)[0] + 1)
+        a = np.where(_nd.binary_dilation(small, iterations=2), 0, a)
     if hair_lab is not None:
         # (the drawn fringe over the brows and eyes: on the 3-D model that hair is the modelled hair, painted on
         #  the skin it would show as red strokes on the forehead once the strands are lifted off the eyes)
@@ -474,7 +486,7 @@ def _feature_alpha(im, skin_srgb, kp68, hair_lab=None):
                                 - hl_[1:] / (np.linalg.norm(hl_[1:]) + 1e-6), axis=-1) < 0.35
         chroma = np.linalg.norm(lab[..., 1:], axis=-1)
         # hair and its darker outlines (same hue, coloured); black lashes and the white of the eyes stay
-        hr = hue_ok & (chroma > 0.45 * np.linalg.norm(hl_[1:]))
+        hr = hue_ok & (chroma > 0.25 * np.linalg.norm(hl_[1:]))
         hr = _nd.binary_opening(hr, iterations=1)
         # (not on the eyes themselves, and not down at the mouth: the red lips stay)
         eyes_ = np.zeros_like(hr)
