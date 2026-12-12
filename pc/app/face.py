@@ -21,7 +21,7 @@ def _template():
 
 
 NOSE = (0.0, -0.428)      # the template's nose tip (x, y), in eye-to-chin spans from the eyes' middle
-MOUTH = (0.0, -0.66)      # the template's closed lips (measured on a front render of the template: 0.66 of the way from the eyes to the chin)
+MOUTH = (0.0, -0.70)      # the template's closed lips: the dark slit between them on a front render of the template itself (-0.686..-0.716)
 
 
 def refined_kp(pose, path):
