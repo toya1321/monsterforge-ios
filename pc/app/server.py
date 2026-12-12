@@ -145,7 +145,7 @@ def clean_skin_cached(pid, mesh, s, ht, nk):
         return
     hair = np.median(Cc[sel], 0); skin = np.asarray(s.get("skin") or [1.0, 0.85, 0.75])
     idxs = [i for i, b in enumerate(mesh.image_bytes) if b is not None]
-    h = hashlib.sha1(b"v8" + b"".join(mesh.image_bytes[i] for i in idxs) + np.round(np.r_[hair, skin], 2).tobytes()).hexdigest()[:16]
+    h = hashlib.sha1(b"v9" + b"".join(mesh.image_bytes[i] for i in idxs) + np.round(np.r_[hair, skin], 2).tobytes()).hexdigest()[:16]
     paths = {i: os.path.join(pdir(pid), f"clean_{h}_{i}.png") for i in idxs}
     lump_path = os.path.join(pdir(pid), f"clean_{h}.json")
     if all(os.path.exists(p) for p in paths.values()):
@@ -170,6 +170,12 @@ def clean_skin_cached(pid, mesh, s, ht, nk):
         texproj.ear_fix(mesh, ev, nk + (ht - nk) * 0.5, 0.68 * hr, skin, hair, log=lambda t: status(pid, log=t))
     except Exception as ex:
         status(pid, log=f"(耳の色直しはスキップ: {ex})")
+    try:
+        hc_ = nk + (ht - nk) * 0.5; rr_ = 0.68 * hr
+        texproj.side_cleanup(mesh, hc_, rr_, skin, hair, log=lambda t: status(pid, log=t),
+                             front_keep=(float(hc_[0]), 0.62 * rr_, float(hc_[2] + 0.3 * rr_)))
+    except Exception as ex:
+        status(pid, log=f"(頭の横の色直しはスキップ: {ex})")
     try:
         texproj.soften_edges(mesh, nk + (ht - nk) * 0.5, 0.68 * hr, log=lambda t: status(pid, log=t))
     except Exception as ex:

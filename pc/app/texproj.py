@@ -1692,3 +1692,79 @@ def soften_edges(model, centre, radius, log=print):
     if done:
         log(f"頭まわりの色の境目のギザギザをなめらかにしました({done} 画素)")
     return done
+
+
+def side_cleanup(model, centre, radius, skin_srgb, hair_srgb, log=print, front_keep=None):
+    """The sides of the head (temples, round the ears, under the jaw): patches of skin colour inside the hair,
+    hair-coloured or dark specks on the skin. Each texel there takes the colour class (hair / skin / dark) most of
+    the surface round it in 3-D has, so small islands go and big regions (the ears, the hair) stay. The front of
+    the face is left as it is (front_keep: (x middle, half width, z) - points ahead of z within that width)."""
+    centre = np.asarray(centre, float)
+    skin = _srgb2lab(np.clip(np.asarray(skin_srgb, float)[None], 0, 1))[0]
+    hair = _srgb2lab(np.clip(np.asarray(hair_srgb, float)[None], 0, 1))[0]
+    from scipy.spatial import cKDTree
+    done = 0
+    for s in {(_image_of(model, p)) for p in model.prims} - {None}:
+        prims = [p for p in model.prims if _image_of(model, p) == s and p.uv is not None
+                 and (model.materials[p.material].get("name") or "") != "mf_face"]
+        if not prims:
+            continue
+        T = np.asarray(Image.open(io.BytesIO(model.image_bytes[s])).convert("RGB")).astype(np.float32) / 255
+        th, tw = T.shape[:2]
+        YS, XS, PS, NS = [], [], [], []
+        for p in prims:
+            t = _texels(p, tw, th)
+            if t is None:
+                continue
+            ty, tx, tri, bary = t
+            F = p.idx.reshape(-1, 3)
+            X = np.einsum("nk,nkj->nj", bary, p.pos[F[tri]])
+            near = np.linalg.norm((X - centre) * [1, 0.8, 1], axis=1) < 1.5 * radius
+            near &= X[:, 1] > centre[1] - 2.0 * radius
+            if front_keep is not None:
+                xm, hw, zf = front_keep
+                near &= ~((np.abs(X[:, 0] - xm) < hw) & (X[:, 2] > zf))
+            YS.append(ty[near]); XS.append(tx[near]); PS.append(X[near])
+        if not YS:
+            continue
+        ty = np.concatenate(YS); tx = np.concatenate(XS); P = np.concatenate(PS)
+        if len(P) < 200:
+            continue
+        key = ty * tw + tx
+        _, first = np.unique(key, return_index=True)
+        ty, tx, P = ty[first], tx[first], P[first]
+        C = T[ty, tx]
+        lab = _srgb2lab(C)
+        dS = np.linalg.norm(lab - skin, axis=1); dH = np.linalg.norm(lab - hair, axis=1)
+        cls = np.where(lab[:, 0] < 28, 2, np.where(dS < dH, 0, 1))
+        tr = cKDTree(P)
+        r = 0.14 * radius
+        sub = np.random.default_rng(0).choice(len(P), min(len(P), 60000), replace=False)
+        trs = cKDTree(P[sub]); nb = [sub[np.asarray(x, int)] for x in trs.query_ball_point(P, r)]
+        cnt = np.zeros((len(P), 3))
+        for i, ii in enumerate(nb):
+            cnt[i] = np.bincount(cls[ii], minlength=3)
+        tot = cnt.sum(1)
+        maj = np.argmax(cnt, 1)
+        own = cnt[np.arange(len(P)), cls]
+        # (dark lines between hair locks are part of the hair look: dark only goes where it is an island in skin)
+        change = (own < 0.3 * tot) & (maj != cls) & (tot >= 6) & ~((cls == 2) & (maj == 1))
+        # (under the jaw, on the neck: dark patches are the generator's shadow smudges, not drawn lines; they
+        #  become skin where the skin round them outweighs the hair)
+        neck = (P[:, 1] < centre[1] - 0.6 * radius) & (np.abs(P[:, 0] - centre[0]) < 0.75 * radius)
+        dk = neck & (cls == 2) & (cnt[:, 0] > cnt[:, 1]) & (cnt[:, 0] > 0)
+        maj = np.where(dk, 0, maj); change |= dk
+        if not change.any():
+            continue
+        newc = np.zeros((len(P), 3), np.float32)
+        idx = np.where(change)[0]
+        for i in idx:
+            ii = np.asarray(nb[i]); ii = ii[cls[ii] == maj[i]]
+            newc[i] = np.median(C[ii], 0)
+        T2 = T.copy(); T2[ty[idx], tx[idx]] = newc[idx]
+        b = io.BytesIO(); Image.fromarray((np.clip(T2, 0, 1) * 255 + 0.5).astype(np.uint8)).save(b, "PNG")
+        model.image_bytes[s] = b.getvalue(); model.images[s]["mimeType"] = "image/png"
+        done += len(idx)
+    if done:
+        log(f"頭の横(こめかみ・耳まわり・あご下)の色のまだらを整えました({done} 画素)")
+    return done
