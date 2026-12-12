@@ -342,3 +342,142 @@ def face_shape(m, marks, head_r, nose_x=None, log=print):
         log(f"DBG face eyeL={np.round(eL,3)} eyeR={np.round(eR,3)} chin={chin_y:.3f} span={span:.3f} edx={edx:.3f}")
     log(f"顔の立体をアニメ調3Dモデル5体の平均の形に合わせました(最大 {np.abs(dz).max() * 100:.1f}cm)")
     return True
+
+
+def symmetrize_face(model, head_c, head_r, mid_x, eye_y, log=print):
+    """The generated face is often caved in on one side (a flat, sunken cheek), so the face looks right turned one
+    way and broken turned the other. Faces are (nearly) symmetric: where one side of the face lies behind the
+    mirror image of the other side, it is brought forward to it (never pushed back). Seen from the front nothing
+    moves; only the depth changes."""
+    from scipy import ndimage as nd
+    head_c = np.asarray(head_c, float)
+    prims = [p for p in model.prims if p.material is None or not
+             (model.materials[p.material].get("name") or "").startswith(("orb", "tmpl_", "legs_"))]
+    if not prims:
+        return 0
+    P = np.concatenate([p.pos for p in prims]).astype(float)
+    hw = 0.8 * head_r
+    y0, y1 = eye_y - 1.05 * head_r, eye_y + 0.25 * head_r
+    reg = (np.abs(P[:, 0] - mid_x) < hw) & (P[:, 1] > y0) & (P[:, 1] < y1) & (P[:, 2] > head_c[2])
+    if reg.sum() < 200:
+        return 0
+    n = 64
+    gx = np.linspace(mid_x - hw, mid_x + hw, n); gy = np.linspace(y0, y1, n)
+    ix = np.clip(np.round((P[reg, 0] - gx[0]) / (gx[1] - gx[0])).astype(int), 0, n - 1)
+    iy = np.clip(np.round((P[reg, 1] - gy[0]) / (gy[1] - gy[0])).astype(int), 0, n - 1)
+    Z = np.full((n, n), -np.inf)
+    np.maximum.at(Z, (iy, ix), P[reg, 2])
+    ok = np.isfinite(Z)
+    if ok.sum() < 100:
+        return 0
+    # fill small holes, smooth a little
+    idx = nd.distance_transform_edt(~ok, return_distances=False, return_indices=True)
+    Zf = Z[tuple(idx)]
+    Zf = nd.median_filter(Zf, 3)
+    Zm = Zf[:, ::-1]                                    # the other side, mirrored about the face's middle
+    okm = ok[:, ::-1]
+    dz = np.where(ok & okm, np.clip(Zm - Zf, 0, 0.35 * head_r), 0)
+    # (not at the face's own middle - the nose - and fading out to the rim of the region)
+    xx = np.abs(gx - mid_x)[None, :] / hw; yy = (gy[:, None] - y0) / (y1 - y0)
+    w = np.clip((xx - 0.08) / 0.15, 0, 1) * np.clip((1 - xx) / 0.15, 0, 1) * np.clip(yy / 0.15, 0, 1) * np.clip((1 - yy) / 0.15, 0, 1)
+    dz = nd.gaussian_filter(dz * w, 2.0)
+    if dz.max() < 0.01 * head_r:
+        return 0
+    moved = 0
+    for p in prims:
+        Q = p.pos.astype(float)
+        r_ = (np.abs(Q[:, 0] - mid_x) < hw) & (Q[:, 1] > y0) & (Q[:, 1] < y1) & (Q[:, 2] > head_c[2])
+        if not r_.any():
+            continue
+        jx = np.clip(np.round((Q[r_, 0] - gx[0]) / (gx[1] - gx[0])).astype(int), 0, n - 1)
+        jy = np.clip(np.round((Q[r_, 1] - gy[0]) / (gy[1] - gy[0])).astype(int), 0, n - 1)
+        zf = Zf[jy, jx]; d = dz[jy, jx]
+        # the front layer only (what is behind it - the inside of the head - stays)
+        front = Q[r_, 2] > zf - 0.25 * head_r
+        d = d * front
+        ii = np.where(r_)[0]
+        Q[ii, 2] += d
+        moved += int((d > 1e-4).sum())
+        p.pos = Q.astype(np.float32)
+        if p.nrm is not None and moved:
+            F = p.idx.reshape(-1, 3)
+            fn = np.cross(Q[F[:, 1]] - Q[F[:, 0]], Q[F[:, 2]] - Q[F[:, 0]])
+            N = np.zeros_like(Q)
+            for k in range(3):
+                np.add.at(N, F[:, k], fn)
+            N /= np.linalg.norm(N, axis=1, keepdims=True) + 1e-12
+            sg = np.sign(np.einsum("ij,ij->i", N, p.nrm)); sg[sg == 0] = 1
+            ch = np.zeros(len(Q), bool); ch[ii[d > 1e-4]] = True
+            p.nrm[ch] = (N * sg[:, None])[ch].astype(np.float32)
+    if moved:
+        log(f"顔の左右で凹んでいた側の頬を、反対側に合わせて左右対称にしました(最大 {dz.max() / head_r * 100:.0f}% 、{moved} 点)")
+    return moved
+
+
+def symmetrize_side_locks(model, head_c, head_r, mid_x, eye_y, log=print):
+    """The hair hanging at the sides of the face: if on one side it comes further forward than on the other (over
+    the eye's side and the cheek), that side's locks are moved back to where the other side's are. Only depth
+    changes, so the front view stays as it is."""
+    from scipy.spatial import cKDTree
+    from scipy import ndimage as nd
+    from . import texproj
+    head_c = np.asarray(head_c, float)
+    Ps, _, Cs = texproj.sample_colours(model, 300000)
+    L = texproj._srgb2lab(np.clip(Cs, 0, 1))
+    top = (np.linalg.norm((Ps - head_c)[:, [0, 2]], axis=1) < 0.6 * head_r) & (Ps[:, 1] > head_c[1] + 0.6 * head_r)
+    if top.sum() < 30:
+        return 0
+    hl = np.median(L[top], 0)
+    tree = cKDTree(Ps)
+    prims = [p for p in model.prims if p.material is None or not
+             (model.materials[p.material].get("name") or "").startswith(("orb", "tmpl_", "legs_", "mf_face"))]
+    hw = 0.8 * head_r
+    y0, y1 = eye_y - 0.9 * head_r, eye_y - 0.05 * head_r     # (below the eyes: the fringe is not a side lock)
+    nb = 24
+    ys = np.linspace(y0, y1, nb)
+    zmax = {1: np.full(nb, np.nan), -1: np.full(nb, np.nan)}
+    allv = []
+    for p in prims:
+        Q = p.pos.astype(float)
+        _, nn = tree.query(Q)
+        hair = np.linalg.norm(L[nn][:, 1:] - hl[1:], axis=1) < 20
+        dx = Q[:, 0] - mid_x
+        band = hair & (Q[:, 1] > y0) & (Q[:, 1] < y1) & (np.abs(dx) > 0.55 * hw) & (np.abs(dx) < 1.3 * hw) & (Q[:, 2] > head_c[2])
+        allv.append((p, band))
+        for sg in (1, -1):
+            b = band & (np.sign(dx) == sg)
+            if b.any():
+                k = np.clip(np.round((Q[b, 1] - y0) / (y1 - y0) * (nb - 1)).astype(int), 0, nb - 1)
+                z = zmax[sg]
+                for kk, zz in zip(k, Q[b, 2]):
+                    if not (zz <= z[kk]):
+                        z[kk] = zz
+    zp, zn = zmax[1], zmax[-1]
+    ok = np.isfinite(zp) & np.isfinite(zn)
+    if ok.sum() < 6:
+        return 0
+    diff = np.where(ok, zp - zn, 0.0)
+    diff = nd.gaussian_filter1d(diff, 1.5)
+    moved = 0
+    for sg in (1, -1):
+        dz = np.clip(sg * diff, 0, 0.5 * head_r)            # how much further forward this side is
+        if dz.max() < 0.05 * head_r:
+            continue
+        for p, band in allv:
+            Q = p.pos.astype(float)
+            dx = Q[:, 0] - mid_x
+            sel = (np.sign(dx) == sg) & (Q[:, 1] > y0 - 0.2 * head_r) & (Q[:, 1] < y1 + 0.2 * head_r) & (np.abs(dx) > 0.3 * hw)
+            _, nn = tree.query(Q[sel])
+            hair = np.linalg.norm(L[nn][:, 1:] - hl[1:], axis=1) < 20
+            ii = np.where(sel)[0][hair]
+            if not len(ii):
+                continue
+            d = np.interp(Q[ii, 1], ys, dz)
+            wx = np.clip((np.abs(dx[ii]) - 0.3 * hw) / (0.2 * hw), 0, 1)
+            wy = np.clip((Q[ii, 1] - (y0 - 0.2 * head_r)) / (0.2 * head_r), 0, 1) * np.clip(((y1 + 0.2 * head_r) - Q[ii, 1]) / (0.2 * head_r), 0, 1)
+            wz = np.clip((Q[ii, 2] - head_c[2]) / (0.3 * head_r), 0, 1)        # front part of the lock only
+            Q[ii, 2] -= d * wx * wy * wz
+            p.pos = Q.astype(np.float32)
+            moved += int((d * wx * wy * wz > 1e-4).sum())
+        log(f"顔の横の髪が片側だけ前に出ていたので、反対側と同じ位置まで下げました(最大 {dz.max() / head_r * 100:.0f}%)")
+    return moved

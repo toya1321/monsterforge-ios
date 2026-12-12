@@ -225,6 +225,17 @@ def with_face(pid, mesh, m, s, markers):
             fuv = parts.face_uv(fp.get("front"))
         except Exception:
             nuv = None; fuv = None
+        try:      # the eyes as found in the drawing itself (the point reader puts an anime drawing's eyes too close)
+            if fuv is not None and s.get("eyefix", False):   # (off: reshaping with these eyes broke the other side; see notes)
+                from . import face as face_mod
+                pose_ = fp.get("front")
+                kq = face_mod.refined_kp(pose_, P["front"])
+                if getattr(pose_, "get", None) and pose_.get("_eye_open") is not None:
+                    h_, w_ = pose_["shape"][:2]
+                    eR_, eL_ = kq[36:42].mean(0), kq[42:48].mean(0)
+                    fuv = {"eye_R": (float(eR_[0] / w_), float(eR_[1] / h_)), "eye_L": (float(eL_[0] / w_), float(eL_[1] / h_))}
+        except Exception:
+            pass
         new_face = False
         if s.get("newface", False):   # (the template faces looked worse than the drawn face shaped on the generated head)
             try:
@@ -281,6 +292,17 @@ def with_face(pid, mesh, m, s, markers):
                                                 log=lambda t: status(pid, log=t))
                 except Exception as ex:
                     status(pid, log=f"(顔の形合わせはスキップ: {ex})")
+            try:
+                import numpy as np
+                fm_ = getattr(mesh, "_face_marks", None) or {}
+                if "eye_L" in fm_ and "eye_R" in fm_:
+                    eL_, eR_ = np.asarray(fm_["eye_L"], float), np.asarray(fm_["eye_R"], float)
+                    # (the face's middle: the nose tip; the eye marks can be off to one side)
+                    mid_ = float(tip[0]) if tip is not None and abs(tip[0] - head_c[0]) < 0.3 * head_r else float(head_c[0])
+                    process.symmetrize_face(mesh, head_c, head_r, mid_, float(0.5 * (eL_[1] + eR_[1])),
+                                            log=lambda t: status(pid, log=t))
+            except Exception as ex:
+                status(pid, log=f"(顔の左右対称化はスキップ: {ex})")
             try:
                 texproj.decal_side_fix(mesh, head_c, head_r, log=lambda t: status(pid, log=t))
             except Exception as ex:
