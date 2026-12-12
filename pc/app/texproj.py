@@ -718,7 +718,11 @@ def face_decal(model, pic_path, centre, radius, log=print, tex_size=2048, hires_
         # the drawing is a front view: on surfaces turned well to the side it would be smeared out (an eye
         # stretched over the side of the face). Only surfaces facing the front enough take it.
         sel &= (fn[:, 2] > 0.55) | (np.abs(c[:, 0] - centre[0]) < 0.2 * radius)
-        blocked = ~(inner | (np.abs(c[:, 0] - centre[0]) < 0.72 * radius) | (fn[:, 2] > 0.75))
+        # (but never surfaces turned sideways or down: the folds under the chin and beside the jaw near the
+        #  middle line got the drawing's jaw outline stretched over them and showed as black smears from the side)
+        side_on = fn[:, 2] < 0.3
+        sel &= ~side_on
+        blocked = ~(inner | (np.abs(c[:, 0] - centre[0]) < 0.72 * radius) | (fn[:, 2] > 0.75)) | side_on
         rim = sel & ~inner & (np.abs(c[:, 0] - centre[0]) > 0.55 * radius)   # the sides (ears, earrings)
         if rim.any():
             ix = np.clip(np.round(py[rim]).astype(int), 0, rgb_full.shape[0] - 1)
@@ -1767,4 +1771,52 @@ def side_cleanup(model, centre, radius, skin_srgb, hair_srgb, log=print, front_k
         done += len(idx)
     if done:
         log(f"頭の横(こめかみ・耳まわり・あご下)の色のまだらを整えました({done} 画素)")
+    return done
+
+
+def decal_side_fix(model, centre, radius, log=print):
+    """After the face is reshaped some faces of the face decal end up turned sideways or down (under the chin,
+    beside the jaw). Painted from the front drawing they carry its jaw outline stretched into black smears that
+    show from the side. Those texels take the skin colour of the decal around them; the front is untouched."""
+    from scipy.spatial import cKDTree
+    centre = np.asarray(centre, float)
+    done = 0
+    for p in model.prims:
+        if p.material is None or (model.materials[p.material].get("name") or "") != "mf_face" or p.uv is None:
+            continue
+        s = _image_of(model, p)
+        if s is None:
+            continue
+        T = np.asarray(Image.open(io.BytesIO(model.image_bytes[s])).convert("RGB")).astype(np.float32) / 255
+        th, tw = T.shape[:2]
+        F = p.idx.reshape(-1, 3)
+        fn = np.cross(p.pos[F[:, 1]] - p.pos[F[:, 0]], p.pos[F[:, 2]] - p.pos[F[:, 0]])
+        fn /= np.linalg.norm(fn, axis=1, keepdims=True) + 1e-12
+        if p.nrm is not None:
+            vn = p.nrm[F].mean(1)
+            fn *= np.where(np.einsum("ij,ij->i", fn, vn) < 0, -1, 1)[:, None]
+        c = p.pos[F].mean(1)
+        low = c[:, 1] < centre[1] - 0.25 * radius          # below the eyes: jaw, chin, cheeks
+        bad = low & (fn[:, 2] < 0.3)
+        if not bad.any():
+            continue
+        t = _texels(p, tw, th)
+        if t is None:
+            continue
+        ty, tx, tri, bary = t
+        X = np.einsum("nk,nkj->nj", bary, p.pos[F[tri]])
+        isbad = bad[tri]
+        good = ~isbad & low[tri] & (fn[tri, 2] > 0.6)
+        lab = _srgb2lab(T[ty, tx])
+        skinish = good & (lab[:, 0] > 55)
+        if skinish.sum() < 20:
+            continue
+        tr = cKDTree(X[skinish])
+        _, nn = tr.query(X[isbad], k=8)
+        T[ty[isbad], tx[isbad]] = np.median(T[ty[skinish], tx[skinish]][nn], 1)
+        b = io.BytesIO(); Image.fromarray((np.clip(T, 0, 1) * 255 + 0.5).astype(np.uint8)).save(b, "PNG")
+        model.image_bytes[s] = b.getvalue(); model.images[s]["mimeType"] = "image/png"
+        done += int(isbad.sum())
+    if done:
+        log(f"あご下・あごの横に伸びていた顔の線を肌の色にしました({done} 画素)")
     return done

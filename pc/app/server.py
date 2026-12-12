@@ -281,6 +281,10 @@ def with_face(pid, mesh, m, s, markers):
                                                 log=lambda t: status(pid, log=t))
                 except Exception as ex:
                     status(pid, log=f"(顔の形合わせはスキップ: {ex})")
+            try:
+                texproj.decal_side_fix(mesh, head_c, head_r, log=lambda t: status(pid, log=t))
+            except Exception as ex:
+                status(pid, log=f"(あご下の線直しはスキップ: {ex})")
             if not shaped and tip is not None and abs(tip[0] - head_c[0]) < 0.3 * head_r:
                 process.add_nose(mesh, tip, head_r)
                 status(pid, log="鼻の高さを絵の鼻の位置に合わせました")
