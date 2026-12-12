@@ -309,7 +309,20 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
         if sl.sum() > 20:
             ab = np.linalg.norm(Ls[sl][:, 1:] - sk[1:], axis=1) < 25
             q = Ps[sl][ab] if ab.sum() > 12 else Ps[sl]
-            onc = q[:, [0, 2]].mean(0)
+            # (the neck's middle: halfway between its sides, not the mean of what was found - hair or a hand on one
+            #  side would pull it over)
+            nh = Ps[sl]
+            if hl is not None:
+                nh = nh[np.linalg.norm(Ls[sl][:, 1:] - hl[1:], axis=1) > 18]
+            nh = nh[np.abs(nh[:, 0] - nc[0]) < 0.9 * span] if len(nh) else nh
+            r_side = None
+            if len(nh) > 12:
+                x3, x97 = np.percentile(nh[:, 0], 3), np.percentile(nh[:, 0], 97)
+                r_side = 0.5 * (x97 - x3)
+                zf_ = np.percentile(nh[np.abs(nh[:, 0] - 0.5 * (x3 + x97)) < 0.3 * r_side, 2], 95) if (np.abs(nh[:, 0] - 0.5 * (x3 + x97)) < 0.3 * r_side).sum() > 3 else np.median(nh[:, 2])
+                onc = np.array([0.5 * (x3 + x97), zf_ - r_side])
+            else:
+                onc = q[:, [0, 2]].mean(0)
             r_neck = float(np.percentile(np.linalg.norm(q[:, [0, 2]] - onc, axis=1), 35))
             tn = W[neck][np.abs(W[neck, 1] - (y_bot + 0.15 * span)) < 0.1 * span]
             if len(tn) > 5:
@@ -317,11 +330,12 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
                 k = np.clip((NLO + 0.38 - V0[:, 1]) / 0.2, 0, 1)    # (fully on the old neck below the jaw)
                 # (the generated "neck" there may include a choker or the hair: only a moderate change)
                 s_ = float(np.clip(0.97 * r_neck / max(r_t, 1e-6), 0.85, 1.25))
+                if r_side is not None:
+                    # (inside what is round the neck there - a choker, a collar - with a little room)
+                    s_ = float(np.clip(min(s_, 0.85 * r_side / max(r_t, 1e-6)), 0.6, 1.25))
                 rel = W[:, [0, 2]] - nc
-                # (the whole neck moves onto the old neck; only the neck proper - not the underside of the jaw -
-                #  takes the old neck's thickness)
-                k2 = np.clip((NLO + 0.2 - V0[:, 1]) / 0.15, 0, 1)
-                W[:, [0, 2]] += (onc - nc)[None] * k[:, None] + rel * (s_ - 1) * k2[:, None]
+                newxz = onc + rel * s_
+                W[:, [0, 2]] += (newxz - W[:, [0, 2]]) * k[:, None]
                 _dbg(log, f"neck r_old {r_neck / span:.3f} r_tmpl {r_t / span:.3f}")
     # below that the template widens into the shoulders: there it is kept a plain tube going on down into the
     # body (no ragged end showing above a choker or the collar)
@@ -442,7 +456,7 @@ def put_head(model, pts, head_c, head_r, skin_srgb, log=print):
         loose = (np.linalg.norm(labf[:, 1:] - sk[1:], axis=1) < 40) | (labf[:, 0] < sk[0] - 40)
         # (below the nose, in the middle of the face, no hair hangs in front of it: there a "hair" coloured bit is the
         #  generator's own shaded chin or lips)
-        lowmid = (V0[probe[ji], 1] < NOSE_Y - 0.05) & (np.abs(V0[probe[ji], 0]) < 0.9)
+        lowmid = (V0[probe[ji], 1] < NOSE_Y - 0.05) & (V0[probe[ji], 1] > -1.02) & (np.abs(V0[probe[ji], 0]) < 0.9)
         kill = cover & ((~hairf & loose) | lowmid)
         if os.environ.get("MF_DEBUG_PT"):
             q = np.array([float(x) for x in os.environ["MF_DEBUG_PT"].split(",")])
