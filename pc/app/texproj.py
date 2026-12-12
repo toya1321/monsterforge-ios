@@ -5,6 +5,7 @@ The generator is pixel-aligned to the front view, so an orthographic fit of the 
 picture's silhouette (scale + offset, refined by IoU) is enough to line them up.
 """
 import io
+import os
 import numpy as np
 from PIL import Image
 from scipy import ndimage
@@ -1723,7 +1724,7 @@ def side_cleanup(model, centre, radius, skin_srgb, hair_srgb, log=print, front_k
             ty, tx, tri, bary = t
             F = p.idx.reshape(-1, 3)
             X = np.einsum("nk,nkj->nj", bary, p.pos[F[tri]])
-            near = np.linalg.norm((X - centre) * [1, 0.8, 1], axis=1) < 1.5 * radius
+            near = np.linalg.norm((X - centre) * [1, 0.8, 1], axis=1) < 2.2 * radius
             near &= X[:, 1] > centre[1] - 2.0 * radius
             if front_keep is not None:
                 xm, hw, zf = front_keep
@@ -1741,16 +1742,21 @@ def side_cleanup(model, centre, radius, skin_srgb, hair_srgb, log=print, front_k
         lab = _srgb2lab(C)
         dS = np.linalg.norm(lab - skin, axis=1); dH = np.linalg.norm(lab - hair, axis=1)
         cls = np.where(lab[:, 0] < 28, 2, np.where(dS < dH, 0, 1))
+        other = (np.minimum(dS, dH) > 28) & (lab[:, 0] >= 28)      # gold, gems, white...: left alone
+        cls = np.where(other, 3, cls)
         tr = cKDTree(P)
         r = 0.14 * radius
         sub = np.random.default_rng(0).choice(len(P), min(len(P), 60000), replace=False)
         trs = cKDTree(P[sub]); nb = [sub[np.asarray(x, int)] for x in trs.query_ball_point(P, r)]
-        cnt = np.zeros((len(P), 3))
+        cnt = np.zeros((len(P), 4))
         for i, ii in enumerate(nb):
-            cnt[i] = np.bincount(cls[ii], minlength=3)
+            cnt[i] = np.bincount(cls[ii], minlength=4)
+        cnt = cnt[:, :3]
         tot = cnt.sum(1)
         maj = np.argmax(cnt, 1)
-        own = cnt[np.arange(len(P)), cls]
+        own = cnt[np.arange(len(P)), np.minimum(cls, 2)] * (cls < 3)
+        if os.environ.get('MF_DEBUG'):
+            log(f'DBG side_cleanup centre {np.round(centre,3)} r {radius:.3f} texels {len(P)}')
         # (dark lines between hair locks are part of the hair look: dark only goes where it is an island in skin)
         change = (own < 0.3 * tot) & (maj != cls) & (tot >= 6) & ~((cls == 2) & (maj == 1))
         # (under the jaw, on the neck: dark patches are the generator's shadow smudges, not drawn lines; they
@@ -1758,6 +1764,26 @@ def side_cleanup(model, centre, radius, skin_srgb, hair_srgb, log=print, front_k
         neck = (P[:, 1] < centre[1] - 0.6 * radius) & (np.abs(P[:, 0] - centre[0]) < 0.75 * radius)
         dk = neck & (cls == 2) & (cnt[:, 0] > cnt[:, 1]) & (cnt[:, 0] > 0)
         maj = np.where(dk, 0, maj); change |= dk
+        # skin lying ON the skull at the sides above the jaw (bare patches at the temples round the ear root):
+        # on a game model that is under the hair. The ear sticks out of the hair shell and stays skin.
+        try:
+            side = (np.abs(P[:, 0] - centre[0]) > 0.45 * radius) & (P[:, 1] > centre[1] - 0.8 * radius) & \
+                (P[:, 2] < centre[2] + 0.1 * radius)          # (behind the cheeks: toward the ear)
+            hs = side & (cls == 1) & ~other; sk_ = side & (cls == 0) & ~other
+            if hs.sum() > 200 and sk_.any():
+                D = P - centre; R = np.linalg.norm(D, axis=1); U = D / (R[:, None] + 1e-12)
+                th_ = cKDTree(U[hs]); Rh = R[hs]
+                nbh = th_.query_ball_point(U[sk_], 0.12)
+                idx_s = np.where(sk_)[0]
+                bald = np.zeros(len(P), bool)
+                for i, ii in zip(idx_s, nbh):
+                    if len(ii) >= 15 and R[i] <= 1.03 * np.percentile(Rh[ii], 60):
+                        bald[i] = True
+                if bald.any():
+                    maj = np.where(bald, 1, maj); change |= bald
+        except Exception:
+            pass
+        change &= ~other
         if not change.any():
             continue
         newc = np.zeros((len(P), 3), np.float32)
@@ -1798,16 +1824,19 @@ def decal_side_fix(model, centre, radius, log=print):
         c = p.pos[F].mean(1)
         low = c[:, 1] < centre[1] - 0.25 * radius          # below the eyes: jaw, chin, cheeks
         bad = low & (fn[:, 2] < 0.3)
-        if not bad.any():
+        # (faces turned well to the side - the jaw's flank - keep their colour but lose the drawn black outline,
+        #  which seen from the side is a dark streak; from the front they are only the silhouette's edge)
+        flank = low & ~bad & (np.abs(fn[:, 0]) > 0.75)
+        if not (bad.any() or flank.any()):
             continue
         t = _texels(p, tw, th)
         if t is None:
             continue
         ty, tx, tri, bary = t
         X = np.einsum("nk,nkj->nj", bary, p.pos[F[tri]])
-        isbad = bad[tri]
-        good = ~isbad & low[tri] & (fn[tri, 2] > 0.6)
         lab = _srgb2lab(T[ty, tx])
+        isbad = bad[tri] | (flank[tri] & (lab[:, 0] < 45))
+        good = ~isbad & low[tri] & (fn[tri, 2] > 0.6)
         skinish = good & (lab[:, 0] > 55)
         if skinish.sum() < 20:
             continue
