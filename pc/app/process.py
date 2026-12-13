@@ -771,3 +771,107 @@ def mirror_cheek(model, head_c, head_r, mid_x, eye_y, log=print):
     if cut or copied:
         log(f"髪と顔を分けて、盛り上がっていた側の頬を反対側の頬の左右反転で作り直しました(削除 {cut} 面・反転コピー {copied} 面)")
     return cut
+
+
+def mirror_side_view(model, head_c, head_r, mid_x, eye_y, log=print):
+    """Seen from the side, one side of the face looks clean and the other broken. Everything on the broken side
+    that faces sideways (what is seen from that side, little of it from the front) - the side of the eye, the
+    cheek, the jaw, the temple and the hair over them - is replaced by the clean side's, mirrored, with its own
+    colours. What faces the front (the drawn eyes, nose and mouth, the fringe as seen from the front) stays."""
+    from scipy.spatial import cKDTree
+    from scipy import ndimage as nd
+    from . import texproj as _tp
+    head_c = np.asarray(head_c, float)
+
+    def usable(p):
+        nm = (model.materials[p.material].get("name") or "") if p.material is not None else ""
+        return not nm.startswith(("orb", "tmpl_", "legs_"))
+    prims = [p for p in model.prims if usable(p)]
+    allP = np.concatenate([p.pos for p in prims]).astype(float)
+    zf = float(np.percentile(allP[(np.abs(allP[:, 0] - mid_x) < 0.3 * head_r) & (np.abs(allP[:, 1] - eye_y) < 0.3 * head_r), 2], 98))
+    # which side is broken: the one reaching further out sideways near the front (as in mirror_cheek)
+    y0, y1 = eye_y - 0.75 * head_r, eye_y + 0.3 * head_r
+    wb = (allP[:, 1] > y0) & (allP[:, 1] < eye_y + 0.2 * head_r) & (allP[:, 2] > zf - 0.55 * head_r) & (allP[:, 2] < zf + 0.05 * head_r)
+    iyw = np.clip(((allP[:, 1] - y0) / (y1 - y0) * 17).round().astype(int), 0, 17)
+    izw = np.clip(((allP[:, 2] - (zf - 0.55 * head_r)) / (0.6 * head_r) * 11).round().astype(int), 0, 11)
+    W = {}
+    for sg in (1, -1):
+        A = np.full((18, 12), np.nan); m = wb & (np.sign(allP[:, 0] - mid_x) == sg)
+        for a in range(18):
+            for b in range(12):
+                q = np.abs(allP[m & (iyw == a) & (izw == b), 0] - mid_x)
+                if len(q) >= 3:
+                    A[a, b] = np.percentile(q, 97)
+        W[sg] = A
+    bw = np.isfinite(W[1]) & np.isfinite(W[-1])
+    if bw.sum() < 20:
+        return 0
+    bad = 1 if np.clip(W[1] - W[-1], 0, None)[bw].sum() >= np.clip(W[-1] - W[1], 0, None)[bw].sum() else -1
+    Ps_, _, Cs_ = _tp.sample_colours(model, 250000)
+    Ls_ = _tp._srgb2lab(np.clip(Cs_, 0, 1)); trc = cKDTree(Ps_)
+
+    def jewel(Q):
+        _, nn = trc.query(Q); lab = Ls_[nn]
+        hue = np.degrees(np.arctan2(lab[:, 2], lab[:, 1])) % 360
+        return (np.linalg.norm(lab[:, 1:], axis=1) > 20) & (hue > 60) & (hue < 300)
+    # the region: from the jaw to above the eyes, from beside the eye to the ear's front, the front part of the head
+    ya, yb = eye_y - 1.0 * head_r, eye_y + 0.8 * head_r
+    za = zf - 0.85 * head_r
+    cut = copied = 0
+    for p in prims:
+        nm = (model.materials[p.material].get("name") or "") if p.material is not None else ""
+        F = p.idx.reshape(-1, 3)
+        if not len(F):
+            continue
+        P3 = p.pos[F].astype(float)
+        c = P3.mean(1); dx = c[:, 0] - mid_x; ad = np.abs(dx)
+        fn = np.cross(P3[:, 1] - P3[:, 0], P3[:, 2] - P3[:, 0]); fn /= np.linalg.norm(fn, axis=1, keepdims=True) + 1e-12
+        sideways = np.abs(fn[:, 0]) > 0.5
+        # (low down only the front part: the earrings hang further back)
+        zlim = np.where(c[:, 1] < eye_y - 0.5 * head_r, zf - 0.3 * head_r, za)
+        if os.environ.get("MF_SIDEMODE", "all") == "all":
+            # (everything of that side of the head except the drawn face, so no two layers lie over each other)
+            # (the whole half of the head: the clean half's mirror image, so a side view from either side is the same)
+            reg = (c[:, 1] > eye_y - 1.05 * head_r) & (np.linalg.norm((c - head_c)[:, [0, 2]], axis=1) < 1.45 * head_r) & (c[:, 1] < head_c[1] + 2.0 * head_r) & (ad > 0.1 * head_r)
+            if nm == "mf_face":
+                # (of the drawn face only the eye's part: the mouth and nose keep the drawing's own shapes)
+                reg &= (c[:, 1] > eye_y - 0.3 * head_r) & (ad > 0.12 * head_r)
+        else:
+            reg = (c[:, 1] > ya) & (c[:, 1] < yb) & (ad > 0.22 * head_r) & (ad < 1.05 * head_r) & (c[:, 2] > zlim) & sideways
+        # (nothing of a held ball or a hand near it)
+        for oc, orr in (getattr(model, "_orbs", None) or {}).values():
+            reg &= np.linalg.norm(c - np.asarray(oc, float), axis=1) > 1.6 * float(orr)
+            reg &= np.linalg.norm(c - np.array([2 * mid_x - oc[0], oc[1], oc[2]]), axis=1) > 1.6 * float(orr)
+        kill = reg & (np.sign(dx) == bad)
+        src = reg & (np.sign(dx) == -bad)
+        # (a held ball - blue/grey, not hair or skin - is never copied or cut; it is rebuilt on its own later)
+        for arr in (kill, src):
+            if arr.any():
+                j = np.where(arr)[0]; _, nn_ = trc.query(c[j]); lab_ = Ls_[nn_]
+                arr[j[lab_[:, 2] < -8]] = False
+        if os.environ.get("MF_SIDEMODE", "all") != "all":
+            for arr in (kill, src):
+                if arr.any():
+                    j = np.where(arr)[0]; arr[j[jewel(c[j])]] = False
+        newF = F[~kill]
+        if src.any():
+            Fs = F[src]
+            u = np.unique(Fs); re = -np.ones(len(p.pos), int); re[u] = np.arange(len(u))
+            V = p.pos[u].astype(float).copy(); V[:, 0] = 2 * mid_x - V[:, 0]
+            off = len(p.pos)
+            p.pos = np.concatenate([p.pos, V.astype(np.float32)])
+            if p.nrm is not None:
+                Nn = p.nrm[u].copy(); Nn[:, 0] *= -1; p.nrm = np.concatenate([p.nrm, Nn])
+            if p.uv is not None:
+                p.uv = np.concatenate([p.uv, p.uv[u]])
+            for attr in ("uv1", "tan", "col"):
+                a_ = getattr(p, attr, None)
+                if a_ is not None:
+                    setattr(p, attr, np.concatenate([a_, a_[u]]))
+            newF = np.concatenate([newF, (re[Fs] + off)[:, ::-1]])
+            copied += int(src.sum())
+        cut += int(kill.sum())
+        p.idx = newF.reshape(-1).astype(np.uint32)
+    if cut or copied:
+        log(f"横顔の崩れていた側を、きれいな側の横顔の左右反転に置き換えました(正面を向いた部分はそのまま、削除 {cut} 面・反転 {copied} 面)")
+    return cut

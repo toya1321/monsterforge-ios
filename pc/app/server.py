@@ -301,7 +301,9 @@ def with_face(pid, mesh, m, s, markers):
                     # (the face's middle: the head's own middle - the nose tip of the generated face can sit off to
                     #  one side, and mirroring about it compares the wrong places)
                     mid_ = float(head_c[0])
-                    if s.get("mirrorcheek", True):
+                    if s.get("mirrorside", True):
+                        process.mirror_side_view(mesh, head_c, head_r, mid_, float(0.5 * (eL_[1] + eR_[1])), log=lambda t: status(pid, log=t))
+                    elif s.get("mirrorcheek", True):
                         process.mirror_cheek(mesh, head_c, head_r, mid_, float(0.5 * (eL_[1] + eR_[1])), log=lambda t: status(pid, log=t))
                     elif s.get("evenside", True):
                         process.even_face_sides(mesh, head_c, head_r, mid_, float(0.5 * (eL_[1] + eR_[1])), log=lambda t: status(pid, log=t))
