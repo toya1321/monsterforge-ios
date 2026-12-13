@@ -53,6 +53,7 @@ function Ensure-Py($mod, $pkg) {
 Ensure-Py "numpy, scipy, PIL" "numpy scipy pillow"
 Ensure-Py "skimage" "scikit-image"
 Ensure-Py "onnxruntime" "onnxruntime"
+Ensure-Py "xatlas" "xatlas"   # game model: UV layout
 # body-part recognition (DWPose, Apache-2.0)
 $dw = Join-Path $root "models\dwpose\dw-ll_ucoco_384.onnx"
 if (-not (Test-Path $dw)) {

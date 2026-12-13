@@ -115,7 +115,7 @@ def skirt_masks(m, skel, n_orig):
     return masks
 
 
-def build(m, markers, kind, wings, tail, out_path, height, log=print, res=96, skirt=False, n_orig=None):
+def build(m, markers, kind, wings, tail, out_path, height, log=print, res=96, skirt=False, n_orig=None, game=None):
     t0 = time.time()
     skel = rig.build_skeleton(markers, kind, wings, tail)
     log(f"骨 {len(skel)} 本")
@@ -132,6 +132,17 @@ def build(m, markers, kind, wings, tail, out_path, height, log=print, res=96, sk
     clips = anims.make_clips(skel, kind, wings, tail, height, skirt)
     glb.write_glb(out_path, m, skel, W, clips)
     log(f"書き出し完了: モーション {len(clips)} 種類 ({', '.join(c['name'] for c in clips)})")
+    if os.environ.get("MF_GAMEDUMP"):
+        import pickle
+        pickle.dump((m, skel, W, clips), open(os.environ["MF_GAMEDUMP"], "wb"))
+    if game:
+        try:
+            from . import gamemodel
+            gamemodel.make(m, skel, W, clips, os.path.join(os.path.dirname(out_path), "game"),
+                           target=int(game.get("tris", 10000)), tex_size=int(game.get("tex", 1024)), log=log)
+        except Exception as ex:
+            import traceback; traceback.print_exc()
+            log(f"(ゲーム用モデルの書き出しはスキップ: {ex})")
     return skel, clips
 
 

@@ -386,6 +386,21 @@ def with_face(pid, mesh, m, s, markers):
     return apply_edits(pid, mesh)
 
 
+GAME_README = """ゲーム用モデル (MonsterForge PC)
+
+  *.glb        軽いモデル(ボーンと全モーション入り)。色の画像は中に入っています
+  *_tex.png    色の画像(GLBの中のものと同じ)
+  ramp.png     アニメ調の影の段階(明るい所→影)
+  MonsterForgeToon.shader  Unity 用の影と輪郭線のシェーダー
+
+Unity での使い方:
+  1. フォルダごと Assets に入れる (GLB は glTFast などで読み込み)
+  2. マテリアルのシェーダーを MonsterForge/Toon にして、
+     Colour に *_tex.png、Ramp に ramp.png を入れる
+  3. 輪郭線の太さ・色は Outline width / Outline colour で調整
+"""
+
+
 def anime_models_ok():
     base = os.path.join(CFG["comfy_dir"], "ComfyUI", "models")
     return all(os.path.exists(os.path.join(base, d, f)) for d, f, _ in (comfy.ANIME_CKPT, comfy.ANIME_CN))
@@ -577,7 +592,8 @@ def build_rig(pid):
     mesh = with_legs(pid, mesh, m, s, mk)
     out = os.path.join(d, "rigged.glb")
     skel, clips = process.build(mesh, mk, s["kind"], s["wings"], s["tail"], out, s["height"],
-                                log=lambda t: status(pid, log=t), skirt=s["skirt"], n_orig=n_orig)
+                                log=lambda t: status(pid, log=t), skirt=s["skirt"], n_orig=n_orig,
+                                game={"tris": s.get("game_tris", 10000), "tex": s.get("game_tex", 1024)} if s.get("game", True) else None)
     m["markers"] = mk; m["rigged"] = True; m["clips"] = [c["name"] for c in clips]; m["stage"] = "done"
     save_meta(pid, m)
     status(pid, "done", "完成しました", log="完成")
@@ -956,6 +972,25 @@ class H(BaseHTTPRequestHandler):
                               for k in rig.all_markers(s["kind"], s["wings"], s["tail"])}
                     return self.send(200, {"meta": m, "status": st, "files": files, "bones": bones, "labels": labels,
                                            "marker_names": rig.all_markers(s["kind"], s["wings"], s["tail"])})
+                if rest == "gamezip":
+                    gd = os.path.join(pdir(pid), "game")
+                    if not os.path.exists(os.path.join(gd, "game.glb")):
+                        return self.send(404, {"error": "not found"})
+                    import zipfile
+                    m = load_meta(pid); nice = re.sub(r"[^0-9A-Za-z_\-]+", "_", m.get("name") or "monster") or "monster"
+                    zb = io.BytesIO()
+                    with zipfile.ZipFile(zb, "w", zipfile.ZIP_DEFLATED) as z:
+                        for fn in ("game.glb", "game_tex.png", "ramp.png", "MonsterForgeToon.shader"):
+                            if os.path.exists(os.path.join(gd, fn)):
+                                z.write(os.path.join(gd, fn), f"{nice}/{nice}{fn[4:] if fn.startswith('game') else '_' + fn}" if fn.startswith("game") else f"{nice}/{fn}")
+                        z.writestr(f"{nice}/README.txt", GAME_README)
+                    return self.send(200, zb.getvalue(), "application/zip",
+                                     {"Content-Disposition": f"attachment; filename=\"{nice}_game.zip\""})
+                if rest == "game.glb":
+                    fp = os.path.join(pdir(pid), "game", "game.glb")
+                    if not os.path.exists(fp):
+                        return self.send(404, {"error": "not found"})
+                    return self.send(200, open(fp, "rb").read(), "model/gltf-binary")
                 if rest.startswith("file/"):
                     fn = os.path.basename(rest[5:])
                     fp = os.path.join(pdir(pid), fn)
