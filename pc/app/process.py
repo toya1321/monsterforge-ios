@@ -833,9 +833,12 @@ def mirror_side_view(model, head_c, head_r, mid_x, eye_y, log=print):
             # (everything of that side of the head except the drawn face, so no two layers lie over each other)
             # (the whole half of the head: the clean half's mirror image, so a side view from either side is the same)
             reg = (c[:, 1] > eye_y - 1.05 * head_r) & (np.linalg.norm((c - head_c)[:, [0, 2]], axis=1) < 1.45 * head_r) & (c[:, 1] < head_c[1] + 2.0 * head_r) & (ad > 0.1 * head_r)
+            # what the front view shows stays the drawing's own: the drawn face, and the fringe facing the front
+            # over the face (copied over, the other side's fringe would hang across this side's eye)
+            frontish = (fn[:, 2] > 0.45) & (ad < 0.8 * head_r) & (c[:, 1] > eye_y - 0.55 * head_r) & (c[:, 2] > zf - 0.35 * head_r)
+            reg &= ~frontish
             if nm == "mf_face":
-                # (of the drawn face only the eye's part: the mouth and nose keep the drawing's own shapes)
-                reg &= (c[:, 1] > eye_y - 0.3 * head_r) & (ad > 0.12 * head_r)
+                reg &= np.abs(fn[:, 0]) > 0.6          # (only its parts turned to the side)
         else:
             reg = (c[:, 1] > ya) & (c[:, 1] < yb) & (ad > 0.22 * head_r) & (ad < 1.05 * head_r) & (c[:, 2] > zlim) & sideways
         # (nothing of a held ball or a hand near it)
