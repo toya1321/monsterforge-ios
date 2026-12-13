@@ -1842,6 +1842,14 @@ def decal_side_fix(model, centre, radius, log=print):
         if lowf.sum() > 20:
             refL = np.median(lab[lowf, 0])
             isbad |= jaw[tri] & (lab[:, 0] < refL - 25)
+        # (small dark marks left on the cheeks beside the mouth and on the jaw - bits of the drawn jaw line
+        #  and shadow - show as thin cracks on the 3-D face; the mouth, nose and eyes are elsewhere)
+        if os.environ.get("MF_SPECKS", "1") == "1":
+            ey_ = centre[1] - 0.5 * radius
+            mx_ = float(np.median(p.pos[:, 0]))
+            side_ = (np.abs(X[:, 0] - mx_) > 0.38 * radius) & (X[:, 1] < ey_ - 0.25 * radius)
+            under_ = X[:, 1] < ey_ - 0.62 * radius
+            isbad |= (side_ | under_) & (lab[:, 0] < 55)
         good = ~isbad & low[tri] & (fn[tri, 2] > 0.6)
         skinish = good & (lab[:, 0] > 55)
         if skinish.sum() < 20:
