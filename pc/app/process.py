@@ -584,3 +584,107 @@ def even_face_sides(model, head_c, head_r, mid_x, eye_y, log=print):
             sg_ = np.sign(np.einsum("ij,ij->i", N, p.nrm)); sg_[sg_ == 0] = 1
             p.nrm[near] = (N * sg_[:, None])[near].astype(np.float32)
     return moved
+
+
+def mirror_cheek(model, head_c, head_r, mid_x, eye_y, log=print):
+    """Face and hair apart, as on a game model. On the side where a lock of hair has grown into the cheek (a
+    lump beside the eye seen from that side), the parts standing in front of where the other side's surface is
+    are cut away, and the other side's cheek and side surface - shape and colours, mirrored - are put in their
+    place, so that side looks like the mirror image of the natural side. The drawn face (eyes, nose, mouth)
+    is not touched."""
+    from scipy import ndimage as nd
+    from . import glb
+    head_c = np.asarray(head_c, float)
+
+    def usable(p):
+        nm = (model.materials[p.material].get("name") or "") if p.material is not None else ""
+        return not nm.startswith(("orb", "tmpl_", "legs_"))
+    prims = [p for p in model.prims if usable(p)]
+    allP = np.concatenate([p.pos for p in prims]).astype(float)
+    y0, y1 = eye_y - 0.75 * head_r, eye_y + 0.3 * head_r
+    a0, a1 = 0.3 * head_r, 1.15 * head_r                # |x| range: beside the eyes out to the side of the head
+    zc = head_c[2]
+    # which side reaches out further in front (the lump)
+    band = (allP[:, 1] > y0) & (allP[:, 1] < y1) & (allP[:, 2] > zc)
+    ny, na = 40, 34
+    def zmap(sg):
+        Z = np.full((ny, na), -np.inf)
+        m = band & (np.sign(allP[:, 0] - mid_x) == sg)
+        ad = np.abs(allP[m, 0] - mid_x)
+        k = (ad > a0) & (ad < a1)
+        iy = np.clip(((allP[m, 1][k] - y0) / (y1 - y0) * (ny - 1)).round().astype(int), 0, ny - 1)
+        ia = np.clip(((ad[k] - a0) / (a1 - a0) * (na - 1)).round().astype(int), 0, na - 1)
+        np.maximum.at(Z, (iy, ia), allP[m, 2][k])
+        return Z
+    Zp, Zn = zmap(1), zmap(-1)
+    both = np.isfinite(Zp) & np.isfinite(Zn)
+    if both.sum() < 50:
+        return 0
+    # (the lump side reaches out further sideways near the front: compare the widths at each height and depth)
+    zf = float(np.percentile(allP[(np.abs(allP[:, 0] - mid_x) < 0.3 * head_r) & (np.abs(allP[:, 1] - eye_y) < 0.3 * head_r), 2], 98))
+    wb = band & (allP[:, 2] > zf - 0.55 * head_r) & (allP[:, 2] < zf + 0.05 * head_r) & (allP[:, 1] < eye_y + 0.2 * head_r)
+    iyw = np.clip(((allP[:, 1] - y0) / (y1 - y0) * 17).round().astype(int), 0, 17)
+    izw = np.clip(((allP[:, 2] - (zf - 0.55 * head_r)) / (0.6 * head_r) * 11).round().astype(int), 0, 11)
+    W = {}
+    for sg in (1, -1):
+        A = np.full((18, 12), np.nan); m = wb & (np.sign(allP[:, 0] - mid_x) == sg)
+        for a in range(18):
+            for b in range(12):
+                q = np.abs(allP[m & (iyw == a) & (izw == b), 0] - mid_x)
+                if len(q) >= 3:
+                    A[a, b] = np.percentile(q, 97)
+        W[sg] = A
+    bw = np.isfinite(W[1]) & np.isfinite(W[-1])
+    bad = 1 if np.clip(W[1] - W[-1], 0, None)[bw].sum() >= np.clip(W[-1] - W[1], 0, None)[bw].sum() else -1
+    if os.environ.get("MF_DEBUG"):
+        log(f"DBG mirror_cheek bad side {bad}")
+    # the natural side's width at each height and depth (filled where empty, a little smoothed)
+    Wg = W[-bad].copy()
+    okg = np.isfinite(Wg)
+    if okg.sum() < 20:
+        return 0
+    idx = nd.distance_transform_edt(~okg, return_distances=False, return_indices=True)
+    Wg = nd.gaussian_filter(Wg[tuple(idx)], 0.7)
+    zlo = zf - 0.55 * head_r
+    yb0, yb1 = y0 + 0.15 * head_r, eye_y + 0.2 * head_r       # (above the earrings, up to the eyes' top)
+    margin = 0.03 * head_r
+    cut = copied = 0
+    for p in prims:
+        nm = (model.materials[p.material].get("name") or "") if p.material is not None else ""
+        F = p.idx.reshape(-1, 3)
+        if not len(F) or nm == "mf_face":
+            continue
+        c = p.pos[F].mean(1).astype(float)
+        dx = c[:, 0] - mid_x; ad = np.abs(dx)
+        reg = (c[:, 1] > yb0) & (c[:, 1] < yb1) & (c[:, 2] > zlo) & (c[:, 2] < zf + 0.05 * head_r) & (ad < 1.3 * head_r)
+        fy = np.clip((c[:, 1] - y0) / (y1 - y0) * 17, 0, 17); fz = np.clip((c[:, 2] - zlo) / (0.6 * head_r) * 11, 0, 11)
+        wg = nd.map_coordinates(Wg, [fy, fz], order=1)
+        # fade at the band's ends: inside them nothing is cut or copied
+        # (the whole outer layer of that side goes, the mirrored outer layer replaces it: no remnants in between)
+        kill = reg & (np.sign(dx) == bad) & (ad > wg - 0.18 * head_r)
+        src = reg & (np.sign(dx) == -bad) & (ad > wg - 0.18 * head_r)
+        if src.any():
+            Fs = F[src]
+            u = np.unique(Fs); re = -np.ones(len(p.pos), int); re[u] = np.arange(len(u))
+            V = p.pos[u].astype(float).copy(); V[:, 0] = 2 * mid_x - V[:, 0]
+            off = len(p.pos)
+            p.pos = np.concatenate([p.pos, V.astype(np.float32)])
+            if p.nrm is not None:
+                Nn = p.nrm[u].copy(); Nn[:, 0] *= -1; p.nrm = np.concatenate([p.nrm, Nn])
+            if p.uv is not None:
+                p.uv = np.concatenate([p.uv, p.uv[u]])
+            for attr in ("uv1", "tan", "col"):
+                a_ = getattr(p, attr, None)
+                if a_ is not None:
+                    setattr(p, attr, np.concatenate([a_, a_[u]]))
+            # (copies only where the bad side has been cut or has nothing as far out: no double layers)
+            NF = (re[Fs] + off)[:, ::-1]
+            F = np.concatenate([F[~kill], NF])
+            copied += len(NF)
+        else:
+            F = F[~kill]
+        cut += int(kill.sum())
+        p.idx = F.reshape(-1).astype(np.uint32)
+    if cut or copied:
+        log(f"髪と顔を分けて、盛り上がっていた側の頬を反対側の頬の左右反転で作り直しました(削除 {cut} 面・反転コピー {copied} 面)")
+    return cut
