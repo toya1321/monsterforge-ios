@@ -301,6 +301,15 @@ def with_face(pid, mesh, m, s, markers):
                     # (the face's middle: the head's own middle - the nose tip of the generated face can sit off to
                     #  one side, and mirroring about it compares the wrong places)
                     mid_ = float(head_c[0])
+                    try:
+                        ir_ = process.drawn_iris_centres(mesh, float(0.5 * (eL_[1] + eR_[1])), head_r)
+                        if os.environ.get("MF_DEBUG"):
+                            status(pid, log=f"DBG irises {None if ir_ is None else [list(np.round(v, 3)) for v in ir_]} head_c {np.round(head_c, 3)} r {head_r:.3f}")
+                        if ir_ is not None and abs(0.5 * (ir_[0][0] + ir_[1][0]) - head_c[0]) < 0.25 * head_r:
+                            mid_ = float(0.5 * (ir_[0][0] + ir_[1][0]))      # (the drawn eyes' middle)
+                            mesh._irises = ir_
+                    except Exception:
+                        pass
                     if s.get("mirrorside", True):
                         process.mirror_side_view(mesh, head_c, head_r, mid_, float(0.5 * (eL_[1] + eR_[1])), log=lambda t: status(pid, log=t))
                     elif s.get("mirrorcheek", True):

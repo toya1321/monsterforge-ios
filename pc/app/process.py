@@ -806,7 +806,26 @@ def mirror_side_view(model, head_c, head_r, mid_x, eye_y, log=print):
     bw = np.isfinite(W[1]) & np.isfinite(W[-1])
     if bw.sum() < 20:
         return 0
-    bad = 1 if np.clip(W[1] - W[-1], 0, None)[bw].sum() >= np.clip(W[-1] - W[1], 0, None)[bw].sum() else -1
+    bad_w = 1 if np.clip(W[1] - W[-1], 0, None)[bw].sum() >= np.clip(W[-1] - W[1], 0, None)[bw].sum() else -1
+    # the broken side is the ragged one: more thin shards and folds in the face's side area
+    rough = {1: 0.0, -1: 0.0}
+    for p in prims:
+        F = p.idx.reshape(-1, 3)
+        if not len(F):
+            continue
+        P3 = p.pos[F].astype(float); cc = P3.mean(1); dd = cc[:, 0] - mid_x
+        k = (np.abs(dd) > 0.15 * head_r) & (np.abs(dd) < 1.0 * head_r) & (cc[:, 1] > eye_y - 0.8 * head_r) & \
+            (cc[:, 1] < eye_y + 0.5 * head_r) & (cc[:, 2] > zf - 0.6 * head_r)
+        if not k.any():
+            continue
+        PJ = P3[k]; el = np.linalg.norm(PJ - PJ[:, [1, 2, 0]], axis=2)
+        ar = np.linalg.norm(np.cross(PJ[:, 1] - PJ[:, 0], PJ[:, 2] - PJ[:, 0]), axis=1)
+        thin = ar / (el.max(1) ** 2 + 1e-12) < 0.1
+        for sg in (1, -1):
+            rough[sg] += float((thin & (np.sign(dd[k]) == sg)).sum())
+    bad = 1 if rough[1] >= rough[-1] else -1
+    if os.environ.get("MF_DEBUG"):
+        log(f"DBG side choice width {bad_w} rough +{rough[1]:.0f}/-{rough[-1]:.0f} -> {bad} (mid {mid_x:.4f})")
     Ps_, _, Cs_ = _tp.sample_colours(model, 250000)
     Ls_ = _tp._srgb2lab(np.clip(Cs_, 0, 1)); trc = cKDTree(Ps_)
 
@@ -836,9 +855,10 @@ def mirror_side_view(model, head_c, head_r, mid_x, eye_y, log=print):
             # what the front view shows stays the drawing's own: the drawn face, and the fringe facing the front
             # over the face (copied over, the other side's fringe would hang across this side's eye)
             frontish = (fn[:, 2] > 0.45) & (ad < 0.8 * head_r) & (c[:, 1] > eye_y - 0.55 * head_r) & (c[:, 2] > zf - 0.35 * head_r)
-            reg &= ~frontish
             if nm == "mf_face":
-                reg &= np.abs(fn[:, 0]) > 0.6          # (only its parts turned to the side)
+                reg &= ~frontish & (np.abs(fn[:, 0]) > 0.6)          # (only its parts turned to the side)
+            elif os.environ.get("MF_KEEPFRINGE", "0") == "1":
+                reg &= ~frontish
         else:
             reg = (c[:, 1] > ya) & (c[:, 1] < yb) & (ad > 0.22 * head_r) & (ad < 1.05 * head_r) & (c[:, 2] > zlim) & sideways
         # (nothing of a held ball or a hand near it)
@@ -851,7 +871,15 @@ def mirror_side_view(model, head_c, head_r, mid_x, eye_y, log=print):
         for arr in (kill, src):
             if arr.any():
                 j = np.where(arr)[0]; _, nn_ = trc.query(c[j]); lab_ = Ls_[nn_]
-                arr[j[lab_[:, 2] < -8]] = False
+                # (steel blue of a ball, not the cyan of gems: a gem is strongly green-blue)
+                arr[j[(lab_[:, 2] < -8) & (lab_[:, 1] > -14)]] = False
+        # (low down - the choker - jewellery is left alone: its middle piece would be cut in two)
+        low_ = c[:, 1] < eye_y - 0.75 * head_r
+        # (nor anything under the chin round the neck: the choker's middle is not mirrored)
+        neck_ = (low_ & (ad < 0.6 * head_r)) | ((c[:, 1] < eye_y - 0.8 * head_r) & (c[:, 2] > head_c[2] + 0.5 * head_r))   # (and a held ball in front)
+        # (out in front of the jaw's sides nothing belongs to the head: a ball held up beside the face)
+        neck_ |= (c[:, 1] < eye_y - 0.4 * head_r) & (ad > 0.55 * head_r) & (c[:, 2] > zf - 0.15 * head_r)
+        kill &= ~neck_; src &= ~neck_
         if os.environ.get("MF_SIDEMODE", "all") != "all":
             for arr in (kill, src):
                 if arr.any():
@@ -875,6 +903,168 @@ def mirror_side_view(model, head_c, head_r, mid_x, eye_y, log=print):
             copied += int(src.sum())
         cut += int(kill.sum())
         p.idx = newF.reshape(-1).astype(np.uint32)
+    # the fringe kept for the front view hangs out in front of the face on that side; from the side it is seen
+    # edge-on as streaks across the eye. Its depth is laid down onto the face (just in front of it): the front
+    # view does not change (depth only), the side view shows the eye like the clean side.
+    try:
+        fp = [p for p in model.prims if p.material is not None and (model.materials[p.material].get("name") or "") == "mf_face"]
+        if fp:
+            FP = np.concatenate([q.pos for q in fp]).astype(float)
+            n = 48
+            gx0, gx1 = mid_x - 1.0 * head_r, mid_x + 1.0 * head_r; gy0, gy1 = eye_y - 0.5 * head_r, eye_y + 0.6 * head_r
+            ix = np.clip(((FP[:, 0] - gx0) / (gx1 - gx0) * (n - 1)).round().astype(int), 0, n - 1)
+            iy = np.clip(((FP[:, 1] - gy0) / (gy1 - gy0) * (n - 1)).round().astype(int), 0, n - 1)
+            Zs = np.full((n, n), -np.inf); np.maximum.at(Zs, (iy, ix), FP[:, 2])
+            ok = np.isfinite(Zs)
+            if ok.sum() > 50:
+                idx = nd.distance_transform_edt(~ok, return_distances=False, return_indices=True)
+                Zs = nd.grey_dilation(Zs[tuple(idx)], size=(3, 3))
+                laid = 0
+                for p in prims:
+                    nm = (model.materials[p.material].get("name") or "") if p.material is not None else ""
+                    if nm == "mf_face":
+                        continue
+                    Q = p.pos.astype(float)
+                    d = Q[:, 0] - mid_x
+                    sel = (np.sign(d) == bad) & (np.abs(d) > 0.15 * head_r) & (np.abs(d) < 1.0 * head_r) & \
+                          (Q[:, 1] > gy0) & (Q[:, 1] < eye_y + 0.35 * head_r)
+                    if not sel.any():
+                        continue
+                    ii = np.where(sel)[0]
+                    fx = (Q[ii, 0] - gx0) / (gx1 - gx0) * (n - 1); fy = (Q[ii, 1] - gy0) / (gy1 - gy0) * (n - 1)
+                    zs = nd.map_coordinates(Zs, [fy, fx], order=1, mode="nearest")
+                    over = Q[ii, 2] - zs
+                    lim = np.full(len(ii), float(os.environ.get('MF_LAY', '9')) * head_r)
+                    # beside the eye (on its outer side) the hair lies close on the face: standing out there it
+                    # hangs across the eye when seen from the side (depth only: the front view is the same)
+                    ir_ = getattr(model, "_irises", None)
+                    if ir_ is not None and os.environ.get("MF_OUTERLAY", "0") == "1":
+                        e_ = np.asarray(ir_[1] if bad == 1 else ir_[0], float)
+                        ew_ = 0.5 * abs(ir_[1][0] - ir_[0][0])
+                        outer = (bad * (Q[ii, 0] - e_[0]) > -0.2 * ew_) & (Q[ii, 1] > e_[1] - 1.2 * ew_) & (Q[ii, 1] < e_[1] + 1.4 * ew_)
+                        lim[outer] = 0.015 * head_r
+                    m_ = over > lim
+                    if m_.any():
+                        Q[ii[m_], 2] = zs[m_] + lim[m_] + 0.1 * (over[m_] - lim[m_])
+                        laid += int(m_.sum())
+                        p.pos = Q.astype(np.float32)
+                    # faces seen edge-on from the front (hardly visible there) standing in front of the eye: from
+                    # the side they are the streaks and flaps over the eye; they go
+                    F = p.idx.reshape(-1, 3); P3 = Q[F]
+                    cc = P3.mean(1); fn = np.cross(P3[:, 1] - P3[:, 0], P3[:, 2] - P3[:, 0])
+                    fn /= np.linalg.norm(fn, axis=1, keepdims=True) + 1e-12
+                    dd = cc[:, 0] - mid_x
+                    inn = (np.sign(dd) == bad) & (np.abs(dd) > 0.1 * head_r) & (np.abs(dd) < 0.9 * head_r) & \
+                          (cc[:, 1] > eye_y - 0.5 * head_r) & (cc[:, 1] < eye_y + 0.45 * head_r)
+                    if inn.any():
+                        jj = np.where(inn)[0]
+                        zc = nd.map_coordinates(Zs, [(cc[jj, 1] - gy0) / (gy1 - gy0) * (n - 1), (cc[jj, 0] - gx0) / (gx1 - gx0) * (n - 1)], order=1, mode="nearest")
+                        edge = (np.abs(fn[jj, 2]) < 0.35) & (cc[jj, 2] > zc - 0.01 * head_r)
+                        # (and thin shards - long, narrow triangles - standing in front of the face there: from the
+                        #  front they are hair-thin lines, from the side the spikes over the eye)
+                        PJ = P3[jj]
+                        el = np.linalg.norm(PJ - PJ[:, [1, 2, 0]], axis=2)
+                        ar = np.linalg.norm(np.cross(PJ[:, 1] - PJ[:, 0], PJ[:, 2] - PJ[:, 0]), axis=1)
+                        thin = ar / (el.max(1) ** 2 + 1e-12) < float(os.environ.get("MF_THIN", "0"))
+                        edge |= thin & (cc[jj, 2] > zc + 0.01 * head_r)
+                        # hair standing in front of that eye: from the front it is a few strands over the eye, from
+                        # the side a tangle of shards across it. It goes (the eye shows as on the other side)
+                        ir_ = getattr(model, "_irises", None)
+                        if ir_ is not None and os.environ.get("MF_EYEHAIR", "0") == "1":
+                            e_ = np.asarray(ir_[1] if bad == 1 else ir_[0], float)
+                            ew_ = 0.5 * abs(ir_[1][0] - ir_[0][0])
+                            over_eye = ((cc[jj, 0] - e_[0]) / (0.55 * ew_)) ** 2 + ((cc[jj, 1] - (e_[1] + 0.1 * ew_)) / (0.6 * ew_)) ** 2 < 1
+                            edge |= over_eye & (cc[jj, 2] > zc + 0.005 * head_r)
+                        if edge.any():
+                            keep = np.ones(len(F), bool); keep[jj[edge]] = False
+                            p.idx = F[keep].reshape(-1).astype(np.uint32); laid += int(edge.sum())
+                # the drawn face's surface there is pleated (folds turned up and down above the eye, seen from the
+                # side as pale streaks). Its depth alone is smoothed: x and y stay, so the front view is the same.
+                for q in fp:
+                    Q = q.pos.astype(float); F = q.idx.reshape(-1, 3)
+                    d = Q[:, 0] - mid_x
+                    # (fading in from the face's middle and out at the top and bottom: no step where it starts)
+                    wv = np.clip((bad * d - 0.04 * head_r) / (0.14 * head_r), 0, 1) * \
+                         np.clip((Q[:, 1] - (eye_y - 0.45 * head_r)) / (0.12 * head_r), 0, 1) * \
+                         np.clip(((eye_y + 0.55 * head_r) - Q[:, 1]) / (0.12 * head_r), 0, 1)
+                    mv = wv > 0
+                    if mv.sum() < 10:
+                        continue
+                    e = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
+                    for _ in range(int(os.environ.get("MF_ZSM", "25"))):
+                        acc = np.zeros(len(Q)); deg = np.zeros(len(Q))
+                        np.add.at(acc, e[:, 0], Q[e[:, 1], 2]); np.add.at(acc, e[:, 1], Q[e[:, 0], 2])
+                        np.add.at(deg, e[:, 0], 1); np.add.at(deg, e[:, 1], 1)
+                        m2 = mv & (deg > 0)
+                        Q[m2, 2] = Q[m2, 2] + 0.5 * wv[m2] * (acc[m2] / deg[m2] - Q[m2, 2])
+                    q.pos = Q.astype(np.float32)
+                    if q.nrm is not None:
+                        fn = np.cross(Q[F[:, 1]] - Q[F[:, 0]], Q[F[:, 2]] - Q[F[:, 0]])
+                        Nn = np.zeros_like(Q)
+                        for kk in range(3):
+                            np.add.at(Nn, F[:, kk], fn)
+                        Nn /= np.linalg.norm(Nn, axis=1, keepdims=True) + 1e-12
+                        sg_ = np.sign(np.einsum("ij,ij->i", Nn, q.nrm)); sg_[sg_ == 0] = 1
+                        q.nrm[mv] = (Nn * sg_[:, None])[mv].astype(np.float32)
+                    laid += int(mv.sum())
+                if laid:
+                    log(f"前髪を顔に沿わせました(横から見て目にかかる筋をなくす、{laid} 点)")
+    except Exception as ex:
+        log(f"(前髪を沿わせる処理はスキップ: {ex})")
     if cut or copied:
         log(f"横顔の崩れていた側を、きれいな側の横顔の左右反転に置き換えました(正面を向いた部分はそのまま、削除 {cut} 面・反転 {copied} 面)")
     return cut
+
+
+def drawn_iris_centres(model, eye_y=None, head_r=None):
+    """The drawn irises' centres in 3-D (from the face decal's own picture: the iris colour's texels), as
+    [(x, y, z) of the eye with smaller x, (x, y, z) of the other], or None. The face's true middle is halfway
+    between them - the head's middle can be off to one side."""
+    from . import texproj as _tp
+    fp = [p for p in model.prims if p.material is not None and (model.materials[p.material].get("name") or "") == "mf_face"]
+    if not fp:
+        return None
+    p = fp[0]
+    s = _tp._image_of(model, p)
+    if s is None or p.uv is None:
+        return None
+    from PIL import Image
+    import io as _io
+    T = np.asarray(Image.open(_io.BytesIO(model.image_bytes[s])).convert("RGB")).astype(np.float32) / 255
+    t = _tp._texels(p, T.shape[1], T.shape[0])
+    if t is None:
+        return None
+    ty, tx, tri, bary = t
+    F = p.idx.reshape(-1, 3)
+    X = np.einsum("nk,nkj->nj", bary, p.pos[F[tri]])
+    L = _tp._srgb2lab(T[ty, tx])
+    sat = np.linalg.norm(L[:, 1:], axis=1)
+    # the iris: the most common strongly coloured, not skin-like hue among dark-to-mid texels near the eyes' height
+    cand = (sat > 18) & (L[:, 0] > 25) & (L[:, 0] < 75)
+    hue = np.degrees(np.arctan2(L[:, 2], L[:, 1])) % 360
+    skinhue = (hue > 330) | (hue < 80)        # (skin, blush, red hair: not an iris here)
+    cand &= ~skinhue
+    if eye_y is not None and head_r is not None:
+        cand &= np.abs(X[:, 1] - eye_y) < 0.35 * head_r        # (at the eyes' height: not the jewellery)
+    if os.environ.get("MF_DEBUG"):
+        print("DBG iris cand", int(cand.sum()), len(X), flush=True)
+    if cand.sum() < 100:
+        return None
+    from scipy.cluster.vq import kmeans2
+    pts = X[cand][:, :2]
+    try:
+        cen, lab = kmeans2(pts, 2, minit="++", seed=1)
+    except Exception:
+        return None
+    out = []
+    for j in range(2):
+        q = X[cand][lab == j]
+        if len(q) < 30:
+            return None
+        out.append(np.median(q, 0))
+    out.sort(key=lambda v: v[0])
+    if os.environ.get("MF_DEBUG"):
+        print("DBG iris out", [np.round(o, 3) for o in out], flush=True)
+    if abs(out[0][1] - out[1][1]) > 0.5 * abs(out[1][0] - out[0][0]):
+        return None
+    return out
