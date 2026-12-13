@@ -645,8 +645,22 @@ def mirror_cheek(model, head_c, head_r, mid_x, eye_y, log=print):
         return 0
     idx = nd.distance_transform_edt(~okg, return_distances=False, return_indices=True)
     Wg = nd.gaussian_filter(Wg[tuple(idx)], 0.7)
+    from scipy.spatial import cKDTree as _KDc
+    from . import texproj as _tp
+    Ps_, _, Cs_ = _tp.sample_colours(model, 250000)
+    Ls_ = _tp._srgb2lab(np.clip(Cs_, 0, 1)); trc = _KDc(Ps_)
+    topm = (np.linalg.norm((Ps_ - head_c)[:, [0, 2]], axis=1) < 0.6 * head_r) & (Ps_[:, 1] > head_c[1] + 0.6 * head_r)
+    hl_ = np.median(Ls_[topm], 0) if topm.sum() > 30 else None
+
+    def jewel(Q):        # gold, gems: not hair, not skin, coloured or bright
+        if hl_ is None:
+            return np.zeros(len(Q), bool)
+        _, nn = trc.query(Q); lab = Ls_[nn]
+        hair = np.linalg.norm(lab[:, 1:] - hl_[1:], axis=1) < 25
+        hue = np.degrees(np.arctan2(lab[:, 2], lab[:, 1])) % 360
+        return ~hair & (np.linalg.norm(lab[:, 1:], axis=1) > 25) & ((hue > 60) & (hue < 300))
     zlo = zf - 0.55 * head_r
-    yb0, yb1 = y0 + 0.15 * head_r, eye_y + 0.2 * head_r       # (above the earrings, up to the eyes' top)
+    yb0, yb1 = eye_y - 0.45 * head_r, eye_y + 0.2 * head_r       # (above the earrings, up to the eyes top)
     margin = 0.03 * head_r
     cut = copied = 0
     for p in prims:
@@ -662,7 +676,11 @@ def mirror_cheek(model, head_c, head_r, mid_x, eye_y, log=print):
         # fade at the band's ends: inside them nothing is cut or copied
         # (the whole outer layer of that side goes, the mirrored outer layer replaces it: no remnants in between)
         kill = reg & (np.sign(dx) == bad) & (ad > wg - 0.18 * head_r)
+        if kill.any():
+            jk = np.where(kill)[0]; kill[jk[jewel(c[jk])]] = False
         src = reg & (np.sign(dx) == -bad) & (ad > wg - 0.18 * head_r)
+        if src.any():
+            js = np.where(src)[0]; src[js[jewel(c[js])]] = False
         if src.any():
             Fs = F[src]
             u = np.unique(Fs); re = -np.ones(len(p.pos), int); re[u] = np.arange(len(u))
@@ -684,6 +702,71 @@ def mirror_cheek(model, head_c, head_r, mid_x, eye_y, log=print):
         else:
             F = F[~kill]
         cut += int(kill.sum())
+        # tidy that side: the cut leaves loose shreds of hair and skin (small pieces no longer joined to anything
+        # bigger); they go. Then the edges along the cut are smoothed a little.
+        if len(F):
+            from scipy.sparse import coo_matrix
+            from scipy.sparse.csgraph import connected_components
+            nv = len(p.pos)
+            rows = np.repeat(np.arange(len(F)), 3)
+            VF = coo_matrix((np.ones(len(rows)), (F.reshape(-1), rows)), shape=(nv, len(F))).tocsr()
+            A = (VF.T @ VF).tocsr()
+            ncomp, lab = connected_components(A, directed=False)
+            sizes = np.bincount(lab, minlength=ncomp)
+            c2 = p.pos[F].mean(1).astype(float); d2 = c2[:, 0] - mid_x
+            near = (c2[:, 1] > yb0 - 0.1 * head_r) & (c2[:, 1] < yb1 + 0.1 * head_r) & (c2[:, 2] > zlo - 0.1 * head_r) & \
+                   (np.sign(d2) == bad) & (np.abs(d2) > 0.3 * head_r)
+            # (a piece is dropped only if it lies wholly in that area: earrings and locks reaching out of it stay)
+            out_cnt = np.bincount(lab, weights=(~near).astype(float), minlength=ncomp)
+            drop = near & (sizes[lab] < 40) & (out_cnt[lab] == 0)
+            cut += int(drop.sum())
+            F = F[~drop]
+            # smooth the vertices on open edges in that area (ragged cut edges become smooth curves)
+            e = np.sort(np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]]), 1)
+            ue, cnt = np.unique(e, axis=0, return_counts=True)
+            be = ue[cnt == 1]
+            if len(be):
+                Q = p.pos.astype(float)
+                bv = np.unique(be)
+                bvn = bv[(Q[bv, 1] > yb0 - 0.1 * head_r) & (Q[bv, 1] < yb1 + 0.1 * head_r) & (np.sign(Q[bv, 0] - mid_x) == bad) &
+                         (np.abs(Q[bv, 0] - mid_x) > 0.3 * head_r) & (Q[bv, 2] > zlo - 0.1 * head_r)]
+                if len(bvn):
+                    isb = np.zeros(nv, bool); isb[bvn] = True
+                    keep_e = be[isb[be[:, 0]] & isb[be[:, 1]]]
+                    for _ in range(6):
+                        acc = np.zeros((nv, 3)); deg = np.zeros(nv)
+                        np.add.at(acc, keep_e[:, 0], Q[keep_e[:, 1]]); np.add.at(acc, keep_e[:, 1], Q[keep_e[:, 0]])
+                        np.add.at(deg, keep_e[:, 0], 1); np.add.at(deg, keep_e[:, 1], 1)
+                        m_ = isb & (deg > 0)
+                        Q[m_] = 0.5 * Q[m_] + 0.5 * acc[m_] / deg[m_][:, None]
+                    p.pos = Q.astype(np.float32)
+        # smooth the rebuilt area as a whole (spiky slivers along the cut lie down), jewellery kept as it is
+        if len(F):
+            Q = p.pos.astype(float)
+            vb = np.unique(F)
+            inb_ = (Q[vb, 1] > yb0 - 0.05 * head_r) & (Q[vb, 1] < yb1 + 0.05 * head_r) & (np.sign(Q[vb, 0] - mid_x) == bad) & \
+                   (np.abs(Q[vb, 0] - mid_x) > 0.35 * head_r) & (Q[vb, 2] > zlo - 0.05 * head_r)
+            mv = vb[inb_]
+            if len(mv):
+                mv = mv[~jewel(Q[mv])]
+                movable = np.zeros(len(Q), bool); movable[mv] = True
+                e = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
+                for it in range(16):
+                    for f_ in (0.5, -0.52):
+                        acc = np.zeros_like(Q); deg = np.zeros(len(Q))
+                        np.add.at(acc, e[:, 0], Q[e[:, 1]]); np.add.at(acc, e[:, 1], Q[e[:, 0]])
+                        np.add.at(deg, e[:, 0], 1); np.add.at(deg, e[:, 1], 1)
+                        m_ = movable & (deg > 0)
+                        Q[m_] += f_ * (acc[m_] / deg[m_][:, None] - Q[m_])
+                p.pos = Q.astype(np.float32)
+                if p.nrm is not None:
+                    fn = np.cross(Q[F[:, 1]] - Q[F[:, 0]], Q[F[:, 2]] - Q[F[:, 0]])
+                    Nn = np.zeros_like(Q)
+                    for kk in range(3):
+                        np.add.at(Nn, F[:, kk], fn)
+                    Nn /= np.linalg.norm(Nn, axis=1, keepdims=True) + 1e-12
+                    sg_ = np.sign(np.einsum("ij,ij->i", Nn, p.nrm)); sg_[sg_ == 0] = 1
+                    p.nrm[movable] = (Nn * sg_[:, None])[movable].astype(np.float32)
         p.idx = F.reshape(-1).astype(np.uint32)
     if cut or copied:
         log(f"髪と顔を分けて、盛り上がっていた側の頬を反対側の頬の左右反転で作り直しました(削除 {cut} 面・反転コピー {copied} 面)")
