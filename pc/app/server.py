@@ -322,6 +322,20 @@ def with_face(pid, mesh, m, s, markers):
             except Exception as ex:
                 status(pid, log=f"(顔の左右対称化はスキップ: {ex})")
             try:
+                if s.get("skinsmooth", True):
+                    texproj.smooth_decal_skin(mesh, s.get("skin") or [1, 0.85, 0.75], log=lambda t: status(pid, log=t))
+                if s.get("skinsmooth3d", True):
+                    import numpy as np
+                    fm_ = getattr(mesh, "_face_marks", None) or {}
+                    if "eye_L" in fm_:
+                        eyz_ = float(0.5 * (fm_["eye_L"][1] + fm_["eye_R"][1]))
+                        Pq_ = mesh.all_pos
+                        zf_ = float(np.percentile(Pq_[(np.abs(Pq_[:, 0] - head_c[0]) < 0.3 * head_r) & (np.abs(Pq_[:, 1] - eyz_) < 0.3 * head_r), 2], 98))
+                        texproj.smooth_face_skin_3d(mesh, np.array([head_c[0], eyz_, head_c[2]]), head_r, zf_,
+                                                    s.get("skin") or [1, 0.85, 0.75], log=lambda t: status(pid, log=t))
+            except Exception as ex:
+                status(pid, log=f"(肌の段差なめらか化はスキップ: {ex})")
+            try:
                 texproj.decal_side_fix(mesh, head_c, head_r, log=lambda t: status(pid, log=t))
             except Exception as ex:
                 status(pid, log=f"(あご下の線直しはスキップ: {ex})")

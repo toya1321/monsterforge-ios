@@ -1855,3 +1855,108 @@ def decal_side_fix(model, centre, radius, log=print):
     if done:
         log(f"あご下・あごの横に伸びていた顔の線を肌の色にしました({done} 画素)")
     return done
+
+
+def smooth_decal_skin(model, skin_srgb, log=print):
+    """The drawn face's skin is painted in flat tone steps (anime cel shading) whose edges come out ragged on
+    the 3-D face - around the cheeks and the jaw they look jagged. Skin-coloured texels of the face decal are
+    blurred among themselves (lines, eyes, mouth and hair are not touched), so the steps become soft gradients
+    with smooth edges."""
+    import cv2
+    skin = _srgb2lab(np.clip(np.asarray(skin_srgb, float)[None], 0, 1))[0]
+    done = 0
+    for p in model.prims:
+        if p.material is None or (model.materials[p.material].get("name") or "") != "mf_face":
+            continue
+        s = _image_of(model, p)
+        if s is None:
+            continue
+        T = np.asarray(Image.open(io.BytesIO(model.image_bytes[s])).convert("RGB")).astype(np.float32) / 255
+        lab = _srgb2lab(T.reshape(-1, 3)).reshape(T.shape)
+        d = np.linalg.norm(lab[..., 1:] - skin[1:], axis=-1)
+        m = (d < float(os.environ.get('MF_SKD', '32'))) & (lab[..., 0] > skin[0] - 38) & (lab[..., 0] < skin[0] + 15) & (lab[..., 1] > 5) & (lab[..., 1] < skin[1] + 15)
+        m = cv2.morphologyEx(m.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)).astype(bool)
+        sig = max(3.0, float(os.environ.get('MF_SKS', '0.014')) * T.shape[1])
+        mf = m.astype(np.float32)
+        num = cv2.GaussianBlur(T * mf[..., None], (0, 0), sig)
+        den = cv2.GaussianBlur(mf, (0, 0), sig)[..., None]
+        B = num / np.maximum(den, 1e-4)
+        # (fade the effect out near features so lines keep their crisp edge)
+        w = cv2.GaussianBlur(mf, (0, 0), 1.0)[..., None]
+        T2 = np.where(m[..., None], T * (1 - w) + B * w, T)
+        b = io.BytesIO(); Image.fromarray((np.clip(T2, 0, 1) * 255 + 0.5).astype(np.uint8)).save(b, "PNG")
+        model.image_bytes[s] = b.getvalue(); model.images[s]["mimeType"] = "image/png"
+        done += int(m.sum())
+    if done:
+        log(f"顔の肌の色の段差(輪郭まわりのガビガビ)をなめらかにしました({done} 画素)")
+    return done
+
+
+def smooth_face_skin_3d(model, centre, radius, front_z, skin_srgb, log=print):
+    """Around the face's outline (cheeks, jaw, chin) the skin is pieced together from the drawn face and the
+    generated head, each with its own flat tone steps, so the edges between them come out jagged. Skin-coloured
+    texels of both there take a colour smoothed over the 3-D surface (a few mm round each point), so tones flow
+    across the seams; lines, eyes, mouth, lips and hair keep their own colours."""
+    from scipy import ndimage as nd
+    centre = np.asarray(centre, float)
+    skin = _srgb2lab(np.clip(np.asarray(skin_srgb, float)[None], 0, 1))[0]
+    h = float(os.environ.get("MF_FS_H", "0.03")) * radius
+    lo = centre - np.array([1.2, 1.6, 0.2]) * radius
+    lo[2] = front_z - 0.9 * radius
+    hi = centre + np.array([1.2, 0.3, 0.0]) * radius
+    hi[2] = front_z + 0.1 * radius
+    dims = np.ceil((hi - lo) / h).astype(int) + 1
+    S = np.zeros(tuple(dims) + (3,), np.float32); Cn = np.zeros(tuple(dims), np.float32)
+    jobs = []
+    for p in model.prims:
+        nm = (model.materials[p.material].get("name") or "") if p.material is not None else ""
+        if nm.startswith(("orb", "tmpl_", "legs_")) or p.uv is None:
+            continue
+        s = _image_of(model, p)
+        if s is None:
+            continue
+        T = np.asarray(Image.open(io.BytesIO(model.image_bytes[s])).convert("RGB")).astype(np.float32) / 255
+        t = _texels(p, T.shape[1], T.shape[0])
+        if t is None:
+            continue
+        ty, tx, tri, bary = t
+        F = p.idx.reshape(-1, 3)
+        X = np.einsum("nk,nkj->nj", bary, p.pos[F[tri]])
+        inb = np.all((X > lo) & (X < hi), 1)
+        if not inb.any():
+            continue
+        ty, tx, X = ty[inb], tx[inb], X[inb]
+        C = T[ty, tx]; lab = _srgb2lab(C)
+        d = np.linalg.norm(lab[:, 1:] - skin[1:], axis=1)
+        sk = (d < 32) & (lab[:, 0] > skin[0] - 38) & (lab[:, 0] < skin[0] + 15) & (lab[:, 1] > 5) & (lab[:, 1] < skin[1] + 15)
+        # the drawn jaw outline and its shadow strokes below the mouth (a 3-D jaw shows its edge by itself)
+        jaw = (X[:, 1] < centre[1] - 0.48 * radius) & (X[:, 1] > centre[1] - 1.0 * radius) & \
+              (np.abs(X[:, 0] - centre[0]) < 0.75 * radius) & (lab[:, 0] > 35) & (d < 48) & ~sk & \
+              (lab[:, 2] < lab[:, 1] + 10)          # (not gold: a choker or a necklace)
+        if not (sk.any() or jaw.any()):
+            continue
+        g = np.clip(((X - lo) / h).astype(int), 0, dims - 1)
+        np.add.at(S, (g[sk, 0], g[sk, 1], g[sk, 2]), C[sk]); np.add.at(Cn, (g[sk, 0], g[sk, 1], g[sk, 2]), 1)
+        rep = sk | jaw
+        jobs.append((s, T, ty[rep], tx[rep], X[rep]))
+    if not jobs:
+        return 0
+    sig = float(os.environ.get("MF_FS_S", "1.3"))
+    Sb = np.stack([nd.gaussian_filter(S[..., k], sig) for k in range(3)], -1)
+    Cb = nd.gaussian_filter(Cn, sig)
+    A = Sb / np.maximum(Cb, 1e-6)[..., None]
+    done = 0
+    by_img = {}
+    for s, T, ty, tx, X in jobs:
+        f = (X - lo) / h
+        col = np.stack([nd.map_coordinates(A[..., k], f.T, order=1, mode="nearest") for k in range(3)], 1)
+        w = np.clip(nd.map_coordinates(Cb, f.T, order=1, mode="nearest") * 4, 0, 1)[:, None]
+        T2 = by_img.get(s, T)
+        T2[ty, tx] = T2[ty, tx] * (1 - w) + col * w
+        by_img[s] = T2
+        done += len(ty)
+    for s, T2 in by_img.items():
+        b = io.BytesIO(); Image.fromarray((np.clip(T2, 0, 1) * 255 + 0.5).astype(np.uint8)).save(b, "PNG")
+        model.image_bytes[s] = b.getvalue(); model.images[s]["mimeType"] = "image/png"
+    log(f"顔の輪郭まわりの肌の色を立体の面に沿ってなめらかにつなぎました({done} 画素)")
+    return done
