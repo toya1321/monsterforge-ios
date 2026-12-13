@@ -1884,6 +1884,26 @@ def smooth_decal_skin(model, skin_srgb, log=print):
         # (fade the effect out near features so lines keep their crisp edge)
         w = cv2.GaussianBlur(mf, (0, 0), 1.0)[..., None]
         T2 = np.where(m[..., None], T * (1 - w) + B * w, T)
+        if os.environ.get("MF_HAIRSHADOW", "1") == "1":
+            # the drawing's shadow strokes along the hair (darker, redder skin where the hair falls over the
+            # face): on the 3-D face, round the cheek and the jaw, they are the ragged darker patches. Near the
+            # hair they take the plain skin colour (the lips' shadow, away from the hair, stays).
+            hair = (lab[..., 1] > skin[1] + 18) & (lab[..., 0] < skin[0] - 15)
+            k_ = max(5, int(0.008 * T.shape[1]) | 1)
+            hair = cv2.morphologyEx(hair.astype(np.uint8), cv2.MORPH_OPEN, np.ones((k_, k_), np.uint8))
+            hair = cv2.morphologyEx(hair, cv2.MORPH_OPEN, np.ones((k_ * 2 + 1, k_ * 2 + 1), np.uint8)).astype(bool)
+            r_ = int(float(os.environ.get("MF_HSR", "0.035")) * T.shape[1])
+            zone = cv2.dilate(hair.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r_ + 1, 2 * r_ + 1))).astype(bool)
+            hue = np.degrees(np.arctan2(lab[..., 2], lab[..., 1]))
+            shue = float(np.degrees(np.arctan2(skin[2], skin[1])))
+            shade = (np.abs(hue - shue) < 22) & (lab[..., 0] > skin[0] - 35) & (lab[..., 0] < skin[0] - 3) & \
+                    (np.linalg.norm(lab[..., 1:], axis=-1) < np.linalg.norm(skin[1:]) + 30) & ~hair & zone
+            shade = cv2.morphologyEx(shade.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)).astype(bool) & ~hair
+            if shade.any():
+                base = np.median(T2[m & ~shade], axis=0) if (m & ~shade).sum() > 100 else T2[shade].mean(0)
+                sw = cv2.GaussianBlur(shade.astype(np.float32), (0, 0), 1.2)[..., None]
+                T2 = T2 * (1 - sw) + base[None, None, :] * sw
+                done += int(shade.sum())
         b = io.BytesIO(); Image.fromarray((np.clip(T2, 0, 1) * 255 + 0.5).astype(np.uint8)).save(b, "PNG")
         model.image_bytes[s] = b.getvalue(); model.images[s]["mimeType"] = "image/png"
         done += int(m.sum())
@@ -2003,5 +2023,98 @@ def smooth_face_normals(model, centre, radius, front_z, log=print):
         #  which shades them dark next to the drawn face)
         p.nrm[i] = new.astype(np.float32)
         k += len(i)
+    # the drawn face is a separate, much coarser sheet: averaged with the head's dense points beside and behind
+    # it (and hair hanging by), its normals came out patchy. Its own are worked out from its own shape and
+    # smoothed among its own points only.
+    for p in model.prims:
+        nm = (model.materials[p.material].get("name") or "") if p.material is not None else ""
+        if nm != "mf_face" or p.nrm is None or len(p.pos) < 10:
+            continue
+        Q = p.pos.astype(float); F = p.idx.reshape(-1, 3)
+        fn = np.cross(Q[F[:, 1]] - Q[F[:, 0]], Q[F[:, 2]] - Q[F[:, 0]])
+        o_ = Q[F].mean(1) - (centre - np.array([0, 0, 0.6 * radius]))
+        fn *= np.where(np.einsum("ij,ij->i", fn, o_) < 0, -1, 1)[:, None]
+        Nv = np.zeros_like(Q)
+        for kk in range(3):
+            np.add.at(Nv, F[:, kk], fn)
+        # (points not on any triangle keep theirs)
+        has = np.linalg.norm(Nv, axis=1) > 0
+        Nv[has] /= np.linalg.norm(Nv[has], axis=1, keepdims=True)
+        Nv[~has] = p.nrm[~has]
+        td = cKDTree(Q)
+        nbd = td.query_ball_point(Q, float(os.environ.get("MF_NSD", "0.16")) * radius)
+        Nd = np.array([Nv[ii].mean(0) for ii in nbd])
+        Nd /= np.linalg.norm(Nd, axis=1, keepdims=True) + 1e-12
+        p.nrm = Nd.astype(np.float32)
     log(f"顔まわりの陰影をなめらかにしました(角ばった面の境目をなくす、{len(P)} 点)")
     return len(P)
+
+
+def match_head_skin(model, centre, radius, log=print):
+    """The generated head's skin is a slightly different tone from the drawn face's (a little darker and redder),
+    so where the two meet round the cheeks and the jaw - pieces of each lying side by side - the outline looks
+    ragged. The head's skin round the face takes on the drawn face's tone (a shift in colour, its own shading
+    kept), fading out down the neck."""
+    centre = np.asarray(centre, float)
+    fp = [p for p in model.prims if p.material is not None and (model.materials[p.material].get("name") or "") == "mf_face"]
+    if not fp:
+        return 0
+    q = fp[0]; s0 = _image_of(model, q)
+    if s0 is None:
+        return 0
+    T0 = np.asarray(Image.open(io.BytesIO(model.image_bytes[s0])).convert("RGB")).astype(np.float32) / 255
+    Q = q.pos.astype(float)
+    k = (np.abs(Q[:, 0] - centre[0]) < 0.45 * radius) & (Q[:, 1] < centre[1] - 0.2 * radius) & (Q[:, 1] > centre[1] - 0.7 * radius)
+    if k.sum() < 5:
+        return 0
+    uv = q.uv[k].astype(float)
+    cc = T0[np.clip((uv[:, 1] * T0.shape[0]).astype(int), 0, T0.shape[0] - 1), np.clip((uv[:, 0] * T0.shape[1]).astype(int), 0, T0.shape[1] - 1)]
+    fskin = np.median(_srgb2lab(cc), axis=0)
+    done = 0
+    for p in model.prims:
+        nm = (model.materials[p.material].get("name") or "") if p.material is not None else ""
+        if nm == "mf_face" or nm.startswith(("orb", "tmpl_", "legs_")) or p.uv is None:
+            continue
+        s = _image_of(model, p)
+        if s is None:
+            continue
+        T = np.asarray(Image.open(io.BytesIO(model.image_bytes[s])).convert("RGB")).astype(np.float32) / 255
+        t = _texels(p, T.shape[1], T.shape[0])
+        if t is None:
+            continue
+        ty, tx, tri, bary = t
+        F = p.idx.reshape(-1, 3)
+        X = np.einsum("nk,nkj->nj", bary, p.pos[F[tri]])
+        dist = np.linalg.norm(X - centre, axis=1)
+        wv = np.clip((2.4 * radius - dist) / (0.8 * radius), 0, 1)
+        m = wv > 0
+        if not m.any():
+            continue
+        ty, tx, wv = ty[m], tx[m], wv[m]
+        C = T[ty, tx]; lab = _srgb2lab(C)
+        sk = (np.linalg.norm(lab[:, 1:] - fskin[1:], axis=1) < 16) & (np.abs(lab[:, 0] - fskin[0]) < 22)
+        if sk.sum() < 50:
+            continue
+        hsk = np.median(lab[sk], axis=0)
+        delta = fskin - hsk
+        # (the closer a texel is to the head's own skin tone the more it moves; a step to its neighbours avoided)
+        a_ = np.clip(1 - np.linalg.norm(lab[:, 1:] - hsk[1:], axis=1) / 18, 0, 1) * np.clip(1 - np.abs(lab[:, 0] - hsk[0]) / 26, 0, 1)
+        wgt = (a_ * wv)[:, None]
+        lab2 = lab + delta[None] * wgt
+        # (on the cheeks and the jaw right beside the drawn face - below the eyes, at the front - the head's
+        #  skin takes the drawn face's flat tone outright: its own light and dark strokes there are the ragged
+        #  patches next to the flat drawn skin. Strictly skin-toned texels only: hair keeps its colour.)
+        Xm = X[m]
+        near = (Xm[:, 1] < centre[1] + 0.05 * radius) & (Xm[:, 1] > centre[1] - 1.1 * radius) & \
+               (np.abs(Xm[:, 0] - centre[0]) < 1.05 * radius) & (Xm[:, 2] > centre[2] - 0.1 * radius)
+        strict = (np.linalg.norm(lab[:, 1:] - hsk[1:], axis=1) < 13) & (np.abs(lab[:, 0] - hsk[0]) < 18)
+        fl = (near & strict).astype(np.float32)[:, None]
+        lab2 = lab2 * (1 - fl) + fskin[None] * fl
+        C2 = _lab2srgb(lab2)
+        T[ty, tx] = np.clip(C2, 0, 1)
+        b = io.BytesIO(); Image.fromarray((np.clip(T, 0, 1) * 255 + 0.5).astype(np.uint8)).save(b, "PNG")
+        model.image_bytes[s] = b.getvalue(); model.images[s]["mimeType"] = "image/png"
+        done += int((wgt[:, 0] > 0.05).sum())
+    if done:
+        log(f"頭の肌の色を顔の絵の肌の色にそろえました(輪郭の境目をなくす、{done} 画素)")
+    return done

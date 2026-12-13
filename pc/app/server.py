@@ -310,12 +310,20 @@ def with_face(pid, mesh, m, s, markers):
                             mesh._irises = ir_
                     except Exception:
                         pass
+                    if os.environ.get("MF_DUMP"):
+                        import pickle, copy as _cp
+                        pickle.dump((mesh, head_c, head_r, mid_, float(0.5 * (eL_[1] + eR_[1]))), open(os.environ["MF_DUMP"], "wb"))
                     if s.get("mirrorside", True) and not os.environ.get("MF_NOMIRROR"):
                         process.mirror_side_view(mesh, head_c, head_r, mid_, float(0.5 * (eL_[1] + eR_[1])), log=lambda t: status(pid, log=t))
                     elif s.get("mirrorcheek", True):
                         process.mirror_cheek(mesh, head_c, head_r, mid_, float(0.5 * (eL_[1] + eR_[1])), log=lambda t: status(pid, log=t))
                     elif s.get("evenside", True):
                         process.even_face_sides(mesh, head_c, head_r, mid_, float(0.5 * (eL_[1] + eR_[1])), log=lambda t: status(pid, log=t))
+                    if s.get("sinkskin", True):
+                        try:
+                            process.sink_under_face(mesh, head_c, head_r, mid_, float(0.5 * (eL_[1] + eR_[1])), log=lambda t: status(pid, log=t))
+                        except Exception as ex_:
+                            status(pid, log=f"(肌の突き出し直しはスキップ: {ex_})")
                     if s.get("cheeksym", False):
                       process.symmetrize_face(mesh, head_c, head_r, mid_, float(0.5 * (eL_[1] + eR_[1])),
                                             log=lambda t: status(pid, log=t))
@@ -347,6 +355,15 @@ def with_face(pid, mesh, m, s, markers):
                 status(pid, log="鼻の高さを絵の鼻の位置に合わせました")
             if s.get("look", "toon") == "toon" and len(mesh.images) > n_img and not getattr(mesh, "_face_enhanced", False):
                 texproj.toonify_model(mesh, log=lambda t: None, only={len(mesh.images) - 1}, face=True)
+            if s.get("matchskin", True):
+                try:
+                    import numpy as np
+                    fm_ = getattr(mesh, "_face_marks", None) or {}
+                    if "eye_L" in fm_:
+                        eyz_ = float(0.5 * (fm_["eye_L"][1] + fm_["eye_R"][1]))
+                        texproj.match_head_skin(mesh, np.array([head_c[0], eyz_ - 0.3 * head_r, head_c[2]]), head_r, log=lambda t: status(pid, log=t))
+                except Exception as ex:
+                    status(pid, log=f"(頭の肌の色合わせはスキップ: {ex})")
         except Exception as e:
             status(pid, log=f"顔の高精細化をスキップ: {e}")
         if locals().get("new_face") and s.get("restyle", False):   # (off: the rebuilt hair and jewellery still look worse than the generated ones)

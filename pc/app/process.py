@@ -842,7 +842,15 @@ def mirror_side_view(model, head_c, head_r, mid_x, eye_y, log=print):
     dz_map = None
     fpr = [q for q in prims if q.material is not None and (model.materials[q.material].get("name") or "") == "mf_face"]
     if fpr:
-        FP = np.concatenate([q.pos[q.idx.reshape(-1, 3)].mean(1) for q in fpr]).astype(float)
+        # (only what stays of it there: its parts turned to the side are replaced by the other side's below)
+        FPs = []
+        for q in fpr:
+            T3 = q.pos[q.idx.reshape(-1, 3)].astype(float); cq = T3.mean(1)
+            nq = np.cross(T3[:, 1] - T3[:, 0], T3[:, 2] - T3[:, 0]); nq /= np.linalg.norm(nq, axis=1, keepdims=True) + 1e-12
+            adq = np.abs(cq[:, 0] - mid_x)
+            frq = (nq[:, 2] > 0.45) & (adq < 0.8 * head_r) & (cq[:, 1] > eye_y - 0.55 * head_r) & (cq[:, 2] > zf - 0.35 * head_r)
+            FPs.append(cq[frq | (np.abs(nq[:, 0]) <= 0.6)])
+        FP = np.concatenate(FPs)
         FP = FP[np.sign(FP[:, 0] - mid_x) == bad]
         if len(FP) > 30:
             ng = 64
@@ -854,11 +862,204 @@ def mirror_side_view(model, head_c, head_r, mid_x, eye_y, log=print):
             has = _nd.binary_closing(has, iterations=1)
             idx_ = _nd.distance_transform_edt(~np.isfinite(Zd), return_distances=False, return_indices=True)
             dz_map = (Zd[tuple(idx_)], has, gx0, gx1, gy0, gy1, ng)
+    # what the drawn face covers on the broken side, seen from the front (what stays of it there), as a fine grid
+    cov_map = None
+    if fpr:
+        cs = 0.01 * head_r; cx0 = mid_x - 1.3 * head_r; cy0 = eye_y - 1.3 * head_r
+        nW = int(2.6 * head_r / cs) + 1; nH = int(2.3 * head_r / cs) + 1
+        Cv = np.zeros((nH, nW), bool)
+        for q in fpr:
+            T3 = q.pos[q.idx.reshape(-1, 3)].astype(float); cq = T3.mean(1)
+            nq = np.cross(T3[:, 1] - T3[:, 0], T3[:, 2] - T3[:, 0]); nq /= np.linalg.norm(nq, axis=1, keepdims=True) + 1e-12
+            adq = np.abs(cq[:, 0] - mid_x)
+            frq = (nq[:, 2] > 0.45) & (adq < 0.8 * head_r) & (cq[:, 1] > eye_y - 0.55 * head_r) & (cq[:, 2] > zf - 0.35 * head_r)
+            st = (frq | (np.abs(nq[:, 0]) <= 0.6)) & (np.sign(cq[:, 0] - mid_x) == bad)
+            for t in T3[st]:
+                xs = (t[:, 0] - cx0) / cs; ys = (t[:, 1] - cy0) / cs
+                x0_, x1_ = int(max(np.floor(xs.min()), 0)), int(min(np.ceil(xs.max()), nW - 1))
+                y0_, y1_ = int(max(np.floor(ys.min()), 0)), int(min(np.ceil(ys.max()), nH - 1))
+                if x1_ < x0_ or y1_ < y0_:
+                    continue
+                gx, gy = np.meshgrid(np.arange(x0_, x1_ + 1) + 0.5, np.arange(y0_, y1_ + 1) + 0.5)
+                dd_ = (ys[1] - ys[2]) * (xs[0] - xs[2]) + (xs[2] - xs[1]) * (ys[0] - ys[2])
+                if abs(dd_) < 1e-9:
+                    continue
+                A_ = ((ys[1] - ys[2]) * (gx - xs[2]) + (xs[2] - xs[1]) * (gy - ys[2])) / dd_
+                B_ = ((ys[2] - ys[0]) * (gx - xs[2]) + (xs[0] - xs[2]) * (gy - ys[2])) / dd_
+                Cv[y0_:y1_ + 1, x0_:x1_ + 1] |= (A_ >= -0.02) & (B_ >= -0.02) & (1 - A_ - B_ >= -0.02)
+        cov_map = (Cv, cx0, cy0, cs)
     cut = copied = 0
+    decal_z = os.environ.get("MF_DECALZ", "0") == "1"
+    # The drawn face is laid on from the front: its picture coordinates are a straight projection of x and y.
+    # Its broken half is then rebuilt as the clean half's surface, mirrored, with the picture projected onto it
+    # anew - the drawing (eye, cheek, outline) is exactly where it was seen from the front, and the shape
+    # round the cheek is the clean side's. Only a strip down the middle as far as just past the nose stays as
+    # it is (the nose can sit off the middle); its depth there is eased into the mirrored side's.
+    proj_done = set()
+    if fpr and os.environ.get("MF_DECALMODE", "proj") == "proj":
+        tip_ = getattr(model, "_nose_tip", None)
+        noff = 0.0 if tip_ is None else max(0.0, bad * (float(tip_[0]) - mid_x))
+        if noff > 0.35 * head_r:
+            noff = 0.0
+        b0 = max(0.25 * head_r, noff + 0.2 * head_r)
+        ov = 0.05 * head_r                                      # (overlap: both there)
+        from scipy.interpolate import LinearNDInterpolator
+        for q in fpr:
+            Q = q.pos.astype(float); F = q.idx.reshape(-1, 3)
+            if q.uv is None or len(Q) < 30:
+                continue
+            A_ = np.c_[Q[:, 0], Q[:, 1], np.ones(len(Q))]
+            cu, *_ = np.linalg.lstsq(A_, q.uv[:, 0].astype(float), rcond=None)
+            cv, *_ = np.linalg.lstsq(A_, q.uv[:, 1].astype(float), rcond=None)
+            err = max(np.abs(A_ @ cu - q.uv[:, 0]).max(), np.abs(A_ @ cv - q.uv[:, 1]).max())
+            if err > 2e-3:
+                if os.environ.get("MF_DEBUG"):
+                    log(f"DBG decal not a front projection (err {err:.4f}) - old way")
+                continue
+            d = Q[:, 0] - mid_x
+            g = np.sign(d) == -bad
+            # (the middle strip's depth eased into the clean side's mirrored, so it meets the rebuilt half)
+            Gm = Q[g].copy(); Gm[:, 0] = 2 * mid_x - Gm[:, 0]
+            key = np.round(Gm[:, :2] / (0.004 * head_r)).astype(int)
+            order = np.lexsort((-Gm[:, 2], key[:, 1], key[:, 0]))
+            ks = key[order]; first = np.ones(len(order), bool); first[1:] = np.any(ks[1:] != ks[:-1], axis=1)
+            Gm = Gm[order[first]]
+            f_ = LinearNDInterpolator(Gm[:, :2], Gm[:, 2])
+            bi = np.where(bad * d > 0)[0]
+            zt = f_(Q[bi, :2]); okz = np.isfinite(zt)
+            w0 = noff + 0.03 * head_r
+            w = np.clip((bad * d[bi] - w0) / max(b0 - ov - w0, 1e-6), 0, 1)
+            Q[bi[okz], 2] += w[okz] * (zt[okz] - Q[bi[okz], 2])
+            cF = Q[F].mean(1); dF = bad * (cF[:, 0] - mid_x)
+            # (where both lie - a narrow band, so no gap opens at the seam - the rebuilt half lies a hair
+            #  behind: two sheets at the same depth would flicker into each other as ragged triangles)
+            kill_ = dF > b0
+            src_ = (-dF) > b0 - ov
+            Fs = F[src_]
+            u = np.unique(Fs); re = -np.ones(len(Q), int); re[u] = np.arange(len(u))
+            V = Q[u].copy(); V[:, 0] = 2 * mid_x - V[:, 0]
+            inband = bad * (V[:, 0] - mid_x) < b0 + 0.02 * head_r
+            V[inband, 2] -= 0.006 * head_r * np.clip((b0 + 0.02 * head_r - bad * (V[inband, 0] - mid_x)) / (0.02 * head_r), 0, 1)
+            off = len(Q)
+            UVn = np.c_[np.c_[V[:, 0], V[:, 1], np.ones(len(V))] @ cu, np.c_[V[:, 0], V[:, 1], np.ones(len(V))] @ cv]
+            # (beyond where the broken half's drawing reached - the clean half's cheek reaches further round -
+            #  the drawing there is hair or background: those points show the clean half's own picture,
+            #  mirrored, which is skin)
+            if os.environ.get("MF_PROJOUT", "1") == "1":
+                cs_ = 0.01 * head_r; cx0_ = mid_x - 1.4 * head_r; cy0_ = eye_y - 1.4 * head_r
+                nW_ = int(2.8 * head_r / cs_) + 1; nH_ = int(2.4 * head_r / cs_) + 1
+                Cv_ = np.zeros((nH_, nW_), bool)
+                for t in Q[F[bad * (cF[:, 0] - mid_x) > 0]]:
+                    xs = (t[:, 0] - cx0_) / cs_; ys = (t[:, 1] - cy0_) / cs_
+                    x0_, x1_ = int(max(np.floor(xs.min()), 0)), int(min(np.ceil(xs.max()), nW_ - 1))
+                    y0_, y1_ = int(max(np.floor(ys.min()), 0)), int(min(np.ceil(ys.max()), nH_ - 1))
+                    if x1_ < x0_ or y1_ < y0_:
+                        continue
+                    gx, gy = np.meshgrid(np.arange(x0_, x1_ + 1) + 0.5, np.arange(y0_, y1_ + 1) + 0.5)
+                    dd_ = (ys[1] - ys[2]) * (xs[0] - xs[2]) + (xs[2] - xs[1]) * (ys[0] - ys[2])
+                    if abs(dd_) < 1e-9:
+                        continue
+                    A2 = ((ys[1] - ys[2]) * (gx - xs[2]) + (xs[2] - xs[1]) * (gy - ys[2])) / dd_
+                    B2 = ((ys[2] - ys[0]) * (gx - xs[2]) + (xs[0] - xs[2]) * (gy - ys[2])) / dd_
+                    Cv_[y0_:y1_ + 1, x0_:x1_ + 1] |= (A2 >= 0) & (B2 >= 0) & (1 - A2 - B2 >= 0)
+                from scipy import ndimage as _nd2
+                Cv_ = _nd2.binary_erosion(Cv_, iterations=1)
+                ix_ = np.clip(((V[:, 0] - cx0_) / cs_).astype(int), 0, nW_ - 1); iy_ = np.clip(((V[:, 1] - cy0_) / cs_).astype(int), 0, nH_ - 1)
+                # (the picture there: what lies beyond the broken half's reach - hair or background in the
+                #  drawing - is painted the face's skin; only the rebuilt half's points beyond it show it)
+                try:
+                    import io as _io
+                    from PIL import Image as _Im
+                    from . import texproj as _tp2
+                    si_ = _tp2._image_of(model, q)
+                    TT = np.asarray(_Im.open(_io.BytesIO(model.image_bytes[si_])).convert("RGB")).astype(np.float32) / 255
+                    th_, tw_ = TT.shape[:2]
+                    vv, uu = np.mgrid[0:th_, 0:tw_]
+                    U_ = (uu + 0.5) / tw_; Vv_ = (vv + 0.5) / th_
+                    Xp = (U_ - cu[2] - cu[1] * 0) / cu[0] if abs(cu[1]) < 1e-6 else None
+                    Yp = (Vv_ - cv[2]) / cv[1] if abs(cv[0]) < 1e-6 else None
+                    if Xp is not None and Yp is not None:
+                        gxi = np.clip(((Xp - cx0_) / cs_).astype(int), 0, nW_ - 1); gyi = np.clip(((Yp - cy0_) / cs_).astype(int), 0, nH_ - 1)
+                        reach = Cv_[gyi, gxi] | (bad * (Xp - mid_x) <= b0 - ov)
+                        labT = _tp2._srgb2lab(TT.reshape(-1, 3)).reshape(TT.shape)
+                        Qk = Q[(np.abs(Q[:, 0] - mid_x) < 0.4 * head_r) & (Q[:, 1] < eye_y - 0.25 * head_r) & (Q[:, 1] > eye_y - 0.6 * head_r)]
+                        if len(Qk) > 3:
+                            uvk = np.c_[np.c_[Qk[:, 0], Qk[:, 1], np.ones(len(Qk))] @ cu, np.c_[Qk[:, 0], Qk[:, 1], np.ones(len(Qk))] @ cv]
+                            sk_ = TT[np.clip((uvk[:, 1] * th_).astype(int), 0, th_ - 1), np.clip((uvk[:, 0] * tw_).astype(int), 0, tw_ - 1)]
+                            skc = np.median(sk_, axis=0); skl = _tp2._srgb2lab(skc[None])[0]
+                            notskin = np.linalg.norm(labT - skl[None, None], axis=-1) > 12
+                            fix = ~reach & notskin & (bad * (Xp - mid_x) > 0) & (Yp < eye_y - 0.3 * head_r) & (Yp > eye_y - 1.3 * head_r)
+                            if fix.any():
+                                TT[fix] = skc
+                                b_ = _io.BytesIO(); _Im.fromarray((np.clip(TT, 0, 1) * 255 + 0.5).astype(np.uint8)).save(b_, "PNG")
+                                model.image_bytes[si_] = b_.getvalue(); model.images[si_]["mimeType"] = "image/png"
+                                if os.environ.get("MF_DEBUG"):
+                                    log(f"DBG beyond the drawn half painted skin: {int(fix.sum())} texels")
+                except Exception as ex_:
+                    if os.environ.get("MF_DEBUG"):
+                        log(f"DBG beyond-paint failed: {ex_}")
+            q.pos = np.concatenate([Q, V]).astype(np.float32)
+            q.uv = np.concatenate([q.uv, UVn.astype(q.uv.dtype)])
+            if q.nrm is not None:
+                Nn = q.nrm[u].copy(); Nn[:, 0] *= -1; q.nrm = np.concatenate([q.nrm, Nn])
+            for attr in ("uv1", "tan", "col"):
+                a_ = getattr(q, attr, None)
+                if a_ is not None:
+                    setattr(q, attr, np.concatenate([a_, a_[u]]))
+            q.idx = np.concatenate([F[~kill_], (re[Fs] + off)[:, ::-1]]).reshape(-1).astype(np.uint32)
+            # (normals of the eased strip from its new shape)
+            if q.nrm is not None:
+                Qn = q.pos.astype(float); Fn = q.idx.reshape(-1, 3)
+                fn_ = np.cross(Qn[Fn[:, 1]] - Qn[Fn[:, 0]], Qn[Fn[:, 2]] - Qn[Fn[:, 0]])
+                Nn = np.zeros_like(Qn)
+                for kk in range(3):
+                    np.add.at(Nn, Fn[:, kk], fn_)
+                Nn /= np.linalg.norm(Nn, axis=1, keepdims=True) + 1e-12
+                mv = np.zeros(len(Qn), bool); mv[bi[okz & (w > 0)]] = True
+                sg_ = np.sign(np.einsum("ij,ij->i", Nn, q.nrm.astype(float))); sg_[sg_ == 0] = 1
+                q.nrm[mv] = (Nn * sg_[:, None])[mv].astype(np.float32)
+            proj_done.add(id(q)); cut += int(kill_.sum()); copied += int(src_.sum())
+            if os.environ.get("MF_DEBUG"):
+                log(f"DBG decal rebuilt by projection: strip {b0 / head_r:.2f}r (nose {noff / head_r:.2f}r), cut {int(kill_.sum())} copied {int(src_.sum())}")
+    if decal_z and fpr:
+        # the drawn face keeps its triangles and its picture; on the broken side only its depth is set to the
+        # clean side's, mirrored (x and y stay, so the front view is the same). Its outline then wraps round the
+        # cheek as on the clean side, over the mirrored head, instead of stopping short of it or being cut.
+        from scipy.interpolate import LinearNDInterpolator
+        for q in fpr:
+            Q = q.pos.astype(float); d = Q[:, 0] - mid_x
+            g = np.sign(d) == -bad
+            if g.sum() < 30:
+                continue
+            Gm = Q[g].copy(); Gm[:, 0] = 2 * mid_x - Gm[:, 0]
+            # (the front surface: where the sheet doubles back, the nearest layer)
+            key = np.round(Gm[:, :2] / (0.004 * head_r)).astype(int)
+            order = np.lexsort((-Gm[:, 2], key[:, 1], key[:, 0]))
+            ks = key[order]; first = np.ones(len(order), bool); first[1:] = np.any(ks[1:] != ks[:-1], axis=1)
+            Gm = Gm[order[first]]
+            f = LinearNDInterpolator(Gm[:, :2], Gm[:, 2])
+            b = np.where(np.sign(d) == bad)[0]
+            zt = f(Q[b, :2])
+            okz = np.isfinite(zt)
+            w = np.clip((np.abs(d[b]) - float(os.environ.get('MF_DZ0', '0.08')) * head_r) / (float(os.environ.get('MF_DZW', '0.15')) * head_r), 0, 1)
+            Q[b[okz], 2] = Q[b[okz], 2] + w[okz] * (zt[okz] - Q[b[okz], 2])
+            q.pos = Q.astype(np.float32)
+            F = q.idx.reshape(-1, 3)
+            if q.nrm is not None:
+                fn_ = np.cross(Q[F[:, 1]] - Q[F[:, 0]], Q[F[:, 2]] - Q[F[:, 0]])
+                Nn = np.zeros_like(Q)
+                for kk in range(3):
+                    np.add.at(Nn, F[:, kk], fn_)
+                Nn /= np.linalg.norm(Nn, axis=1, keepdims=True) + 1e-12
+                sg_ = np.sign(np.einsum("ij,ij->i", Nn, q.nrm)); sg_[sg_ == 0] = 1
+                mv = np.zeros(len(Q), bool); mv[b[okz]] = True
+                q.nrm[mv] = (Nn * sg_[:, None])[mv].astype(np.float32)
+            if os.environ.get("MF_DEBUG"):
+                log(f"DBG decal depth mirrored on {int(okz.sum())}/{len(b)} points")
     for p in prims:
         nm = (model.materials[p.material].get("name") or "") if p.material is not None else ""
         F = p.idx.reshape(-1, 3)
-        if not len(F):
+        if not len(F) or id(p) in proj_done:
             continue
         P3 = p.pos[F].astype(float)
         c = P3.mean(1); dx = c[:, 0] - mid_x; ad = np.abs(dx)
@@ -873,8 +1074,68 @@ def mirror_side_view(model, head_c, head_r, mid_x, eye_y, log=print):
             # what the front view shows stays the drawing's own: the drawn face, and the fringe facing the front
             # over the face (copied over, the other side's fringe would hang across this side's eye)
             frontish = (fn[:, 2] > 0.45) & (ad < 0.8 * head_r) & (c[:, 1] > eye_y - 0.55 * head_r) & (c[:, 2] > zf - 0.35 * head_r)
-            if nm == "mf_face":
-                reg &= ~frontish & (np.abs(fn[:, 0]) > 0.6)          # (only its parts turned to the side)
+            ir_k = getattr(model, "_irises", None)
+            if nm == "mf_face" and ir_k is not None and os.environ.get("MF_DECALSPLIT", "1") == "1":
+                # the drawn face on the broken side keeps only its own eye and the middle (nose, mouth); all the
+                # rest of that half - the cheek round to the outline, the jaw - is the clean half's, mirrored. The
+                # broken half's cheek stops short of the outline or lies off the head, and from an angle shows
+                # the head's own skin beyond a hard edge.
+                eb_ = np.asarray(ir_k[1] if ir_k[1][0] > ir_k[0][0] else ir_k[0], float)
+                if bad == -1:
+                    eb_ = np.asarray(ir_k[0] if ir_k[1][0] > ir_k[0][0] else ir_k[1], float)
+                ew_ = 0.5 * abs(ir_k[1][0] - ir_k[0][0])
+                def keep_zone(X, Y):
+                    eyez = ((X - eb_[0]) / (0.85 * ew_)) ** 2 + ((Y - (eb_[1] + 0.15 * ew_)) / (0.8 * ew_)) ** 2 < 1
+                    midz = np.abs(X - mid_x) < 0.22 * head_r
+                    return eyez | midz
+                mxk = 2 * mid_x - c[:, 0]
+                kept_b = (np.sign(dx) == bad) & keep_zone(c[:, 0], c[:, 1])
+                if os.environ.get("MF_DECALKEEP", "1") == "1":
+                    kept_b = np.sign(dx) == bad
+                # (where the kept part does not reach - the broken half is narrower - the clean half's fills in)
+                cs_ = 0.01 * head_r; cx0_ = mid_x - 1.3 * head_r; cy0_ = eye_y - 1.3 * head_r
+                nW_ = int(2.6 * head_r / cs_) + 1; nH_ = int(2.3 * head_r / cs_) + 1
+                Cv_ = np.zeros((nH_, nW_), bool)
+                for t in P3[kept_b]:
+                    xs = (t[:, 0] - cx0_) / cs_; ys = (t[:, 1] - cy0_) / cs_
+                    x0_, x1_ = int(max(np.floor(xs.min()), 0)), int(min(np.ceil(xs.max()), nW_ - 1))
+                    y0_, y1_ = int(max(np.floor(ys.min()), 0)), int(min(np.ceil(ys.max()), nH_ - 1))
+                    if x1_ < x0_ or y1_ < y0_:
+                        continue
+                    gx, gy = np.meshgrid(np.arange(x0_, x1_ + 1) + 0.5, np.arange(y0_, y1_ + 1) + 0.5)
+                    dd_ = (ys[1] - ys[2]) * (xs[0] - xs[2]) + (xs[2] - xs[1]) * (ys[0] - ys[2])
+                    if abs(dd_) < 1e-9:
+                        continue
+                    A_ = ((ys[1] - ys[2]) * (gx - xs[2]) + (xs[2] - xs[1]) * (gy - ys[2])) / dd_
+                    B_ = ((ys[2] - ys[0]) * (gx - xs[2]) + (xs[0] - xs[2]) * (gy - ys[2])) / dd_
+                    Cv_[y0_:y1_ + 1, x0_:x1_ + 1] |= (A_ >= -0.02) & (B_ >= -0.02) & (1 - A_ - B_ >= -0.02)
+                hit_ = np.zeros(len(F))
+                for P_ in (P3[:, 0], P3[:, 1], P3[:, 2], c):
+                    fx_ = np.clip(((2 * mid_x - P_[:, 0] - cx0_) / cs_).astype(int), 0, nW_ - 1)
+                    fy_ = np.clip(((P_[:, 1] - cy0_) / cs_).astype(int), 0, nH_ - 1)
+                    hit_ += Cv_[fy_, fx_]
+                if os.environ.get("MF_DECALKEEP", "1") == "1":
+                    # (all of the broken half stays - its depth already set to the clean half's - and only where
+                    #  it does not reach does the clean half's fill in: no seam through the drawing)
+                    reg = (np.sign(dx) == -bad) & (hit_ < 2)
+                else:
+                    reg = (np.sign(dx) == bad) & ~keep_zone(c[:, 0], c[:, 1]) | \
+                          (np.sign(dx) == -bad) & (~keep_zone(mxk, c[:, 1]) | (hit_ < 2))
+            elif nm == "mf_face":
+                side_ = (np.abs(fn[:, 0]) > 0.6) & ~frontish          # (only its parts turned to the side)
+                # (and where the drawn face reaches further round the cheek on the clean side than on the
+                #  broken one, that part too: without it the broken side's cheek shows the head's own skin
+                #  beyond a hard edge where the drawing stops)
+                if cov_map is not None:
+                    Cv, cx0, cy0, cs = cov_map
+                    hit = np.zeros(len(F))
+                    for P_ in (P3[:, 0], P3[:, 1], P3[:, 2], c):
+                        fx_ = np.clip(((2 * mid_x - P_[:, 0] - cx0) / cs).astype(int), 0, Cv.shape[1] - 1)
+                        fy_ = np.clip(((P_[:, 1] - cy0) / cs).astype(int), 0, Cv.shape[0] - 1)
+                        hit += Cv[fy_, fx_]
+                    gap_ = (hit < 2) & (np.sign(dx) == -bad) & (c[:, 1] > eye_y - 1.0 * head_r)
+                    side_ |= gap_
+                reg &= side_
             elif os.environ.get("MF_KEEPFRINGE", "0") == "1":
                 reg &= ~frontish
         else:
@@ -886,23 +1147,44 @@ def mirror_side_view(model, head_c, head_r, mid_x, eye_y, log=print):
         kill = reg & (np.sign(dx) == bad)
         src = reg & (np.sign(dx) == -bad)
         # (a held ball - blue/grey, not hair or skin - is never copied or cut; it is rebuilt on its own later)
+        # (each face's own colour, from its own picture: the nearest coloured point can be the ball's for a cheek
+        #  right behind it, and that cheek then is neither cut nor copied - a hole on the other side)
+        img_ = None
+        si_ = _tp._image_of(model, p)
+        if si_ is not None:
+            try:
+                from PIL import Image as _Im
+                import io as _io
+                img_ = np.asarray(_Im.open(_io.BytesIO(model.image_bytes[si_])).convert("RGB"))
+            except Exception:
+                img_ = None
         for arr in (kill, src):
             if arr.any():
-                j = np.where(arr)[0]; _, nn_ = trc.query(c[j]); lab_ = Ls_[nn_]
+                j = np.where(arr)[0]
+                if img_ is not None:
+                    uvc = p.uv[F[j]].astype(float).mean(1)
+                    hh, ww = img_.shape[:2]
+                    cc_ = img_[np.clip((uvc[:, 1] * hh).astype(int), 0, hh - 1), np.clip((uvc[:, 0] * ww).astype(int), 0, ww - 1)] / 255.0
+                    lab_ = _tp._srgb2lab(cc_)
+                else:
+                    _, nn_ = trc.query(c[j]); lab_ = Ls_[nn_]
                 # (steel blue of a ball, not the cyan of gems: a gem is strongly green-blue)
                 arr[j[(lab_[:, 2] < -8) & (lab_[:, 1] > -14)]] = False
+        if os.environ.get("MF_DEBUG") and nm == "mf_face":
+            log(f"DBG decal after colour: kill {int(kill.sum())} src {int(src.sum())} (reg {int(reg.sum())})")
         # (low down - the choker - jewellery is left alone: its middle piece would be cut in two)
         low_ = c[:, 1] < eye_y - 0.75 * head_r
         # (nor anything under the chin round the neck: the choker's middle is not mirrored)
         neck_ = (low_ & (ad < 0.6 * head_r)) | ((c[:, 1] < eye_y - 0.8 * head_r) & (c[:, 2] > head_c[2] + 0.5 * head_r))   # (and a held ball in front)
         # (out in front of the jaw's sides nothing belongs to the head: a ball held up beside the face)
-        neck_ |= (c[:, 1] < eye_y - 0.4 * head_r) & (ad > 0.55 * head_r) & (c[:, 2] > zf - 0.15 * head_r)
+        if nm != "mf_face":                                    # (the drawn face is never a ball)
+            neck_ |= (c[:, 1] < eye_y - 0.4 * head_r) & (ad > 0.55 * head_r) & (c[:, 2] > zf - 0.15 * head_r)
         kill &= ~neck_; src &= ~neck_
         if os.environ.get("MF_SIDEMODE", "all") != "all":
             for arr in (kill, src):
                 if arr.any():
                     j = np.where(arr)[0]; arr[j[jewel(c[j])]] = False
-        if src.any() and dz_map is not None:
+        if src.any() and dz_map is not None and nm != "mf_face" and not proj_done:
             Zd_, has_, gx0, gx1, gy0, gy1, ng = dz_map
             js = np.where(src)[0]
             mc = c[js].copy(); mc[:, 0] = 2 * mid_x - mc[:, 0]
@@ -910,6 +1192,8 @@ def mirror_side_view(model, head_c, head_r, mid_x, eye_y, log=print):
             zd_ = _nd.map_coordinates(Zd_, [fy, fx], order=1)
             under = has_[fy.round().astype(int), fx.round().astype(int)] & (np.abs(mc[:, 2] - zd_) < 0.04 * head_r)
             src[js[under]] = False
+        if os.environ.get("MF_DEBUG"):
+            log(f"DBG mirror {nm or '-'}: kill {int(kill.sum())} src {int(src.sum())} of {len(F)}")
         newF = F[~kill]
         if src.any():
             Fs = F[src]
@@ -1017,7 +1301,7 @@ def mirror_side_view(model, head_c, head_r, mid_x, eye_y, log=print):
                     if mv.sum() < 10:
                         continue
                     e = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
-                    for _ in range(int(os.environ.get("MF_ZSM", "25"))):
+                    for _ in range(int(os.environ.get("MF_ZSM", "0" if proj_done else "25"))):
                         acc = np.zeros(len(Q)); deg = np.zeros(len(Q))
                         np.add.at(acc, e[:, 0], Q[e[:, 1], 2]); np.add.at(acc, e[:, 1], Q[e[:, 0], 2])
                         np.add.at(deg, e[:, 0], 1); np.add.at(deg, e[:, 1], 1)
@@ -1094,3 +1378,95 @@ def drawn_iris_centres(model, eye_y=None, head_r=None):
     if abs(out[0][1] - out[1][1]) > 0.5 * abs(out[1][0] - out[0][0]):
         return None
     return out
+
+
+def sink_under_face(model, head_c, head_r, mid_x, eye_y, log=print):
+    """Pieces of the head's own skin lying just in front of the drawn face (they poke through it as ragged
+    lighter or darker patches on the cheeks and jaw, from the front and from an angle) are pushed in just
+    behind it. Only skin-coloured pieces close to it: hair hanging in front of the face stays."""
+    import io as _io
+    from PIL import Image as _Im
+    from . import texproj as _tp
+    fp = [q for q in model.prims if q.material is not None and (model.materials[q.material].get("name") or "") == "mf_face"]
+    if not fp:
+        return 0
+    cs = 0.01 * head_r; cx0 = mid_x - 1.4 * head_r; cy0 = eye_y - 1.4 * head_r
+    nW = int(2.8 * head_r / cs) + 1; nH = int(2.4 * head_r / cs) + 1
+    Z = np.full((nH, nW), -np.inf)
+    for q in fp:
+        for t in q.pos[q.idx.reshape(-1, 3)].astype(float):
+            xs = (t[:, 0] - cx0) / cs; ys = (t[:, 1] - cy0) / cs
+            x0_, x1_ = int(max(np.floor(xs.min()), 0)), int(min(np.ceil(xs.max()), nW - 1))
+            y0_, y1_ = int(max(np.floor(ys.min()), 0)), int(min(np.ceil(ys.max()), nH - 1))
+            if x1_ < x0_ or y1_ < y0_:
+                continue
+            gx, gy = np.meshgrid(np.arange(x0_, x1_ + 1) + 0.5, np.arange(y0_, y1_ + 1) + 0.5)
+            dd = (ys[1] - ys[2]) * (xs[0] - xs[2]) + (xs[2] - xs[1]) * (ys[0] - ys[2])
+            if abs(dd) < 1e-9:
+                continue
+            A = ((ys[1] - ys[2]) * (gx - xs[2]) + (xs[2] - xs[1]) * (gy - ys[2])) / dd
+            B = ((ys[2] - ys[0]) * (gx - xs[2]) + (xs[0] - xs[2]) * (gy - ys[2])) / dd
+            C = 1 - A - B
+            m = (A >= 0) & (B >= 0) & (C >= 0)
+            z = A * t[0, 2] + B * t[1, 2] + C * t[2, 2]
+            sub = Z[y0_:y1_ + 1, x0_:x1_ + 1]
+            sub[m] = np.maximum(sub[m], z[m])
+    inside = np.isfinite(Z)
+    from scipy import ndimage as nd
+    # (a little beyond its outline too, at its edge's depth: the head's skin poking out between the jagged
+    #  edge's points is what makes the outline ragged)
+    dil = int(os.environ.get("MF_SINKDIL", "0"))
+    if dil > 0:
+        idx_ = nd.distance_transform_edt(~inside, return_distances=False, return_indices=True)
+        Z = Z[tuple(idx_)]
+        inside = nd.binary_dilation(inside, iterations=dil)
+    else:
+        inside = nd.binary_erosion(inside, iterations=2)
+    # the skin colour: the drawn face's middle
+    skin = None
+    try:
+        q = fp[0]; si = _tp._image_of(model, q)
+        img = np.asarray(_Im.open(_io.BytesIO(model.image_bytes[si])).convert("RGB")).astype(float) / 255
+        Q = q.pos.astype(float); k = (np.abs(Q[:, 0] - mid_x) < 0.4 * head_r) & (Q[:, 1] < eye_y - 0.25 * head_r) & (Q[:, 1] > eye_y - 0.6 * head_r)
+        uv = q.uv[k].astype(float)
+        cc = img[np.clip((uv[:, 1] * img.shape[0]).astype(int), 0, img.shape[0] - 1), np.clip((uv[:, 0] * img.shape[1]).astype(int), 0, img.shape[1] - 1)]
+        skin = np.median(_tp._srgb2lab(cc), axis=0)
+    except Exception:
+        pass
+    moved = 0
+    for p in model.prims:
+        nm = (model.materials[p.material].get("name") or "") if p.material is not None else ""
+        if nm == "mf_face" or nm.startswith(("orb", "tmpl_", "legs_")) or p.uv is None:
+            continue
+        Q = p.pos.astype(float)
+        ix = ((Q[:, 0] - cx0) / cs).astype(int); iy = ((Q[:, 1] - cy0) / cs).astype(int)
+        ok = (ix >= 0) & (ix < nW) & (iy >= 0) & (iy < nH) & (Q[:, 1] < eye_y + 0.1 * head_r)
+        if not ok.any():
+            continue
+        j = np.where(ok)[0]
+        j = j[inside[iy[j], ix[j]]]
+        if not len(j):
+            continue
+        zd = Z[iy[j], ix[j]]
+        over = Q[j, 2] - zd
+        near = (over > -0.012 * head_r) & (over < float(os.environ.get("MF_SINKD", "0.08")) * head_r)
+        j = j[near]; zd = zd[near]
+        if not len(j):
+            continue
+        if skin is not None:
+            si = _tp._image_of(model, p)
+            if si is None:
+                continue
+            img = np.asarray(_Im.open(_io.BytesIO(model.image_bytes[si])).convert("RGB")).astype(float) / 255
+            uv = p.uv[j].astype(float)
+            cc = img[np.clip((uv[:, 1] * img.shape[0]).astype(int), 0, img.shape[0] - 1), np.clip((uv[:, 0] * img.shape[1]).astype(int), 0, img.shape[1] - 1)]
+            lab = _tp._srgb2lab(cc)
+            sk = np.linalg.norm(lab[:, 1:] - skin[1:], axis=1) < 22
+            j = j[sk]; zd = zd[sk]
+        if not len(j):
+            continue
+        Q[j, 2] = zd - 0.015 * head_r
+        p.pos = Q.astype(np.float32); moved += len(j)
+    if moved:
+        log(f"顔の絵から突き出ていた頭の肌を絵の後ろへ下げました({moved} 点)")
+    return moved
