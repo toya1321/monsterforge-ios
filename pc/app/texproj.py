@@ -448,6 +448,7 @@ def project_views(model, views, log=print, mode="color"):
             nrm0 = np.cross(p.pos[F[tri, 1]] - p.pos[F[tri, 0]], p.pos[F[tri, 2]] - p.pos[F[tri, 0]])
         nrm0 /= np.linalg.norm(nrm0, axis=1, keepdims=True) + 1e-12
         acc = np.zeros((len(ty), 3)); wsum = np.zeros(len(ty)); wmax = np.zeros(len(ty))
+        accr = np.zeros((len(ty), 3)); wsr = np.zeros(len(ty)); wmr = np.zeros(len(ty))     # (clashes included)
         for pl in plans:
             nrm = nrm0 @ pl["R"].T; rgb = pl["rgb"]
             px, py, vis, seam = _lookup(pl, pos0)
@@ -473,6 +474,16 @@ def project_views(model, views, log=print, mode="color"):
             w = (nz ** 8) * vis * pl["wt"] * np.where(clash, 0.0, 1.0)
             facing = np.clip((nz - 0.25) / 0.35, 0, 1) * vis * np.where(clash, 0.0, 1.0)
             acc += pc * w[:, None]; wsum += w; wmax = np.maximum(wmax, facing)
+            # (the plain projection, without the shift that pulls the drawing onto the model's own marks: for
+            #  marks the model got wrong that shift drags the drawing's eyes into the wrong shape)
+            pxr, pyr, visr, seamr = _lookup(pl, pos0, use_flow=False)
+            visr = visr & ~seamr
+            fxr = np.clip(pxr - 0.5, 0, rgb.shape[1] - 1.001); fyr = np.clip(pyr - 0.5, 0, rgb.shape[0] - 1.001)
+            xr0 = fxr.astype(int); yr0 = fyr.astype(int); bx = (fxr - xr0)[:, None]; by = (fyr - yr0)[:, None]
+            pcr = (rgb[yr0, xr0] * (1 - bx) * (1 - by) + rgb[yr0, xr0 + 1] * bx * (1 - by) + rgb[yr0 + 1, xr0] * (1 - bx) * by +
+                   rgb[yr0 + 1, xr0 + 1] * bx * by)
+            wr = (nz ** 8) * visr * pl["wt"]
+            accr += pcr * wr[:, None]; wsr += wr; wmr = np.maximum(wmr, np.clip((nz - 0.25) / 0.35, 0, 1) * visr)
         A = np.zeros((th, tw, 3)); Ws = np.zeros((th, tw)); Wm = np.zeros((th, tw)); cnt = np.zeros((th, tw))
         np.add.at(A, (ty, txx), acc); np.add.at(Ws, (ty, txx), wsum); np.add.at(Wm, (ty, txx), np.minimum(wmax, 1)); np.add.at(cnt, (ty, txx), 1)
         newc = np.where(Ws[..., None] > 1e-6, A / np.maximum(Ws, 1e-9)[..., None], T)
@@ -520,6 +531,44 @@ def project_views(model, views, log=print, mode="color"):
             if worse.any():
                 T2[worse] = T[worse]
                 log(f"色合わせで絵から離れる {int(worse.sum())} 画素は元の色のままにしました")
+            # Colour matching can only recolour what the generator made. Where it drew something else - black
+            # blobs for eyes the drawing has as yellow rings with pupils, a smudge for a highlight - matching
+            # cannot bring the drawing back. Such spots - patches, clearly seen from the front, where even the
+            # matched colour is far from the drawing, not thin edges (a slight misalignment) - take the
+            # drawing's own picture.
+            if os.environ.get("MF_PATCHFIX", "1") == "1":
+                Ar = np.zeros((th, tw, 3)); Wsr = np.zeros((th, tw)); Wmr = np.zeros((th, tw))
+                np.add.at(Ar, (ty, txx), accr); np.add.at(Wsr, (ty, txx), wsr); np.add.at(Wmr, (ty, txx), np.minimum(wmr, 1))
+                newr = np.where(Wsr[..., None] > 1e-6, Ar / np.maximum(Wsr, 1e-9)[..., None], T)
+                Wbr = np.where(cnt > 0, Wmr / np.maximum(cnt, 1), 0)
+                Lr = _srgb2lab(np.clip(newr, 0, 1).reshape(-1, 3)).reshape(T.shape)
+                L2b = _srgb2lab(np.clip(T2, 0, 1).reshape(-1, 3)).reshape(T.shape)
+                dd = np.linalg.norm(L2b - Lr, axis=-1)
+                sure = (Wbr > 0.9) & (cnt > 0)
+                off = sure & (dd > float(os.environ.get("MF_PATCHDE", "32")))
+                off = ndimage.binary_opening(off, iterations=2)
+                if os.environ.get("MF_PATCHDBG"):
+                    np.savez(os.environ["MF_PATCHDBG"], dd=dd, sure=sure, off=off, newc=newr, T2=T2)
+                lab_, n_ = ndimage.label(off)
+                if n_:
+                    sizes = ndimage.sum(off, lab_, range(1, n_ + 1))
+                    lim_hi = 0.08 * max(int(sure.sum()), 1); lim_lo = max(40, 0.004 * int(sure.sum()))
+                    keep = np.zeros(n_ + 1, bool)
+                    for i_, sz in enumerate(sizes, 1):
+                        if lim_lo <= sz <= lim_hi:
+                            # (a patch lying wholly where the drawing is seen clearly, not one running off to
+                            #  where it is not: that is an outline mismatch)
+                            # (and round it the drawing and the model agree: the patch sits on the right spot,
+                            #  it is not something drawn in front of something else)
+                            ring = ndimage.binary_dilation(lab_ == i_, iterations=4) & ~ndimage.binary_dilation(lab_ == i_, iterations=1) & (cnt > 0)
+                            if ring.any() and sure[ring].mean() > 0.8 and np.median(dd[ring]) < 18:
+                                keep[i_] = True
+                    patch = keep[lab_]
+                    if patch.any():
+                        patch = ndimage.binary_dilation(patch, iterations=2) & sure
+                        a_ = ndimage.gaussian_filter(patch.astype(np.float32), 1.0)[..., None]
+                        T2 = T2 * (1 - a_) + np.clip(newr, 0, 1) * a_
+                        log(f"色合わせで直せない模様(目など) {int(keep.sum())} か所は元の絵の色にしました({int(patch.sum())} 画素)")
             b = io.BytesIO(); Image.fromarray((np.clip(T2, 0, 1) * 255 + 0.5).astype(np.uint8)).save(b, "PNG")
             model.image_bytes[s] = b.getvalue(); model.images[s]["mimeType"] = "image/png"
             log(f"テクスチャ {tw}x{th} の色を元の絵に合わせました(貼り付けなし)")

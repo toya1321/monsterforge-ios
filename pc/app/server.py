@@ -107,7 +107,7 @@ def model_for(pid, m, s):
     views = [(os.path.join(d, f), c, w) for f, c, w in VIEWS if f[:-4] in P]
     if not s.get("paint", True) or not views or "yaw_auto" not in s or s.get("yaw_conf", 0) < 1.08:
         return mesh
-    cdir = os.path.join(d, f"paint5_{s['yaw_auto']}_{int(bool(s.get('mirror_auto')))}_{s['up'].replace('-', 'n')}_{s.get('smooth', 2)}_{s.get('paintmode', 'color')}")
+    cdir = os.path.join(d, f"paint6_{s['yaw_auto']}_{int(bool(s.get('mirror_auto')))}_{s['up'].replace('-', 'n')}_{s.get('smooth', 2)}_{s.get('paintmode', 'color')}")
     idxs = [i for i, b in enumerate(mesh.image_bytes) if b is not None]
     if not (os.path.isdir(cdir) and all(os.path.exists(os.path.join(cdir, f"{i}.png")) for i in idxs)):
         status(pid, msg="元の絵の色をテクスチャに焼き込み中", log="元の絵の色をテクスチャに焼き込み(1〜2分)")
