@@ -1996,7 +1996,7 @@ def smooth_face_normals(model, centre, radius, front_z, log=print):
     sel = []
     for p in model.prims:
         nm = (model.materials[p.material].get("name") or "") if p.material is not None else ""
-        if nm.startswith(("orb", "tmpl_", "legs_")) or p.nrm is None:
+        if nm.startswith(("orb", "tmpl_", "legs_")) or p.nrm is None or nm == "mf_face":
             continue
         Q = p.pos.astype(float)
         m = (np.abs(Q[:, 0] - centre[0]) < 1.1 * radius) & (Q[:, 1] < centre[1] + 0.2 * radius) & \
@@ -2011,7 +2011,7 @@ def smooth_face_normals(model, centre, radius, front_z, log=print):
     out = P - (centre - np.array([0, 0, 0.6 * radius]))
     N *= np.where(np.einsum("ij,ij->i", N, out) < 0, -1, 1)[:, None]
     t = cKDTree(P)
-    r = float(os.environ.get("MF_NS", "0.09")) * radius
+    r = float(os.environ.get("MF_NS", "0.25")) * radius
     nb = t.query_ball_point(P, r)
     Ns = np.array([N[ii].mean(0) for ii in nb])
     Ns /= np.linalg.norm(Ns, axis=1, keepdims=True) + 1e-12
@@ -2046,6 +2046,21 @@ def smooth_face_normals(model, centre, radius, front_z, log=print):
         Nd = np.array([Nv[ii].mean(0) for ii in nbd])
         Nd /= np.linalg.norm(Nd, axis=1, keepdims=True) + 1e-12
         p.nrm = Nd.astype(np.float32)
+        # (the head's own skin right beside and under the drawn face's edge is shaded as the drawn face
+        #  there: lit differently, its pieces between the edge's points are the light and dark patches)
+        if os.environ.get("MF_NBLEND", "1") == "1":
+            Fd = p.idx.reshape(-1, 3)
+            Cd = Q[Fd].mean(1); Ncd = Nd[Fd].mean(1); Ncd /= np.linalg.norm(Ncd, axis=1, keepdims=True) + 1e-12
+            tdc = cKDTree(Cd)
+            rr = float(os.environ.get("MF_NBR", "0.3")) * radius
+            for q, i in sel:
+                X = q.pos[i].astype(float)
+                dd, jj = tdc.query(X, k=4)
+                wv = 1.0 / (dd + 1e-6); Nb = (Ncd[jj] * wv[..., None]).sum(1); Nb /= np.linalg.norm(Nb, axis=1, keepdims=True) + 1e-12
+                a = np.clip(1 - dd[:, 0] / rr, 0, 1)[:, None]
+                n0 = q.nrm[i].astype(float)
+                nn = n0 * (1 - a) + Nb * a; nn /= np.linalg.norm(nn, axis=1, keepdims=True) + 1e-12
+                q.nrm[i] = nn.astype(np.float32)
     log(f"顔まわりの陰影をなめらかにしました(角ばった面の境目をなくす、{len(P)} 点)")
     return len(P)
 
@@ -2107,7 +2122,7 @@ def match_head_skin(model, centre, radius, log=print):
         Xm = X[m]
         near = (Xm[:, 1] < centre[1] + 0.05 * radius) & (Xm[:, 1] > centre[1] - 1.1 * radius) & \
                (np.abs(Xm[:, 0] - centre[0]) < 1.05 * radius) & (Xm[:, 2] > centre[2] - 0.1 * radius)
-        strict = (np.linalg.norm(lab[:, 1:] - hsk[1:], axis=1) < 13) & (np.abs(lab[:, 0] - hsk[0]) < 18)
+        strict = (np.linalg.norm(lab[:, 1:] - hsk[1:], axis=1) < float(os.environ.get("MF_FLAB", "20"))) & (np.abs(lab[:, 0] - hsk[0]) < float(os.environ.get("MF_FLL", "40")))
         fl = (near & strict).astype(np.float32)[:, None]
         lab2 = lab2 * (1 - fl) + fskin[None] * fl
         C2 = _lab2srgb(lab2)

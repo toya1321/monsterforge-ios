@@ -324,6 +324,16 @@ def with_face(pid, mesh, m, s, markers):
                             process.sink_under_face(mesh, head_c, head_r, mid_, float(0.5 * (eL_[1] + eR_[1])), log=lambda t: status(pid, log=t))
                         except Exception as ex_:
                             status(pid, log=f"(肌の突き出し直しはスキップ: {ex_})")
+                    if s.get("dropfolds", False) and not os.environ.get("MF_NOFOLD"):
+                        try:
+                            process.drop_folds_beside_face(mesh, head_c, head_r, mid_, float(0.5 * (eL_[1] + eR_[1])), log=lambda t: status(pid, log=t))
+                        except Exception as ex_:
+                            status(pid, log=f"(折れ込み面の除去はスキップ: {ex_})")
+                    if s.get("cheeksmooth", False):
+                        try:
+                            process.smooth_cheek_surface(mesh, head_c, head_r, mid_, float(0.5 * (eL_[1] + eR_[1])), log=lambda t: status(pid, log=t))
+                        except Exception as ex_:
+                            status(pid, log=f"(頬の凹凸ならしはスキップ: {ex_})")
                     if s.get("cheeksym", False):
                       process.symmetrize_face(mesh, head_c, head_r, mid_, float(0.5 * (eL_[1] + eR_[1])),
                                             log=lambda t: status(pid, log=t))

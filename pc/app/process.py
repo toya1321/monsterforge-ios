@@ -902,7 +902,7 @@ def mirror_side_view(model, head_c, head_r, mid_x, eye_y, log=print):
         if noff > 0.35 * head_r:
             noff = 0.0
         b0 = max(0.25 * head_r, noff + 0.2 * head_r)
-        ov = 0.05 * head_r                                      # (overlap: both there)
+        ov = 0.1 * head_r                                       # (overlap: both there)
         from scipy.interpolate import LinearNDInterpolator
         for q in fpr:
             Q = q.pos.astype(float); F = q.idx.reshape(-1, 3)
@@ -1158,7 +1158,8 @@ def mirror_side_view(model, head_c, head_r, mid_x, eye_y, log=print):
                 img_ = np.asarray(_Im.open(_io.BytesIO(model.image_bytes[si_])).convert("RGB"))
             except Exception:
                 img_ = None
-        for arr in (kill, src):
+        held_out = None
+        for arr in (src, kill):
             if arr.any():
                 j = np.where(arr)[0]
                 if img_ is not None:
@@ -1169,7 +1170,39 @@ def mirror_side_view(model, head_c, head_r, mid_x, eye_y, log=print):
                 else:
                     _, nn_ = trc.query(c[j]); lab_ = Ls_[nn_]
                 # (steel blue of a ball, not the cyan of gems: a gem is strongly green-blue)
-                arr[j[(lab_[:, 2] < -8) & (lab_[:, 1] > -14)]] = False
+                blue_ = j[(lab_[:, 2] < -8) & (lab_[:, 1] > -14)]
+                arr[blue_] = False
+                if arr is src and len(blue_):
+                    held_out = blue_
+        # (where the clean side is not copied - a ball painted on it - the broken side keeps its own: cut
+        #  there, it would leave a hole through the cheek)
+        if held_out is not None and kill.any():
+            from scipy.spatial import cKDTree as _KD
+            mb = c[held_out].copy(); mb[:, 0] = 2 * mid_x - mb[:, 0]
+            jk = np.where(kill)[0]
+            dk, _ = _KD(mb).query(c[jk])
+            kill[jk[dk < 0.05 * head_r]] = False
+            held_out = None
+        # (and below the eyes, skin that has nothing on the clean side to take its place - the clean side
+        #  there is hidden behind a held ball or the drawn face's edge, with a hole in it - stays: cut, it
+        #  would leave a hole through the cheek)
+        if nm != "mf_face" and kill.any() and img_ is not None and os.environ.get("MF_KEEPLONE", "1") == "1":
+            from scipy.spatial import cKDTree as _KD2
+            gsrc = np.where(src)[0]
+            if len(gsrc):
+                mg = c[gsrc].copy(); mg[:, 0] = 2 * mid_x - mg[:, 0]
+                jk = np.where(kill & (c[:, 1] < eye_y - 0.2 * head_r))[0]
+                if len(jk):
+                    dk, _ = _KD2(mg).query(c[jk])
+                    lone = jk[dk > float(os.environ.get("MF_LONED", "0.03")) * head_r]
+                    if len(lone):
+                        uvc = p.uv[F[lone]].astype(float).mean(1); hh, ww = img_.shape[:2]
+                        cc_ = img_[np.clip((uvc[:, 1] * hh).astype(int), 0, hh - 1), np.clip((uvc[:, 0] * ww).astype(int), 0, ww - 1)] / 255.0
+                        lb = _tp._srgb2lab(cc_)
+                        skinish = (lb[:, 0] > 55) & (lb[:, 1] > 5) & (lb[:, 1] < 35) & (lb[:, 2] > 3) & (lb[:, 2] < 30)
+                        kill[lone[skinish]] = False
+                        if os.environ.get("MF_DEBUG"):
+                            log(f"DBG lone skin kept: {int(skinish.sum())}")
         if os.environ.get("MF_DEBUG") and nm == "mf_face":
             log(f"DBG decal after colour: kill {int(kill.sum())} src {int(src.sum())} (reg {int(reg.sum())})")
         # (low down - the choker - jewellery is left alone: its middle piece would be cut in two)
@@ -1469,4 +1502,83 @@ def sink_under_face(model, head_c, head_r, mid_x, eye_y, log=print):
         p.pos = Q.astype(np.float32); moved += len(j)
     if moved:
         log(f"顔の絵から突き出ていた頭の肌を絵の後ろへ下げました({moved} 点)")
+    return moved
+
+
+def drop_folds_beside_face(model, head_c, head_r, mid_x, eye_y, log=print):
+    """Beside the drawn face - the cheeks round to the jaw - the generated head has flaps folded back on
+    themselves: faces turned inward that are still seen from the front and from an angle, as dark wedges and
+    ragged patches along the outline. Faces there turned into the head (away from outside) are removed; the
+    surface behind them shows."""
+    fp = [q for q in model.prims if q.material is not None and (model.materials[q.material].get("name") or "") == "mf_face"]
+    allP = np.concatenate([p.pos for p in model.prims]).astype(float)
+    zf = float(np.percentile(allP[(np.abs(allP[:, 0] - mid_x) < 0.3 * head_r) & (np.abs(allP[:, 1] - eye_y) < 0.3 * head_r), 2], 98))
+    ctr = np.array([mid_x, eye_y - 0.4 * head_r, zf - 0.9 * head_r])
+    gone = 0
+    for p in model.prims:
+        nm = (model.materials[p.material].get("name") or "") if p.material is not None else ""
+        if nm == "mf_face" or nm.startswith(("orb", "tmpl_", "legs_")):
+            continue
+        F = p.idx.reshape(-1, 3)
+        if not len(F):
+            continue
+        P = p.pos.astype(float); c = P[F].mean(1)
+        fn = np.cross(P[F[:, 1]] - P[F[:, 0]], P[F[:, 2]] - P[F[:, 0]]); fn /= np.linalg.norm(fn, axis=1, keepdims=True) + 1e-12
+        o = c - ctr; o /= np.linalg.norm(o, axis=1, keepdims=True) + 1e-12
+        dot = np.einsum("ij,ij->i", fn, o)
+        ad = np.abs(c[:, 0] - mid_x)
+        zone = (c[:, 1] > eye_y - 1.1 * head_r) & (c[:, 1] < eye_y - 0.15 * head_r) & (ad > 0.15 * head_r) & \
+               (ad < 1.1 * head_r) & (c[:, 2] > zf - 0.7 * head_r)
+        k = zone & (dot < float(os.environ.get("MF_FOLDDOT", "-0.1")))
+        if k.any():
+            p.idx = F[~k].reshape(-1).astype(np.uint32); gone += int(k.sum())
+    if gone:
+        log(f"顔の横で裏返って折れ込んでいた頭の面を取り除きました({gone} 面)")
+    return gone
+
+
+def smooth_cheek_surface(model, head_c, head_r, mid_x, eye_y, log=print):
+    """The generated head's skin round the cheeks and the jaw beside the drawn face is a crumple of small
+    facets: lit, it is the ragged light and dark patches along the face's outline. Its skin there is smoothed
+    in place (each point drawn toward its neighbours, a few times); hair and jewellery are not moved."""
+    import io as _io
+    from PIL import Image as _Im
+    from . import texproj as _tp
+    allP = np.concatenate([p.pos for p in model.prims]).astype(float)
+    zf = float(np.percentile(allP[(np.abs(allP[:, 0] - mid_x) < 0.3 * head_r) & (np.abs(allP[:, 1] - eye_y) < 0.3 * head_r), 2], 98))
+    moved = 0
+    for p in model.prims:
+        nm = (model.materials[p.material].get("name") or "") if p.material is not None else ""
+        if nm == "mf_face" or nm.startswith(("orb", "tmpl_", "legs_")) or p.uv is None:
+            continue
+        si = _tp._image_of(model, p)
+        if si is None:
+            continue
+        img = np.asarray(_Im.open(_io.BytesIO(model.image_bytes[si])).convert("RGB")).astype(float) / 255
+        Q = p.pos.astype(float); F = p.idx.reshape(-1, 3)
+        ad = np.abs(Q[:, 0] - mid_x)
+        zone = (Q[:, 1] > eye_y - 1.1 * head_r) & (Q[:, 1] < eye_y - 0.15 * head_r) & (ad > 0.12 * head_r) & \
+               (ad < 1.0 * head_r) & (Q[:, 2] > zf - 0.6 * head_r)
+        if zone.sum() < 20:
+            continue
+        uv = p.uv.astype(float)
+        cc = img[np.clip((uv[:, 1] * img.shape[0]).astype(int), 0, img.shape[0] - 1), np.clip((uv[:, 0] * img.shape[1]).astype(int), 0, img.shape[1] - 1)]
+        lb = _tp._srgb2lab(cc)
+        skin = (lb[:, 0] > 55) & (lb[:, 1] > 5) & (lb[:, 1] < 35) & (lb[:, 2] > 3) & (lb[:, 2] < 30)
+        mv = zone & skin
+        # (fade at the zone's edge so no step appears)
+        w = np.clip(np.minimum.reduce([(Q[:, 1] - (eye_y - 1.1 * head_r)) / (0.15 * head_r), ((eye_y - 0.15 * head_r) - Q[:, 1]) / (0.15 * head_r),
+                                       (ad - 0.12 * head_r) / (0.1 * head_r), (1.0 * head_r - ad) / (0.15 * head_r)]), 0, 1) * mv
+        if mv.sum() < 20:
+            continue
+        e = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
+        deg = np.zeros(len(Q)); np.add.at(deg, e[:, 0], 1); np.add.at(deg, e[:, 1], 1)
+        for _ in range(int(os.environ.get("MF_CHEEKSM", "8"))):
+            acc = np.zeros_like(Q)
+            np.add.at(acc, e[:, 0], Q[e[:, 1]]); np.add.at(acc, e[:, 1], Q[e[:, 0]])
+            avg = acc / np.maximum(deg, 1)[:, None]
+            Q += (0.5 * w)[:, None] * (avg - Q) * (deg > 0)[:, None]
+        p.pos = Q.astype(np.float32); moved += int(mv.sum())
+    if moved:
+        log(f"顔の横の頬・あごの肌の細かい凹凸をならしました({moved} 点)")
     return moved
