@@ -310,7 +310,7 @@ def with_face(pid, mesh, m, s, markers):
                             mesh._irises = ir_
                     except Exception:
                         pass
-                    if s.get("mirrorside", True):
+                    if s.get("mirrorside", True) and not os.environ.get("MF_NOMIRROR"):
                         process.mirror_side_view(mesh, head_c, head_r, mid_, float(0.5 * (eL_[1] + eR_[1])), log=lambda t: status(pid, log=t))
                     elif s.get("mirrorcheek", True):
                         process.mirror_cheek(mesh, head_c, head_r, mid_, float(0.5 * (eL_[1] + eR_[1])), log=lambda t: status(pid, log=t))
@@ -333,6 +333,9 @@ def with_face(pid, mesh, m, s, markers):
                         zf_ = float(np.percentile(Pq_[(np.abs(Pq_[:, 0] - head_c[0]) < 0.3 * head_r) & (np.abs(Pq_[:, 1] - eyz_) < 0.3 * head_r), 2], 98))
                         texproj.smooth_face_skin_3d(mesh, np.array([head_c[0], eyz_, head_c[2]]), head_r, zf_,
                                                     s.get("skin") or [1, 0.85, 0.75], log=lambda t: status(pid, log=t))
+                        if s.get("facenormals", True):
+                            texproj.smooth_face_normals(mesh, np.array([head_c[0], eyz_, head_c[2]]), head_r, zf_,
+                                                        log=lambda t: status(pid, log=t))
             except Exception as ex:
                 status(pid, log=f"(肌の段差なめらか化はスキップ: {ex})")
             try:

@@ -836,6 +836,24 @@ def mirror_side_view(model, head_c, head_r, mid_x, eye_y, log=print):
     # the region: from the jaw to above the eyes, from beside the eye to the ear's front, the front part of the head
     ya, yb = eye_y - 1.0 * head_r, eye_y + 0.8 * head_r
     za = zf - 0.85 * head_r
+    # where the drawn face lies on the broken side (its depth over x, y): nothing copied over goes under or
+    # into it - the other side's cheek copied there would cut through the drawn face as a hard-edged plane
+    from scipy import ndimage as _nd
+    dz_map = None
+    fpr = [q for q in prims if q.material is not None and (model.materials[q.material].get("name") or "") == "mf_face"]
+    if fpr:
+        FP = np.concatenate([q.pos[q.idx.reshape(-1, 3)].mean(1) for q in fpr]).astype(float)
+        FP = FP[np.sign(FP[:, 0] - mid_x) == bad]
+        if len(FP) > 30:
+            ng = 64
+            gx0, gx1 = mid_x - 1.2 * head_r, mid_x + 1.2 * head_r; gy0, gy1 = eye_y - 1.2 * head_r, eye_y + 0.8 * head_r
+            ix = np.clip(((FP[:, 0] - gx0) / (gx1 - gx0) * (ng - 1)).round().astype(int), 0, ng - 1)
+            iy = np.clip(((FP[:, 1] - gy0) / (gy1 - gy0) * (ng - 1)).round().astype(int), 0, ng - 1)
+            Zd = np.full((ng, ng), -np.inf); np.maximum.at(Zd, (iy, ix), FP[:, 2])
+            has = np.isfinite(Zd)
+            has = _nd.binary_closing(has, iterations=1)
+            idx_ = _nd.distance_transform_edt(~np.isfinite(Zd), return_distances=False, return_indices=True)
+            dz_map = (Zd[tuple(idx_)], has, gx0, gx1, gy0, gy1, ng)
     cut = copied = 0
     for p in prims:
         nm = (model.materials[p.material].get("name") or "") if p.material is not None else ""
@@ -884,6 +902,14 @@ def mirror_side_view(model, head_c, head_r, mid_x, eye_y, log=print):
             for arr in (kill, src):
                 if arr.any():
                     j = np.where(arr)[0]; arr[j[jewel(c[j])]] = False
+        if src.any() and dz_map is not None:
+            Zd_, has_, gx0, gx1, gy0, gy1, ng = dz_map
+            js = np.where(src)[0]
+            mc = c[js].copy(); mc[:, 0] = 2 * mid_x - mc[:, 0]
+            fx = np.clip((mc[:, 0] - gx0) / (gx1 - gx0) * (ng - 1), 0, ng - 1); fy = np.clip((mc[:, 1] - gy0) / (gy1 - gy0) * (ng - 1), 0, ng - 1)
+            zd_ = _nd.map_coordinates(Zd_, [fy, fx], order=1)
+            under = has_[fy.round().astype(int), fx.round().astype(int)] & (np.abs(mc[:, 2] - zd_) < 0.04 * head_r)
+            src[js[under]] = False
         newF = F[~kill]
         if src.any():
             Fs = F[src]

@@ -1936,12 +1936,17 @@ def smooth_face_skin_3d(model, centre, radius, front_z, skin_srgb, log=print):
         if not (sk.any() or jaw.any()):
             continue
         g = np.clip(((X - lo) / h).astype(int), 0, dims - 1)
-        np.add.at(S, (g[sk, 0], g[sk, 1], g[sk, 2]), C[sk]); np.add.at(Cn, (g[sk, 0], g[sk, 1], g[sk, 2]), 1)
+        # (each surface counts the same per voxel, however finely its texture is sampled: the fine drawn face
+        #  would otherwise outweigh the coarse head and the seam would stay)
+        Sj = np.zeros_like(S); Cj = np.zeros_like(Cn)
+        np.add.at(Sj, (g[sk, 0], g[sk, 1], g[sk, 2]), C[sk]); np.add.at(Cj, (g[sk, 0], g[sk, 1], g[sk, 2]), 1)
+        pres = (Cj > 0).astype(np.float32)
+        S += Sj / np.maximum(Cj, 1)[..., None] * pres[..., None]; Cn += pres
         rep = sk | jaw
         jobs.append((s, T, ty[rep], tx[rep], X[rep]))
     if not jobs:
         return 0
-    sig = float(os.environ.get("MF_FS_S", "1.3"))
+    sig = float(os.environ.get("MF_FS_S", "4.0"))
     Sb = np.stack([nd.gaussian_filter(S[..., k], sig) for k in range(3)], -1)
     Cb = nd.gaussian_filter(Cn, sig)
     A = Sb / np.maximum(Cb, 1e-6)[..., None]
@@ -1960,3 +1965,43 @@ def smooth_face_skin_3d(model, centre, radius, front_z, skin_srgb, log=print):
         model.image_bytes[s] = b.getvalue(); model.images[s]["mimeType"] = "image/png"
     log(f"顔の輪郭まわりの肌の色を立体の面に沿ってなめらかにつなぎました({done} 画素)")
     return done
+
+
+def smooth_face_normals(model, centre, radius, front_z, log=print):
+    """The generated head's cheeks and jaw are coarse flat facets: their light and dark planes meet in hard,
+    jagged edges round the face's outline. Normals there are averaged over the surface nearby (the shape stays),
+    so the shading turns smoothly like a game model's face."""
+    from scipy.spatial import cKDTree
+    centre = np.asarray(centre, float)
+    sel = []
+    for p in model.prims:
+        nm = (model.materials[p.material].get("name") or "") if p.material is not None else ""
+        if nm.startswith(("orb", "tmpl_", "legs_")) or p.nrm is None:
+            continue
+        Q = p.pos.astype(float)
+        m = (np.abs(Q[:, 0] - centre[0]) < 1.1 * radius) & (Q[:, 1] < centre[1] + 0.2 * radius) & \
+            (Q[:, 1] > centre[1] - 1.3 * radius) & (Q[:, 2] > front_z - 0.8 * radius)
+        if m.any():
+            sel.append((p, np.where(m)[0]))
+    if not sel:
+        return 0
+    P = np.concatenate([p.pos[i] for p, i in sel]).astype(float)
+    N = np.concatenate([p.nrm[i] for p, i in sel]).astype(float)
+    # (consistent orientation: outward from the head's middle)
+    out = P - (centre - np.array([0, 0, 0.6 * radius]))
+    N *= np.where(np.einsum("ij,ij->i", N, out) < 0, -1, 1)[:, None]
+    t = cKDTree(P)
+    r = float(os.environ.get("MF_NS", "0.09")) * radius
+    nb = t.query_ball_point(P, r)
+    Ns = np.array([N[ii].mean(0) for ii in nb])
+    Ns /= np.linalg.norm(Ns, axis=1, keepdims=True) + 1e-12
+    k = 0
+    for p, i in sel:
+        n_old = p.nrm[i].astype(float)
+        new = Ns[k:k + len(i)]
+        # (outward, whatever the old normal said: some of the generated faces there had them turned inward,
+        #  which shades them dark next to the drawn face)
+        p.nrm[i] = new.astype(np.float32)
+        k += len(i)
+    log(f"顔まわりの陰影をなめらかにしました(角ばった面の境目をなくす、{len(P)} 点)")
+    return len(P)
